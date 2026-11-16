@@ -4,24 +4,12 @@
 #include "crypto.hpp"
 
 #include "transformation.hpp"
+#include "entity_source.hpp"
 #include "solidity_identifier.hpp"
 
 namespace dcn
 {
-    parse::Result<std::uint32_t> countTransformationArgs(const std::string & sol_src)
-    {
-        const auto argc = pt::countUsedArgs(sol_src);
-        if(!argc)
-        {
-            spdlog::error("Transformation args index overflows uint32_t argc computation");
-            return std::unexpected(parse::ParseError{
-                parse::ParseError::Kind::INVALID_VALUE,
-                "Transformation args index must be less than uint32_t max"});
-        }
-        return *argc;
-    }
-
-    parse::Result<std::string> constructTransformationSolidityCode(const Transformation & transformation)
+    parse::Result<pt::EntitySolidity> constructTransformationSolidityCode(const Transformation & transformation)
     {
         /* ------------- EXAMPLE -------------
         // SPDX-License-Identifier: GPL-3.0
@@ -51,23 +39,28 @@ namespace dcn
                 parse::ParseError::Kind::INVALID_VALUE,
                 std::format("Transformation `{}` has invalid Solidity identifier name", transformation.name())});
         }
-
-        const auto argc_res = countTransformationArgs(transformation.sol_src());
-        if(!argc_res)
+        if(const auto refused = pt::checkEntityInput(transformation.args_count(), transformation.sol_src()))
         {
-            return std::unexpected(argc_res.error());
+            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, *refused});
         }
-        const std::uint32_t argc = *argc_res;
 
-        return  "//SPDX-License-Identifier: MIT\n"
+        // The user-written body is the only text not written here; checkEntityContract later
+        // proves on the compiled syntax tree that it stayed inside the function body.
+        pt::EntitySolidity generated;
+        generated.args_count = transformation.args_count();
+        generated.code = "//SPDX-License-Identifier: MIT\n"
                 "pragma solidity ^0.8.0;\n"
                 "import \"transformation/TransformationBase.sol\";\n"
                 "contract " + transformation.name() + " is TransformationBase{\n"
                 "constructor(bytes32 contentHash_, bytes32 metadataHash_) TransformationBase(\""
-                + transformation.name() + "\"," + std::to_string(argc) + ", contentHash_, metadataHash_){}\n"
-                "function _runImpl(uint32 x, uint32 [] memory args) internal view virtual override returns (uint32){\n"
-                + transformation.sol_src() + "\n}"
-                "\n}";
+                + transformation.name() + "\"," + std::to_string(transformation.args_count()) + ", contentHash_, metadataHash_){}\n"
+                "function _runImpl(uint32 x, uint32 [] memory args) internal view virtual override returns (uint32){\n";
+        generated.block_begin = generated.code.size() - 2;
+        generated.body_begin = generated.code.size();
+        generated.code += transformation.sol_src() + "\n}";
+        generated.block_end = generated.code.size();
+        generated.code += "\n}";
+        return generated;
     }
 }
 

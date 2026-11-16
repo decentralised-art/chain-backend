@@ -11,6 +11,7 @@
 
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 
 namespace dcn::native {
     bool configureTerminal()
@@ -27,7 +28,8 @@ namespace dcn::native {
     std::pair<int, std::string> runProcess(
         const std::string& command,
         std::vector<std::string> args,
-        std::optional<std::chrono::milliseconds> timeout)
+        std::optional<std::chrono::milliseconds> timeout,
+        std::optional<std::size_t> memory_limit)
     {
         const bool has_path_separator = command.find('/') != std::string::npos;
         if (has_path_separator && access(command.c_str(), X_OK) != 0)
@@ -72,6 +74,18 @@ namespace dcn::native {
             dup2(pipefd[1], STDOUT_FILENO);
             dup2(pipefd[1], STDERR_FILENO);
             close(pipefd[1]);
+
+            if (memory_limit)
+            {
+                // Inherited by everything the child starts; without it the child does not run.
+                const rlimit limit{.rlim_cur = *memory_limit, .rlim_max = *memory_limit};
+                if (setrlimit(RLIMIT_AS, &limit) != 0)
+                {
+                    constexpr char message[] = "cannot limit process memory\n";
+                    [[maybe_unused]] const auto written = write(STDERR_FILENO, message, sizeof(message) - 1);
+                    _exit(127);
+                }
+            }
 
             execvp(command.c_str(), argv.data());
 

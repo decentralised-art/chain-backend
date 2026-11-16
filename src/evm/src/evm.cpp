@@ -5,11 +5,11 @@
 #include "evm.hpp"
 
 #include <cctype>
-#include <random>
 #include <regex>
 
 #include <nlohmann/json.hpp>
 #include "utils.hpp"
+#include "temporary_directory.hpp"
 
 namespace dcn::evm
 {
@@ -55,11 +55,12 @@ namespace dcn::evm
         // solc's exit code and output, or why solc could not be run at all.
         std::expected<std::pair<int, std::string>, std::string> _runSolc(
             const std::filesystem::path & solc_path,
-            std::vector<std::string> args)
+            std::vector<std::string> args,
+            const std::optional<std::size_t> memory_limit = std::nullopt)
         {
             try
             {
-                auto run = native::runProcess(solc_path.string(), std::move(args), SOLC_TIMEOUT);
+                auto run = native::runProcess(solc_path.string(), std::move(args), SOLC_TIMEOUT, memory_limit);
                 if(run.first == EXEC_FAILED_EXIT_CODE)
                 {
                     return std::unexpected(std::format("cannot start '{}': {}", solc_path.string(), run.second));
@@ -70,13 +71,6 @@ namespace dcn::evm
             {
                 return std::unexpected(std::format("cannot run '{}': {}", solc_path.string(), error.what()));
             }
-        }
-
-        std::filesystem::path _makePTOutPath()
-        {
-            std::random_device rng;
-            const std::uint64_t id = (static_cast<std::uint64_t>(rng()) << 32) | rng();
-            return std::filesystem::temp_directory_path() / std::format("dcn-pt-out-{:016x}", id);
         }
 
         std::string _readSolcVersion(const std::filesystem::path & solc_path)
@@ -301,7 +295,7 @@ namespace dcn::evm
         _rev(rev),
         _solc_path(std::move(solc_path)),
         _pt_path(std::move(pt_path)),
-        _pt_out_path(_makePTOutPath()),
+        _pt_out(std::filesystem::temp_directory_path() / "dcn-pt-out"),
         _storage(_vm, _rev)
     {
         if (!_vm)
@@ -348,17 +342,10 @@ namespace dcn::evm
     
     EVM::~EVM()
     {
-        // A compilation still running writes into _pt_out_path: let it finish (SOLC_TIMEOUT
-        // bounds it) and drop the queued ones before removing the directory.
+        // A compilation still running writes into _pt_out: let it finish (SOLC_TIMEOUT bounds
+        // it) and drop the queued ones before the member removes the directory.
         _compile_pool.stop();
         _compile_pool.join();
-
-        std::error_code ec;
-        std::filesystem::remove_all(_pt_out_path, ec);
-        if(ec)
-        {
-            spdlog::warn("Cannot remove PT output directory '{}': {}", _pt_out_path.string(), ec.message());
-        }
     }
 
     chain::Address EVM::getRegistryAddress() const
@@ -383,7 +370,7 @@ namespace dcn::evm
 
     const std::filesystem::path & EVM::getPTOutPath() const
     {
-        return _pt_out_path;
+        return _pt_out.path();
     }
 
     asio::awaitable<bool> EVM::addAccount(chain::Address address, std::uint64_t initial_gas) noexcept
@@ -474,7 +461,8 @@ namespace dcn::evm
         std::string unit_name,
         std::string source,
         std::string contract_name,
-        std::filesystem::path work_dir) const
+        std::filesystem::path work_dir,
+        const bool syntax_tree) const
     {
         const std::filesystem::path solc = _solc_path;
         const std::filesystem::path pt_contracts = _pt_path / "contracts";
@@ -489,8 +477,7 @@ namespace dcn::evm
             return std::unexpected(CompileError{.kind = CompileError::Kind::REJECTED, .message = std::move(message)});
         };
 
-        // Everything runs on the single compile thread, so two compilations never share a
-        // source file or an output file.
+        // The compiler thread owns scratch files only until its result has been read.
         co_return co_await asio::co_spawn(
             _compile_pool,
             [=]() -> asio::awaitable<std::expected<CompiledContract, CompileError>>
@@ -502,7 +489,17 @@ namespace dcn::evm
                     co_return failed(std::format("cannot create '{}': {}", work_dir.string(), ec.message()));
                 }
 
-                const std::filesystem::path source_path = work_dir / unit_name;
+                std::optional<utils::TemporaryDirectory> scratch;
+                try
+                {
+                    scratch.emplace(work_dir);
+                }
+                catch(const std::exception & error)
+                {
+                    co_return failed(error.what());
+                }
+                const auto & output_dir = scratch->path();
+                const std::filesystem::path source_path = output_dir / unit_name;
                 {
                     std::ofstream output(source_path, std::ios::binary | std::ios::trunc);
                     output << source;
@@ -512,10 +509,17 @@ namespace dcn::evm
                     }
                 }
 
-                std::vector<std::string> args = _solcArguments(work_dir, pt_contracts, {pt_modules, work_dir});
+                std::vector<std::string> args = _solcArguments(output_dir, pt_contracts, {pt_modules, output_dir});
+                if(syntax_tree)
+                {
+                    // Keyed by source unit name in combined.json. The per-file syntax tree
+                    // output is named after the file name alone, so an imported unit with the
+                    // same file name would overwrite it.
+                    args.emplace_back("--combined-json");
+                    args.emplace_back("ast");
+                }
                 args.push_back(source_path.string());
-                const auto run = _runSolc(solc, std::move(args));
-                std::filesystem::remove(source_path, ec);
+                const auto run = _runSolc(solc, std::move(args), SOLC_MEMORY_LIMIT);
                 if(!run)
                 {
                     co_return failed(run.error());
@@ -528,12 +532,40 @@ namespace dcn::evm
                 // solc has run to completion: whatever is wrong with its output follows from
                 // the source.
 
-                auto creation_code = _readHexFile(work_dir / (contract_name + ".bin"));
-                auto runtime_code = _readHexFile(work_dir / (contract_name + ".bin-runtime"));
-                const auto metadata_text = _readFile(work_dir / (contract_name + "_meta.json"));
+                std::vector<std::string> outputs{contract_name + ".bin", contract_name + ".bin-runtime", contract_name + "_meta.json"};
+                if(syntax_tree) outputs.emplace_back("combined.json");
+                for(const auto & file : outputs)
+                {
+                    if(std::filesystem::file_size(output_dir / file, ec) > SOLC_OUTPUT_LIMIT && !ec)
+                        co_return rejected("Compiler output exceeds the local artifact size limit");
+                }
+                auto creation_code = _readHexFile(output_dir / (contract_name + ".bin"));
+                auto runtime_code = _readHexFile(output_dir / (contract_name + ".bin-runtime"));
+                const auto metadata_text = _readFile(output_dir / (contract_name + "_meta.json"));
                 if(!creation_code || !runtime_code || runtime_code->empty() || !metadata_text)
                 {
                     co_return rejected(std::format("solc produced no output for '{}'", contract_name));
+                }
+
+                std::string ast;
+                if(syntax_tree)
+                {
+                    const auto member = [](const nlohmann::json * node, const std::string & key) -> const nlohmann::json *
+                    {
+                        if(!node || !node->is_object()) return nullptr;
+                        const auto it = node->find(key);
+                        return it == node->end() ? nullptr : &*it;
+                    };
+                    const auto combined_text = _readFile(output_dir / "combined.json");
+                    const nlohmann::json combined = combined_text
+                        ? nlohmann::json::parse(*combined_text, nullptr, false)
+                        : nlohmann::json();
+                    const nlohmann::json * unit_ast = member(member(member(&combined, "sources"), unit_name), "AST");
+                    if(!unit_ast)
+                    {
+                        co_return rejected(std::format("solc produced no syntax tree for '{}'", unit_name));
+                    }
+                    ast = unit_ast->dump();
                 }
 
                 const nlohmann::json metadata = nlohmann::json::parse(*metadata_text, nullptr, false);
@@ -545,7 +577,8 @@ namespace dcn::evm
 
                 CompiledContract compiled{
                     .creation_code = std::move(*creation_code),
-                    .runtime_code = std::move(*runtime_code)};
+                    .runtime_code = std::move(*runtime_code),
+                    .ast = std::move(ast)};
                 for(const auto & [unit, description] : sources_it->items())
                 {
                     const auto hash = description.is_object() ? description.find("keccak256") : description.end();
@@ -759,7 +792,7 @@ namespace dcn::evm
     { 
         const auto  contracts_dir = _pt_path    / "contracts";
         const auto node_modules = _pt_path      / "node_modules";
-        const auto  out_dir = _pt_out_path;
+        const auto  out_dir = _pt_out.path();
         const auto proxy_out_dir = out_dir      / "proxy";
 
         std::filesystem::create_directories(out_dir);

@@ -112,7 +112,8 @@ namespace dcn::file
         }
     }
 
-    std::expected<void, std::string> writeFileDurably(const std::filesystem::path & path, const std::string_view bytes)
+    std::expected<std::filesystem::path, std::string> stageFileDurably(
+        const std::filesystem::path & path, const std::string_view bytes)
     {
         std::error_code ec;
         if(!path.parent_path().empty())
@@ -135,16 +136,28 @@ namespace dcn::file
             std::filesystem::remove(temporary, ec);
             return std::unexpected("cannot write temporary file");
         }
+        return temporary;
+    }
 
-        std::filesystem::rename(temporary, path, ec);
+    std::expected<void, std::string> commitStagedFile(const std::filesystem::path & staged, const std::filesystem::path & path)
+    {
+        std::error_code ec;
+        std::filesystem::rename(staged, path, ec);
         if(ec)
         {
             std::error_code remove_ec;
-            std::filesystem::remove(temporary, remove_ec);
+            std::filesystem::remove(staged, remove_ec);
             return std::unexpected(std::format("cannot replace file: {}", ec.message()));
         }
 
         _flushDirectory(path.parent_path());
         return {};
+    }
+
+    std::expected<void, std::string> writeFileDurably(const std::filesystem::path & path, const std::string_view bytes)
+    {
+        const auto staged = stageFileDurably(path, bytes);
+        if(!staged) return std::unexpected(staged.error());
+        return commitStagedFile(*staged, path);
     }
 }

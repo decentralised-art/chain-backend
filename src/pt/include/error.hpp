@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <format>
+#include <string>
 #include <vector>
 
 #include "chain.hpp"
@@ -33,10 +35,23 @@ namespace dcn::pt
 
             REGISTRY_ERROR,
 
+            // Local creation refusals; see StorageAdmission.
+            STORAGE_BUSY,
+            STORAGE_RATE_LIMITED,
+            STORAGE_OWNER_QUOTA,
+            STORAGE_LIMIT,
+            DEFINITION_TOO_LARGE,
+            DEFINITION_NOT_SAVED,
+
+            // A transformation or condition whose code reaches outside its function body.
+            CODE_OUTSIDE_BODY,
+
         } kind = Kind::UNKNOWN;
 
         evmc_bytes32 a{};  // first bytes32 (or zero)
         uint32_t code{};   // for RegistryError
+        std::chrono::seconds retry_after{};  // for STORAGE_BUSY and STORAGE_RATE_LIMITED
+        std::string message{};  // what a client can fix, for INVALID_INPUT and CODE_OUTSIDE_BODY
     };
 
     struct PTExecuteError
@@ -86,6 +101,13 @@ struct std::formatter<dcn::pt::PTDeployError::Kind> : std::formatter<std::string
             case dcn::pt::PTDeployError::Kind::REGISTRY_ERROR : return formatter<string>::format("Registry error", ctx);
 
             case dcn::pt::PTDeployError::Kind::UNKNOWN : return formatter<string>::format("Unknown", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_BUSY : return formatter<string>::format("Local entity creation is busy; retry later", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_RATE_LIMITED : return formatter<string>::format("Local entity creation rate limit reached; retry later", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_OWNER_QUOTA : return formatter<string>::format("Owner local storage quota exhausted", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_LIMIT : return formatter<string>::format("Local storage capacity exhausted", ctx);
+            case dcn::pt::PTDeployError::Kind::DEFINITION_TOO_LARGE : return formatter<string>::format("Definition exceeds the local size limit", ctx);
+            case dcn::pt::PTDeployError::Kind::DEFINITION_NOT_SAVED : return formatter<string>::format("Definition could not be saved", ctx);
+            case dcn::pt::PTDeployError::Kind::CODE_OUTSIDE_BODY : return formatter<string>::format("Code outside the function body", ctx);
         }
         return formatter<string>::format("Unknown", ctx);
     }

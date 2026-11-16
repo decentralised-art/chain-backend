@@ -82,6 +82,33 @@ TEST_F(UnitTest, Native_AppendQuotedArgument_FollowsTheCrtArgvRules)
     const std::string quoted_backslash_quote = R"("a\\\"b")";
     EXPECT_EQ(quoted(R"(say "hi")"), quoted_say_hi);
     EXPECT_EQ(quoted(backslash_quote), quoted_backslash_quote);
-    EXPECT_EQ(quoted(R"(C:\my dir\)"), R"("C:\my dir\\")");
+    const std::string trailing_backslash = R"(C:\my dir\)";
+    const std::string quoted_trailing_backslash = R"("C:\my dir\\")";
+    EXPECT_EQ(quoted(trailing_backslash), quoted_trailing_backslash);
 }
 #endif
+
+TEST_F(UnitTest, Native_RunProcess_RunsAProcessUnderAMemoryLimit)
+{
+    constexpr std::size_t limit = 256 * 1024 * 1024;
+#if defined(_WIN32)
+    const auto [exit_code, output] = native::runProcess("cmd", {"/c", "exit", "3"}, std::nullopt, limit);
+#else
+    const auto [exit_code, output] = native::runProcess("sh", {"-c", "exit 3"}, std::nullopt, limit);
+#endif
+
+    EXPECT_EQ(exit_code, 3) << output;
+}
+
+TEST_F(UnitTest, Native_RunProcess_AProcessCannotGrowPastItsMemoryLimit)
+{
+#if defined(__APPLE__)
+    GTEST_SKIP() << "macOS enforces no per-process memory limit";
+#else
+    // Less than solc needs to start.
+    const auto [exit_code, output] = native::runProcess(
+        DECENTRALISED_ART_TEST_SOLC_PATH, {"--version"}, std::chrono::seconds(30), 1024 * 1024);
+
+    EXPECT_NE(exit_code, 0) << output;
+#endif
+}

@@ -20,10 +20,6 @@
     #error "DECENTRALISED_ART_TEST_SOLC_PATH is not defined"
 #endif
 
-#ifndef DECENTRALISED_ART_TEST_PT_PATH
-    #error "DECENTRALISED_ART_TEST_PT_PATH is not defined"
-#endif
-
 #ifndef DECENTRALISED_ART_TEST_SOLC_CACHE
     #error "DECENTRALISED_ART_TEST_SOLC_CACHE is not defined"
 #endif
@@ -144,17 +140,22 @@ contract CacheProbe {
             std::filesystem::path(DECENTRALISED_ART_TEST_BINARY_DIR) / "tests" / "solc_cache_tests" / currentTestName();
         std::filesystem::path cache_root = root / "cache";
         std::filesystem::path work_dir = root / "work";
+        // compileSource resolves imports only from the PT roots, so the EVM gets a PT root of
+        // the test's own for the sources the probe imports.
+        std::filesystem::path pt_path = root / "pt";
+        std::filesystem::path pt_contracts = pt_path / "contracts";
         ScopedEnvironment scoped_cache_dir{CACHE_DIR_VARIABLE, cache_root};
 
         // Never run: the EVM deploys no PT, so the only solc runs are the ones a test asks for.
         asio::io_context idle_io_context;
         asio::io_context io_context;
-        evm::EVM evm_instance{idle_io_context, EVMC_SHANGHAI, DECENTRALISED_ART_TEST_SOLC_PATH, DECENTRALISED_ART_TEST_PT_PATH};
+        evm::EVM evm_instance{idle_io_context, EVMC_SHANGHAI, DECENTRALISED_ART_TEST_SOLC_PATH, pt_path};
 
         SolcCacheEnv()
         {
             std::filesystem::remove_all(root);
             std::filesystem::create_directories(work_dir);
+            std::filesystem::create_directories(pt_contracts);
         }
 
         ~SolcCacheEnv()
@@ -185,7 +186,7 @@ contract CacheProbe {
 TEST_F(SolcCacheTest, CompileSourceReusesOutputOnlyWhileEverySourceIsUnchanged)
 {
     SolcCacheEnv env;
-    writeFile(env.work_dir / "CacheHelper.sol", HELPER_V1);
+    writeFile(env.pt_contracts / "CacheHelper.sol", HELPER_V1);
 
     const auto first = env.compileProbe();
     ASSERT_TRUE(first.has_value()) << first.error().message;
@@ -201,7 +202,7 @@ TEST_F(SolcCacheTest, CompileSourceReusesOutputOnlyWhileEverySourceIsUnchanged)
 
     // An imported source changed: the entry no longer stands for a fresh run. It stays, next
     // to the new one, since another compilation may be reading it.
-    writeFile(env.work_dir / "CacheHelper.sol", HELPER_V2);
+    writeFile(env.pt_contracts / "CacheHelper.sol", HELPER_V2);
     const auto recompiled = env.compileProbe();
     ASSERT_TRUE(recompiled.has_value()) << recompiled.error().message;
     EXPECT_NE(recompiled->runtime_code, std::vector<std::uint8_t>{0xfe});
@@ -209,7 +210,7 @@ TEST_F(SolcCacheTest, CompileSourceReusesOutputOnlyWhileEverySourceIsUnchanged)
     EXPECT_NE(recompiled->sources, first->sources);
     EXPECT_EQ(cacheEntries(env.cache_root).size(), 2u);
 
-    writeFile(env.work_dir / "CacheHelper.sol", HELPER_V1);
+    writeFile(env.pt_contracts / "CacheHelper.sol", HELPER_V1);
     const auto restored = env.compileProbe();
     ASSERT_TRUE(restored.has_value()) << restored.error().message;
     EXPECT_EQ(restored->runtime_code, std::vector<std::uint8_t>{0xfe});
@@ -255,7 +256,7 @@ TEST_F(SolcCacheTest, ForwardsToTheRealSolcWithoutACacheDirectory)
 {
     SolcCacheEnv env;
     const ScopedEnvironment no_cache_dir{CACHE_DIR_VARIABLE, std::filesystem::path{}};
-    writeFile(env.work_dir / "CacheHelper.sol", HELPER_V1);
+    writeFile(env.pt_contracts / "CacheHelper.sol", HELPER_V1);
 
     const auto compiled = env.compileProbe();
     ASSERT_TRUE(compiled.has_value()) << compiled.error().message;

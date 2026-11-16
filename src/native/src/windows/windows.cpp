@@ -83,7 +83,8 @@ namespace dcn::native{
     std::pair<int, std::string> runProcess(
         const std::string& command,
         std::vector<std::string> args,
-        std::optional<std::chrono::milliseconds> timeout)
+        std::optional<std::chrono::milliseconds> timeout,
+        std::optional<std::size_t> memory_limit)
     {
         std::string full_cmd;
 
@@ -125,10 +126,25 @@ namespace dcn::native{
         si.hStdError  = write_pipe; // Capture stderr too
         si.dwFlags |= STARTF_USESTDHANDLES;
 
-        // With a deadline the child runs in a job of its own, so the deadline terminates
-        // everything it starts too, including descendants holding the pipe open. It starts
-        // suspended until it is in the job, so nothing escapes it.
-        HANDLE job = timeout ? CreateJobObjectA(NULL, NULL) : NULL;
+        // With a deadline or a memory limit the child runs in a job of its own, so the deadline
+        // terminates everything it starts too, including descendants holding the pipe open,
+        // and the memory limit covers them all. It starts suspended until it is in the job,
+        // so nothing escapes it.
+        HANDLE job = (timeout || memory_limit) ? CreateJobObjectA(NULL, NULL) : NULL;
+        if (memory_limit)
+        {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+            limits.JobMemoryLimit = *memory_limit;
+            if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            {
+                const DWORD error = GetLastError();
+                CloseHandle(write_pipe);
+                CloseHandle(read_pipe);
+                if (job) CloseHandle(job);
+                throw std::runtime_error("Cannot limit process memory: " + std::to_string(error));
+            }
+        }
         const DWORD creation_flags = job ? CREATE_SUSPENDED : 0;
 
         if (!CreateProcessA(
@@ -155,6 +171,18 @@ namespace dcn::native{
 
         if (job && !AssignProcessToJobObject(job, pi.hProcess))
         {
+            const DWORD error = GetLastError();
+            if (memory_limit)
+            {
+                // The child has not run yet; without the job it would run unlimited.
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+                CloseHandle(read_pipe);
+                CloseHandle(job);
+                throw std::runtime_error("Cannot limit process memory: " + std::to_string(error));
+            }
             // Then the deadline can stop only the child itself.
             CloseHandle(job);
             job = NULL;
@@ -224,10 +252,6 @@ namespace dcn::native{
             throw std::runtime_error("Failed to get process exit code");
         }
 
-        if (exit_code > static_cast<DWORD>(std::numeric_limits<int>::max())) {
-            throw std::overflow_error("DWORD value exceeds int range");
-        }
-
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
         CloseHandle(read_pipe);
@@ -238,6 +262,8 @@ namespace dcn::native{
             return {-1, output};
         }
 
+        // A process ended by an exception or by its job's memory limit exits with an NTSTATUS
+        // such as 0xC0000017, which reads as a negative int: a failed run, not an error here.
         return {static_cast<int>(exit_code), output};
     }
 }

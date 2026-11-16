@@ -4,24 +4,12 @@
 #include "crypto.hpp"
 
 #include "condition.hpp"
+#include "entity_source.hpp"
 #include "solidity_identifier.hpp"
 
 namespace dcn
 {
-    parse::Result<std::uint32_t> countConditionArgs(const std::string & sol_src)
-    {
-        const auto argc = pt::countUsedArgs(sol_src);
-        if(!argc)
-        {
-            spdlog::error("Condition args index overflows uint32_t argc computation");
-            return std::unexpected(parse::ParseError{
-                parse::ParseError::Kind::INVALID_VALUE,
-                "Condition args index must be less than uint32_t max"});
-        }
-        return *argc;
-    }
-
-    parse::Result<std::string> constructConditionSolidityCode(const Condition & condition)
+    parse::Result<pt::EntitySolidity> constructConditionSolidityCode(const Condition & condition)
     {
         /* ------------- EXAMPLE -------------
         // SPDX-License-Identifier: GPL-3.0
@@ -51,24 +39,29 @@ namespace dcn
                 parse::ParseError::Kind::INVALID_VALUE,
                 std::format("Condition `{}` has invalid Solidity identifier name", condition.name())});
         }
-
-        const auto argc_res = countConditionArgs(condition.sol_src());
-        if(!argc_res)
+        if(const auto refused = pt::checkEntityInput(condition.args_count(), condition.sol_src()))
         {
-            return std::unexpected(argc_res.error());
+            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, *refused});
         }
-        const std::uint32_t argc = *argc_res;
 
-        return  "//SPDX-License-Identifier: MIT\n"
+        // The user-written body is the only text not written here; checkEntityContract later
+        // proves on the compiled syntax tree that it stayed inside the function body.
+        pt::EntitySolidity generated;
+        generated.args_count = condition.args_count();
+        generated.code = "//SPDX-License-Identifier: MIT\n"
                 "pragma solidity >=0.8.2 <0.9.0;\n"
                 "import \"condition/ConditionBase.sol\";\n"
-                "contract " + condition.name() + " is ConditionBase{\n" // open contract
+                "contract " + condition.name() + " is ConditionBase{\n"
                 "constructor(bytes32 contentHash_, bytes32 metadataHash_) ConditionBase(\""
-                + condition.name() + "\"," + std::to_string(argc) + ", contentHash_, metadataHash_){}\n"
-                "function check(int32 [] calldata args) view external returns (bool){\n" // open function
-                "require(args.length == this.getArgsCount(), \"wrong number of arguments\");\n"
-                + condition.sol_src() + "\n}" // close function
-                "\n}"; // close contract
+                + condition.name() + "\"," + std::to_string(condition.args_count()) + ", contentHash_, metadataHash_){}\n"
+                "function check(int32 [] calldata args) view external returns (bool){\n";
+        generated.block_begin = generated.code.size() - 2;
+        generated.code += "require(args.length == this.getArgsCount(), \"wrong number of arguments\");\n";
+        generated.body_begin = generated.code.size();
+        generated.code += condition.sol_src() + "\n}";
+        generated.block_end = generated.code.size();
+        generated.code += "\n}";
+        return generated;
     }
 }
 

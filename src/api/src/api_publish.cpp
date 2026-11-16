@@ -198,8 +198,8 @@ namespace dcn
 
             if(!prepared)
             {
-                co_return std::unexpected(failure(http::Code::BadRequest, std::format(
-                    "Cannot rebuild the publication: {}", prepared.error().kind)));
+                co_return std::unexpected(failure(deployFailureCode(prepared.error()),
+                    deployFailureMessage("Cannot rebuild the publication", prepared.error())));
             }
             co_return std::move(*prepared);
         }

@@ -206,14 +206,11 @@ namespace dcn
         connector_record.set_owner(chain::addressToHex(address));
         *connector_record.mutable_connector() = std::move(connector);
 
-        const auto deploy_res = co_await loader::deployConnector(evm, registry, connector_record, config.storage_path);
+        const auto deploy_res = co_await loader::deployConnector(
+            evm, registry, connector_record, config.storage_path, true, request.getClient());
         if(!deploy_res)
         {
-            response.setCode(http::Code::BadRequest)
-                .setBodyWithContentLength(json {
-                    {"message", std::format("Failed to deploy connector. Error: {}", deploy_res.error().kind)}
-                }.dump());
-
+            setDeployFailure(response, "connector", deploy_res.error());
             co_return response;
         }
 

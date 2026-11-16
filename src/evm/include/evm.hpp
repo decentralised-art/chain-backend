@@ -41,6 +41,7 @@
 
 #include "evm_storage.hpp"
 #include "evm_formatter.hpp"
+#include "temporary_directory.hpp"
 
 namespace dcn::evm
 {
@@ -61,6 +62,12 @@ namespace dcn::evm
 
     /// Upper bound on one solc run; a compilation still running then is killed.
     inline constexpr std::chrono::seconds SOLC_TIMEOUT{120};
+
+    /// Memory one solc run of user source may use, together with what it starts.
+    inline constexpr std::size_t SOLC_MEMORY_LIMIT = 4ULL * 1024 * 1024 * 1024;
+
+    /// Largest compiler output file read back: bytecode, metadata, syntax tree.
+    inline constexpr std::uintmax_t SOLC_OUTPUT_LIMIT = 16 * 1024 * 1024;
 
     struct CompileError
     {
@@ -86,6 +93,10 @@ namespace dcn::evm
         // Every source unit the compilation read, by stable unit name, with the keccak256
         // solc recorded for it in the contract metadata.
         std::map<std::string, std::string> sources{};
+
+        // solc's compact JSON syntax tree of the compiled source unit itself, when
+        // compileSource was asked for it; empty otherwise.
+        std::string ast{};
     };
 
     class EVM
@@ -115,12 +126,14 @@ namespace dcn::evm
         // Compiles `source` as the source unit `unit_name` against the PT sources and returns
         // `contract_name`'s code. The unit sits on an include path, so its name carries no
         // machine-specific directory: the bytecode metadata, and with it the bytecode, is
-        // the same wherever the source is compiled.
+        // the same wherever the source is compiled. With `syntax_tree`, the unit's syntax tree
+        // is returned too.
         asio::awaitable<std::expected<CompiledContract, CompileError>> compileSource(
                 std::string unit_name,
                 std::string source,
                 std::string contract_name,
-                std::filesystem::path work_dir) const;
+                std::filesystem::path work_dir,
+                bool syntax_tree = false) const;
 
         // Exact compiler version, e.g. "0.8.30+commit.73712a01"; empty when it could not be read.
         const std::string & solcVersion() const;
@@ -170,7 +183,8 @@ namespace dcn::evm
 
         std::filesystem::path _solc_path;
         std::filesystem::path _pt_path;
-        std::filesystem::path _pt_out_path;
+        // Removed with the EVM, after ~EVM has stopped the compile pool that writes into it.
+        utils::TemporaryDirectory _pt_out;
         std::string _solc_version;
 
         mutable asio::thread_pool _compile_pool{1};

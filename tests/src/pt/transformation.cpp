@@ -1,5 +1,6 @@
 #include "unit-tests.hpp"
 #include "solidity_identifier.hpp"
+#include "entity_source.hpp"
 
 using namespace dcn;
 using namespace dcn::parse;
@@ -157,9 +158,10 @@ TEST_F(UnitTest, Transformation_RuntimeCode_IsNullInTheResponseAndAbsentFromDefi
 TEST_F(UnitTest, Transformation_ConstructSolidityCode_UsesConstructorPattern)
 {
     Transformation transformation = makeTransformationSample();
+    transformation.set_args_count(1);
     auto solidity_result = constructTransformationSolidityCode(transformation);
     ASSERT_TRUE(solidity_result.has_value());
-    const std::string & solidity = *solidity_result;
+    const std::string & solidity = solidity_result->code;
 
     // TransformationBase(name, argc, contentHash, metadataHash) binds the published hashes.
     EXPECT_NE(solidity.find(
@@ -167,6 +169,19 @@ TEST_F(UnitTest, Transformation_ConstructSolidityCode_UsesConstructorPattern)
         "TransformationBase(\"transform_add\",1, contentHash_, metadataHash_){}"), std::string::npos);
     EXPECT_EQ(solidity.find("function initialize(address registryAddr) external initializer"), std::string::npos);
     EXPECT_EQ(solidity.find("__TransformationBase_init"), std::string::npos);
+}
+
+TEST_F(UnitTest, Transformation_ConstructSolidityCode_LocatesTheFunctionBody)
+{
+    const Transformation transformation = makeTransformationSample();
+    const auto generated = constructTransformationSolidityCode(transformation);
+    ASSERT_TRUE(generated.has_value());
+
+    EXPECT_EQ(generated->code.substr(generated->body_begin, transformation.sol_src().size()), transformation.sol_src());
+    EXPECT_EQ(generated->code[generated->block_begin], '{');
+    EXPECT_EQ(generated->code[generated->block_end - 1], '}');
+    EXPECT_NE(generated->code.rfind("returns (uint32){", generated->block_begin), std::string::npos);
+    EXPECT_EQ(generated->code.substr(generated->block_end), "\n}");
 }
 
 TEST_F(UnitTest, Transformation_ConstructSolidityCode_RejectsInvalidContractIdentifier)
@@ -189,24 +204,28 @@ TEST_F(UnitTest, Transformation_ConstructSolidityCode_RejectsReservedKeywordCont
     EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Transformation_ConstructSolidityCode_RejectsArgIndexAtUint32MaxBoundary)
+TEST_F(UnitTest, Transformation_ConstructSolidityCode_TakesArgsCountUpToTheLimit)
 {
     Transformation transformation = makeTransformationSample();
-    transformation.set_sol_src("return x + args[4294967295];");
+    transformation.set_args_count(pt::MAX_ENTITY_ARGS_COUNT);
+    const auto accepted = constructTransformationSolidityCode(transformation);
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_NE(accepted->code.find(std::format("TransformationBase(\"transform_add\",{}, ", pt::MAX_ENTITY_ARGS_COUNT)), std::string::npos);
 
-    const auto solidity_result = constructTransformationSolidityCode(transformation);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
+    transformation.set_args_count(pt::MAX_ENTITY_ARGS_COUNT + 1);
+    const auto refused = constructTransformationSolidityCode(transformation);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Transformation_ConstructSolidityCode_AllowsArgIndexOneBelowUint32MaxBoundary)
+TEST_F(UnitTest, Transformation_ConstructSolidityCode_RefusesABodyWithDirectionControls)
 {
     Transformation transformation = makeTransformationSample();
-    transformation.set_sol_src("return x + args[4294967294];");
-
-    const auto solidity_result = constructTransformationSolidityCode(transformation);
-    ASSERT_TRUE(solidity_result.has_value());
-    EXPECT_NE(solidity_result->find("TransformationBase(\"transform_add\",4294967295, contentHash_, metadataHash_)"), std::string::npos);
+    // U+202E RIGHT-TO-LEFT OVERRIDE inside a comment.
+    transformation.set_sol_src("return x; /* \xE2\x80\xAE */");
+    const auto refused = constructTransformationSolidityCode(transformation);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
 TEST_F(UnitTest, SolidityIdentifier_RejectsSpecialFunctionKeywords)
@@ -236,24 +255,24 @@ TEST_F(UnitTest, SolidityIdentifier_RejectsAssemblyKeyword)
     EXPECT_FALSE(pt::isValidSolidityIdentifier("assembly"));
 }
 
-TEST_F(UnitTest, CountUsedArgs_CountsOnePastTheHighestArgsIndex)
+TEST_F(UnitTest, EntityBodyText_RefusesControlsAndOversizedBodies)
 {
-    EXPECT_EQ(pt::countUsedArgs(""), 0U);
-    EXPECT_EQ(pt::countUsedArgs("return x;"), 0U);
-    EXPECT_EQ(pt::countUsedArgs("return x + args[0];"), 1U);
-    EXPECT_EQ(pt::countUsedArgs("return args[2] * args[0] + args[1];"), 3U);
-    EXPECT_EQ(pt::countUsedArgs("myargs[4]"), 5U);
-    EXPECT_EQ(pt::countUsedArgs("args[args[1]]"), 2U);
-    EXPECT_EQ(pt::countUsedArgs("args[] args[x] args[1 ] args[7"), 0U);
-    EXPECT_EQ(pt::countUsedArgs("args[4294967294]"), 4294967295U);
-    EXPECT_EQ(pt::countUsedArgs("args[4294967295]"), std::nullopt);
-    EXPECT_EQ(pt::countUsedArgs("args[99999999999999999999999]"), std::nullopt);
-}
+    EXPECT_FALSE(pt::checkEntityBodyText("return x;").has_value());
+    EXPECT_FALSE(pt::checkEntityBodyText("\tuint32 y = x;\r\n// caf\xC3\xA9\nreturn y;").has_value());
 
-TEST_F(UnitTest, CountUsedArgs_ScansAMegabyteOfSourceWithoutCrashing)
-{
-    const std::string digits = "args[" + std::string(1024 * 1024, '1');
-    EXPECT_EQ(pt::countUsedArgs(digits + "]"), std::nullopt);
-    EXPECT_EQ(pt::countUsedArgs(digits), 0U);
-    EXPECT_FALSE(countTransformationArgs(digits + "]").has_value());
+    // The literal's own terminating NUL, kept by the explicit length, is line 2, column 2.
+    const auto nul = pt::checkEntityBodyText(std::string("return x;\ny", 12));
+    ASSERT_TRUE(nul.has_value());
+    EXPECT_NE(nul->find("line 2, column 2"), std::string::npos);
+    EXPECT_TRUE(pt::checkEntityBodyText("return x;\x1B[2J").has_value());
+    EXPECT_TRUE(pt::checkEntityBodyText("return x;\x7F").has_value());
+    for(const std::string control : {"\xD8\x9C", "\xE2\x80\x8E", "\xE2\x80\x8F", "\xE2\x80\xAA", "\xE2\x80\xAE", "\xE2\x81\xA6", "\xE2\x81\xA9"})
+    {
+        EXPECT_TRUE(pt::checkEntityBodyText("return x; // " + control).has_value());
+    }
+    // Not a direction control: U+2030 PER MILLE SIGN shares the first two bytes.
+    EXPECT_FALSE(pt::checkEntityBodyText("// \xE2\x80\xB0").has_value());
+
+    EXPECT_FALSE(pt::checkEntityBodyText(std::string(pt::MAX_ENTITY_BODY_BYTES, ' ')).has_value());
+    EXPECT_TRUE(pt::checkEntityBodyText(std::string(pt::MAX_ENTITY_BODY_BYTES + 1, ' ')).has_value());
 }

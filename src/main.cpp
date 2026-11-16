@@ -3,6 +3,8 @@
 #include "feed_runtime.hpp"
 #include "registry_projector.hpp"
 #include "rpc.hpp"
+#include "logging.hpp"
+#include "storage_admission.hpp"
 #include <array>
 #include <exception>
 #include <sstream>
@@ -173,27 +175,14 @@ static bool _createDirectories(const dcn::config::Config & cfg)
     return true;
 }
 
-static void _configureLogger(const std::filesystem::path& logs_path)
+static void _configureLogger(const std::filesystem::path& logs_path, const unsigned int port, const bool verbose)
 {
     std::filesystem::create_directories(logs_path);
 
-    // Create sinks
-    auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-    const std::string log_name = dcn::utils::currentTimestamp() + "-DCNServer.log";
-    auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
-        (logs_path / log_name).string(), true);
-
-    // set different log levels per sink
-    console_sink->set_level(spdlog::level::info);
-    file_sink->set_level(spdlog::level::debug);
-    console_sink->set_pattern("[%T] [%^%l%$] %v");
-    file_sink->set_pattern("[%Y-%m-%d %H:%M:%S] [%l] %v");
-    
-    spdlog::logger logger("multi_sink", {console_sink, file_sink});
-    logger.set_level(spdlog::level::debug);
-    logger.flush_on(spdlog::level::info);
-
-    spdlog::set_default_logger(std::make_shared<spdlog::logger>(logger));
+    // Named by port, which no two running instances on a host share, so concurrent instances
+    // never write or rotate the same file, while a restart appends to its own.
+    spdlog::set_default_logger(dcn::utils::createLogger(logs_path / std::format("DCNServer-{}.log", port), verbose));
+    spdlog::flush_every(std::chrono::seconds(3));
 }
 
 static std::vector<int> _configureShutdownSignals()
@@ -620,7 +609,6 @@ int main(int argc, char* argv[])
     cfg.storage_path = cfg.bin_path.parent_path() / "storage";
 
     const bool terminal_configured = dcn::native::configureTerminal();
-    _configureLogger(cfg.logs_path);
 
     if(!terminal_configured)
     {
@@ -649,6 +637,14 @@ int main(int argc, char* argv[])
     arg_parser.addArg<bool>("--verbose", "Enable verbose logging");
     arg_parser.addArg<unsigned int>("--port", "Port to listen on");
     arg_parser.addArg<unsigned int>("--max-request-body", "Largest HTTP request body accepted, in bytes; larger requests are answered with 413");
+    arg_parser.addArg<unsigned int>("--sse-max-streams", "Maximum concurrent SSE streams (default 256)");
+    arg_parser.addArg<unsigned int>("--sse-max-streams-per-peer", "Maximum SSE streams per client address; IPv6 clients are grouped by /64 (default 16)");
+    arg_parser.addArg<std::string>("--trusted-proxies", "Comma-separated IP addresses of the reverse proxies in front of the server, whose X-Real-IP header names the client for per-client SSE and entity creation limits; the header is ignored from any other peer. Without it, every client behind a proxy shares one limit");
+    arg_parser.addArg<unsigned int>("--storage-max-entities", "Maximum retained local entity definitions (default 10000)");
+    arg_parser.addArg<unsigned int>("--storage-max-owner-entities", "Maximum local definitions per owner (default 256)");
+    arg_parser.addArg<unsigned int>("--storage-max-mib", "Budget in MiB for local entity definitions, counted in the entity directories of the storage root (default 10240)");
+    arg_parser.addArg<unsigned int>("--storage-max-owner-mib", "Retained definition bytes per owner in MiB (default 64)");
+    arg_parser.addArg<unsigned int>("--storage-min-free-mib", "Free-space reserve for local creation in MiB (default 512)");
     arg_parser.addArg<std::string>("--auth-origin", "Comma-separated origins of the sites users sign in through, e.g. https://decentralised.art; sign-in messages name only these (default http://localhost:<port>)");
     arg_parser.addArg<std::string>("--auth-secret-env", "Environment variable holding the key (at least 32 bytes) that signs sign-in nonces and access tokens; instances sharing it accept each other's (default: a random key per process)");
     arg_parser.addArg<std::string>("--chain-rpc", "Ethereum JSON-RPC endpoint URL used for event sync, execution and publication");
@@ -704,8 +700,51 @@ int main(int argc, char* argv[])
     }
     
     cfg.verbose = arg_parser.getArg<bool>("--verbose").value_or(false);
-
     cfg.port = arg_parser.getArg<unsigned int>("--port").value_or(dcn::DEFAULT_PORT);
+    if(cfg.port == 0 || cfg.port > 65535)
+    {
+        spdlog::error("--port must be between 1 and 65535");
+        return 1;
+    }
+    _configureLogger(cfg.logs_path, cfg.port, cfg.verbose);
+
+    const auto sse_max = arg_parser.getArg<unsigned int>("--sse-max-streams").value_or(256);
+    const auto sse_per_peer = arg_parser.getArg<unsigned int>("--sse-max-streams-per-peer").value_or(16);
+    auto & storage_limits = dcn::loader::localStorageAdmission().limits;
+    storage_limits.entities = arg_parser.getArg<unsigned int>("--storage-max-entities").value_or(10000);
+    storage_limits.owner_entities = arg_parser.getArg<unsigned int>("--storage-max-owner-entities").value_or(256);
+    storage_limits.bytes = 1024ULL * 1024 * arg_parser.getArg<unsigned int>("--storage-max-mib").value_or(10240);
+    storage_limits.owner_definition_bytes = 1024ULL * 1024 * arg_parser.getArg<unsigned int>("--storage-max-owner-mib").value_or(64);
+    storage_limits.free_bytes = 1024ULL * 1024 * arg_parser.getArg<unsigned int>("--storage-min-free-mib").value_or(512);
+    if(sse_max == 0 || sse_per_peer == 0 || storage_limits.entities == 0 || storage_limits.owner_entities == 0
+        || storage_limits.bytes <= dcn::loader::LOCAL_WRITE_HEADROOM || storage_limits.owner_definition_bytes == 0)
+    {
+        spdlog::error("Resource limits must be positive; storage must allow more than 16 MiB");
+        return 1;
+    }
+    std::vector<asio::ip::address> trusted_proxies;
+    if(const auto proxies_arg = arg_parser.getArg<std::string>("--trusted-proxies"))
+    {
+        std::istringstream proxies(*proxies_arg);
+        for(std::string proxy; std::getline(proxies, proxy, ',');)
+        {
+            std::error_code proxy_error;
+            const auto address = asio::ip::make_address(dcn::utils::trimView(proxy), proxy_error);
+            if(proxy_error)
+            {
+                spdlog::error("--trusted-proxies: '{}' is not an IP address", proxy);
+                return 1;
+            }
+            // The listener accepts IPv4 only, so no IPv6 proxy can ever be the socket peer.
+            if(address.is_v6() && !address.to_v6().is_v4_mapped())
+            {
+                spdlog::error("--trusted-proxies: '{}' is IPv6, but the server listens on IPv4 only", proxy);
+                return 1;
+            }
+            trusted_proxies.push_back(address);
+        }
+    }
+    dcn::server::StreamAdmission stream_admission(sse_max, sse_per_peer);
 
     cfg.max_request_body_size = arg_parser.getArg<unsigned int>("--max-request-body")
         .value_or(static_cast<unsigned int>(dcn::server::DEFAULT_MAX_BODY_SIZE));
@@ -922,6 +961,7 @@ int main(int argc, char* argv[])
 
     server.setIdleInterval(5000ms);
     server.setMaxBodySize(cfg.max_request_body_size);
+    server.setTrustedProxies(std::move(trusted_proxies));
 
     std::vector<std::shared_ptr<dcn::events::IEmittedLogSource>> event_sources;
     if(cfg.chain_ingestion.use_local_evm_source)
@@ -1171,7 +1211,7 @@ int main(int argc, char* argv[])
     server.addRoute({dcn::http::Method::OPTIONS, "/feed?limit=<uint>&before=<~string>&type=<~string>&include_unfinalized=<~uint>"}, dcn::OPTIONS_feed);
     server.addRoute({dcn::http::Method::GET, "/feed?limit=<uint>&before=<~string>&type=<~string>&include_unfinalized=<~uint>"}, dcn::GET_feed, std::ref(static_cast<dcn::feed::IFeedRepository &>(feed_runtime.feed())));
     server.addRoute({dcn::http::Method::OPTIONS, "/feed/stream?since_seq=<~uint>&limit=<~uint>"}, dcn::OPTIONS_feedStream);
-    server.addStreamingRoute({dcn::http::Method::GET, "/feed/stream?since_seq=<~uint>&limit=<~uint>"}, dcn::GET_feedStream, std::ref(static_cast<dcn::feed::IFeedRepository &>(feed_runtime.feed())));
+    server.addStreamingRoute({dcn::http::Method::GET, "/feed/stream?since_seq=<~uint>&limit=<~uint>"}, dcn::GET_feedStream, std::ref(static_cast<dcn::feed::IFeedRepository &>(feed_runtime.feed())), std::ref(stream_admission));
 
     const dcn::ChainAccess * chain_ptr = chain_access ? &*chain_access : nullptr;
 
@@ -1212,9 +1252,10 @@ int main(int argc, char* argv[])
     server.addRoute({dcn::http::Method::OPTIONS, "/simulate"},  dcn::OPTIONS_execute);
     server.addRoute({dcn::http::Method::POST, "/simulate"},     dcn::POST_simulate, std::ref(registry), std::ref(evm), std::cref(cfg));
 
-    if(!dcn::loader::ensurePTBuildVersion(cfg.storage_path))
+    dcn::loader::clearStorageScratch(cfg.storage_path);
+    if(const auto scanned = dcn::loader::localStorageAdmission().scan(cfg.storage_path); !scanned)
     {
-        spdlog::error("Failed to prepare PT Solidity build cache");
+        spdlog::error("Failed to inventory local storage: {}", scanned.error());
         return 1;
     }
 

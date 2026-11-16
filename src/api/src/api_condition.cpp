@@ -204,6 +204,16 @@ namespace dcn
             co_return response;
         }
 
+        if(const auto refused = entityCodeRefusal(request.getBody(), condition.args_count(), condition.sol_src()))
+        {
+            response.setCode(http::Code::BadRequest)
+                .setBodyWithContentLength(json {
+                    {"message", std::format("Failed to parse condition: {}", *refused)}
+                }.dump());
+
+            co_return response;
+        }
+
         if(auto refused = co_await admitLocalEntityName(registry, chain, pt::EntityKind::CONDITION, condition.name()))
         {
             co_return std::move(*refused);
@@ -213,28 +223,11 @@ namespace dcn
         condition_record.set_owner(chain::addressToHex(address));
         *condition_record.mutable_condition() = std::move(condition);
 
-        // args_count is chain-derivable from the source (matches the value registered on chain).
-        // Record it so the saved JSON artifact and the response carry it explicitly.
-        const auto args_count_res = countConditionArgs(condition_record.condition().sol_src());
-        if(!args_count_res)
-        {
-            response.setCode(http::Code::BadRequest)
-                .setBodyWithContentLength(json {
-                    {"message", std::format("Failed to parse condition: {}", args_count_res.error().message)}
-                }.dump());
-
-            co_return response;
-        }
-        condition_record.mutable_condition()->set_args_count(*args_count_res);
-
-        const auto deploy_res = co_await loader::deployCondition(evm, registry, condition_record, config.storage_path);
+        const auto deploy_res = co_await loader::deployCondition(
+            evm, registry, condition_record, config.storage_path, true, request.getClient());
         if(!deploy_res)
         {
-            response.setCode(http::Code::BadRequest)
-                .setBodyWithContentLength(json {
-                    {"message", std::format("Failed to deploy condition. Error: {}", deploy_res.error().kind)}
-                }.dump());
-
+            setDeployFailure(response, "condition", deploy_res.error());
             co_return response;
         }
 

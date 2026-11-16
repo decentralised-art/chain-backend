@@ -93,13 +93,11 @@ namespace dcn::evm
 
     evmc::bytes32 EVMStorage::get_storage(const evmc::address& addr, const evmc::bytes32& key) const noexcept
     {
-        if(account_exists(addr) == false) 
-        {
-            spdlog::error(std::format("get_storage : Account {} does not exist", addr));
-            return {};
-        }
-        if(_accounts.at(to_key(addr)).storage.find(key) == _accounts.at(to_key(addr)).storage.end()) return {};
-        return _accounts.at(to_key(addr)).storage.at(key);
+        // Contract code can query any address, so a missing account or slot is not an error.
+        const auto account = _accounts.find(to_key(addr));
+        if(account == _accounts.end()) return {};
+        const auto slot = account->second.storage.find(key);
+        return slot == account->second.storage.end() ? evmc::bytes32{} : slot->second;
     }
 
     evmc_storage_status EVMStorage::set_storage(const evmc::address& address, const evmc::bytes32& key, const evmc::bytes32& value) noexcept
@@ -197,28 +195,23 @@ namespace dcn::evm
 
     evmc::uint256be EVMStorage::get_balance(const evmc::address& addr) const noexcept
     {
-        if(account_exists(addr) == false) 
-        {
-            spdlog::error(std::format("get_balance : Account {} does not exist", addr));
-            return {};
-        }
-        return evmc::uint256be{_accounts.at(to_key(addr)).balance};
+        const auto account = _accounts.find(to_key(addr));
+        if(account == _accounts.end()) return {};
+        return evmc::uint256be{account->second.balance};
     }
 
     std::size_t EVMStorage::get_code_size(const evmc::address& addr) const noexcept
     {
-        return _accounts.at(to_key(addr)).code.size();
+        const auto account = _accounts.find(to_key(addr));
+        return account == _accounts.end() ? 0 : account->second.code.size();
     }
 
     evmc::bytes32 EVMStorage::get_code_hash(const evmc::address& addr) const noexcept
     {
-        if(account_exists(addr) == false) 
-        {
-            spdlog::error(std::format("get_code_hash : Account {} does not exist", addr));
-            return {};
-        }
+        const auto account = _accounts.find(to_key(addr));
+        if(account == _accounts.end()) return {};
 
-        const auto& code = _accounts.at(to_key(addr)).code;
+        const auto& code = account->second.code;
         evmc::bytes32 hash;
         dcn::crypto::Keccak256::getHash((const std::uint8_t*)code.data(), code.size(), hash.bytes);
         return hash;
@@ -229,11 +222,12 @@ namespace dcn::evm
                              std::uint8_t* buffer_data,
                              std::size_t buffer_size) const noexcept
     {
-        spdlog::debug(std::format("copy_code : Account {}, offset {}, buffer_size {}", addr, code_offset, buffer_size));
-        const auto& code = _accounts.at(to_key(addr)).code;
+        const auto account = _accounts.find(to_key(addr));
+        if (account == _accounts.end() || buffer_size == 0) return 0;
+
+        const auto& code = account->second.code;
         if (code_offset >= code.size())
         {
-            spdlog::error(std::format("copy_code : Invalid code offset: {}", code_offset));
             return 0;
         }
         std::size_t copy_size = std::min(buffer_size, code.size() - code_offset);

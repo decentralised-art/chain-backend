@@ -7,6 +7,7 @@
 #include "utils.hpp"
 #include "config.hpp"
 #include "route.hpp"
+#include "stream_admission.hpp"
 #include "parser.hpp"
 #include "pt.hpp"
 #include "auth.hpp"
@@ -60,6 +61,35 @@ namespace dcn
         const ChainAccess * chain,
         pt::EntityKind kind,
         const std::string & name);
+
+    /**
+     * @brief The status a failed build or deployment of an entity is answered with.
+     *
+     * Local storage refusals carry their own status: busy 503 and rate limited 429; owner
+     * quota 403; oversized definition 413; capacity exhausted 507. An unsaved definition and
+     * an UNKNOWN failure are the server's: 500. Every other failure is the request's: 400.
+     */
+    http::Code deployFailureCode(const pt::PTDeployError & error);
+
+    /**
+     * @brief "<failed>. Error: <kind>", followed by the error's message when it has one.
+     */
+    std::string deployFailureMessage(std::string_view failed, const pt::PTDeployError & error);
+
+    /**
+     * @brief Answers a failed local deployment of `entity` (e.g. "condition") with
+     * deployFailureCode, and Retry-After when the error carries one.
+     */
+    void setDeployFailure(http::Response & response, std::string_view entity, const pt::PTDeployError & error);
+
+    /**
+     * @brief Why a transformation or condition request cannot be compiled, or nullopt.
+     *
+     * The request body must state `args_count`, the number of arguments its function body
+     * reads, and `args_count` with `sol_src` must pass pt::checkEntityInput.
+     */
+    std::optional<std::string> entityCodeRefusal(
+        const std::string & request_body, std::uint32_t args_count, std::string_view sol_src);
 
 
     /**
@@ -315,7 +345,8 @@ namespace dcn
         std::vector<server::RouteArg> route_args,
         server::QueryArgsList query_args,
         std::chrono::steady_clock::time_point & deadline,
-        feed::IFeedRepository & feed_repo);
+        feed::IFeedRepository & feed_repo,
+        server::StreamAdmission & admission);
 
 
     /**

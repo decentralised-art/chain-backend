@@ -693,51 +693,15 @@ namespace dcn::registry
         }
 
         // The registry mirrors only chain-derivable state: a local entity's source stays in
-        // its retained definition, while args_count is stored for reads and validation.
+        // its retained definition, and its args_count is the one it was created with.
         static void normalizeForRegistry(TransformationRecord & record)
         {
-            auto * transformation = record.mutable_transformation();
-            if(transformation->sol_src().empty())
-            {
-                return;
-            }
-
-            const auto args_count = countTransformationArgs(transformation->sol_src());
-            if(args_count)
-            {
-                transformation->set_args_count(*args_count);
-            }
-            else
-            {
-                spdlog::warn(
-                    "Failed to compute args_count for transformation `{}`: {}",
-                    transformation->name(),
-                    args_count.error().message);
-            }
-            transformation->clear_sol_src();
+            record.mutable_transformation()->clear_sol_src();
         }
 
         static void normalizeForRegistry(ConditionRecord & record)
         {
-            auto * condition = record.mutable_condition();
-            if(condition->sol_src().empty())
-            {
-                return;
-            }
-
-            const auto args_count = countConditionArgs(condition->sol_src());
-            if(args_count)
-            {
-                condition->set_args_count(*args_count);
-            }
-            else
-            {
-                spdlog::warn(
-                    "Failed to compute args_count for condition `{}`: {}",
-                    condition->name(),
-                    args_count.error().message);
-            }
-            condition->clear_sol_src();
+            record.mutable_condition()->clear_sol_src();
         }
 
         template<typename KeyT>

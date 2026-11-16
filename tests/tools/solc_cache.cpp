@@ -59,7 +59,7 @@ namespace
 
     std::optional<Compilation> parseCompilation(const std::vector<std::string> & args)
     {
-        static const std::set<std::string> options_with_value{"--evm-version", "--optimize-runs"};
+        static const std::set<std::string> options_with_value{"--evm-version", "--optimize-runs", "--combined-json"};
 
         Compilation compilation;
         fs::path base_path;

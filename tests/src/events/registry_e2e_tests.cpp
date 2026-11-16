@@ -152,7 +152,6 @@ TEST_F(UnitTest, Events_Registry_E2E_ConnectorAndTransformationMaterializeInBoth
         tf_record.set_owner(owner_hex);
         tf_record.mutable_transformation()->set_name(tf_name);
         tf_record.mutable_transformation()->set_sol_src("return x * 2;");
-        tf_record.mutable_transformation()->set_args_count(1);
 
         const auto tf_result = co_await loader::deployTransformation(
             evm, registry, tf_record, storage_path, /*persist_json=*/false);

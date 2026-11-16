@@ -41,6 +41,10 @@ if(MSVC)
         /W4 # Enables aggressive compiler warnings
         /w14062 # Warns on an enumerator a switch does not handle, as -Wswitch does
         /wd4100 # Unreferenced parameters are allowed, as -Wno-unused-parameter does
+        # The optimizer reports unreachable code (C4702) in third-party templates such as
+        # abseil's hash tables wherever project code instantiates them, and external-header
+        # suppression does not reach optimizer warnings. Debug builds keep the warning.
+        $<$<NOT:$<CONFIG:Debug>>:/wd4702>
         /WX # Treat warnings as errors
     )
     add_compile_definitions(

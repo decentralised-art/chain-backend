@@ -812,11 +812,14 @@ TEST_F(UnitTest, PT_Publication_CompileErrors_SeparateRejectedSourceFromLocalFai
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error().kind, evm::CompileError::Kind::REJECTED);
 
+    EXPECT_TRUE(std::filesystem::is_empty(fixture.storage_path / "build"));
+
     const std::string valid = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\ncontract Fine { function f() external pure returns (uint256) { return 1; } }\n";
     const auto compiled = runAwaitable(fixture.io_context, fixture.evm_instance->compileSource(
         "Fine.sol", valid, "Fine", fixture.storage_path / "fine"));
     ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
     EXPECT_FALSE(compiled->runtime_code.empty());
+    EXPECT_TRUE(std::filesystem::is_empty(fixture.storage_path / "fine"));
 
     const auto blocked = fixture.storage_path / "blocked";
     {

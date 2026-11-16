@@ -27,8 +27,13 @@ namespace dcn::native {
     std::pair<int, std::string> runProcess(
         const std::string& command,
         std::vector<std::string> args,
-        std::optional<std::chrono::milliseconds> timeout)
+        std::optional<std::chrono::milliseconds> timeout,
+        std::optional<std::size_t> memory_limit)
     {
+        // macOS accepts no enforceable per-process memory limit; the timeout still bounds
+        // the run.
+        (void)memory_limit;
+
         const bool has_path_separator = command.find('/') != std::string::npos;
         if (has_path_separator && access(command.c_str(), X_OK) != 0)
         {

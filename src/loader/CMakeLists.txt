@@ -12,6 +12,7 @@ add_module(NAME "Loader"
     "${PROJECT_PREFIX}::Parser"
     "${PROJECT_PREFIX}::Registry"
     "${PROJECT_PREFIX}::Storage"
+    "${PROJECT_PREFIX}::File"
     "${PROJECT_PREFIX}::Crypto"
     "${PROJECT_PREFIX}::Chain"
 

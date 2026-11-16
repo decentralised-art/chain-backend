@@ -567,7 +567,7 @@ TEST_F(UnitTest, Registry_AddCondition_IsIdempotentForExactDuplicateAndRejectsCo
 }
 
 
-TEST_F(UnitTest, Registry_AddTransformation_StripsSolSrcAndRecordsArgsCount)
+TEST_F(UnitTest, Registry_AddTransformation_StripsSolSrcAndKeepsArgsCount)
 {
     asio::io_context io_context;
     registry::Registry registry(io_context);
@@ -575,6 +575,7 @@ TEST_F(UnitTest, Registry_AddTransformation_StripsSolSrcAndRecordsArgsCount)
     const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA1));
     TransformationRecord record = makeTransformationRecord("RT_TRANSFORM", owner_hex);
     record.mutable_transformation()->set_sol_src("return x + args[0] + args[2];");
+    record.mutable_transformation()->set_args_count(3);
 
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformation(makeAddressFromByte(0x01), record)));
 
@@ -584,13 +585,12 @@ TEST_F(UnitTest, Registry_AddTransformation_StripsSolSrcAndRecordsArgsCount)
 
     EXPECT_EQ((*handle)->transformation().name(), "RT_TRANSFORM");
     EXPECT_EQ((*handle)->owner(), owner_hex);
-    // args[0] and args[2] referenced -> chain-derivable args_count is 3.
     EXPECT_EQ((*handle)->transformation().args_count(), 3u);
     // sol_src is local-only and must never be mirrored in the registry.
     EXPECT_TRUE((*handle)->transformation().sol_src().empty());
 }
 
-TEST_F(UnitTest, Registry_AddCondition_StripsSolSrcAndRecordsArgsCount)
+TEST_F(UnitTest, Registry_AddCondition_StripsSolSrcAndKeepsArgsCount)
 {
     asio::io_context io_context;
     registry::Registry registry(io_context);
@@ -598,6 +598,7 @@ TEST_F(UnitTest, Registry_AddCondition_StripsSolSrcAndRecordsArgsCount)
     const std::string owner_hex = evmc::hex(makeAddressFromByte(0xB2));
     ConditionRecord record = makeConditionRecord("RT_CONDITION", owner_hex);
     record.mutable_condition()->set_sol_src("return args[0] > 0;");
+    record.mutable_condition()->set_args_count(1);
 
     ASSERT_TRUE(runAwaitable(io_context, registry.addCondition(makeAddressFromByte(0x02), record)));
 

@@ -204,6 +204,16 @@ namespace dcn
             co_return response;
         }
 
+        if(const auto refused = entityCodeRefusal(request.getBody(), transformation.args_count(), transformation.sol_src()))
+        {
+            response.setCode(http::Code::BadRequest)
+                .setBodyWithContentLength(json {
+                    {"message", std::format("Failed to parse transformation: {}", *refused)}
+                }.dump());
+
+            co_return response;
+        }
+
         if(auto refused = co_await admitLocalEntityName(registry, chain, pt::EntityKind::TRANSFORMATION, transformation.name()))
         {
             co_return std::move(*refused);
@@ -213,28 +223,11 @@ namespace dcn
         transformation_record.set_owner(chain::addressToHex(address));
         *transformation_record.mutable_transformation() = std::move(transformation);
 
-        // args_count is chain-derivable from the source (matches the value registered on chain).
-        // Record it so the saved JSON artifact and the response carry it explicitly.
-        const auto args_count_res = countTransformationArgs(transformation_record.transformation().sol_src());
-        if(!args_count_res)
-        {
-            response.setCode(http::Code::BadRequest)
-                .setBodyWithContentLength(json {
-                    {"message", std::format("Failed to parse transformation: {}", args_count_res.error().message)}
-                }.dump());
-
-            co_return response;
-        }
-        transformation_record.mutable_transformation()->set_args_count(*args_count_res);
-
-        const auto deploy_res = co_await loader::deployTransformation(evm, registry, transformation_record, config.storage_path);
+        const auto deploy_res = co_await loader::deployTransformation(
+            evm, registry, transformation_record, config.storage_path, true, request.getClient());
         if(!deploy_res)
         {
-            response.setCode(http::Code::BadRequest)
-                .setBodyWithContentLength(json {
-                    {"message", std::format("Failed to deploy transformation. Error: {}", deploy_res.error().kind)}
-                }.dump());
-
+            setDeployFailure(response, "transformation", deploy_res.error());
             co_return response;
         }
 

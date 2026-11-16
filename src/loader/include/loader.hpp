@@ -15,7 +15,10 @@
 
 namespace dcn::loader
 {
-    bool ensurePTBuildVersion(const std::filesystem::path & storage_path);
+    /// Removes compiler scratch from the entity build directories and definitions staged but
+    /// never committed, once they are an hour old: younger ones may belong to another process
+    /// using the same storage. Saved definitions are untouched; what cannot be removed is logged.
+    void clearStorageScratch(const std::filesystem::path & storage_path);
 
     /// Identifies the complete PT Solidity source tree the server deploys from. Recorded
     /// in the deployment manifest; an artifact records only the sources it compiled.
@@ -66,24 +69,31 @@ namespace dcn::loader
         const std::filesystem::path & storage_path,
         const chain::Address & target_registry);
 
+    /// Deploys the entity on the local EVM. With `persist_json` it is a creation: admitted by
+    /// localStorageAdmission() for its owner and `client` (who asked, see server::clientKey;
+    /// empty for none), and its definition is saved. Without it, the entity is rebuilt from a
+    /// definition already stored.
     asio::awaitable<std::expected<chain::Address, pt::PTDeployError>> deployConnector(
         evm::EVM & evm,
         registry::Registry & registry,
         ConnectorRecord connector,
         const std::filesystem::path & storage_path,
-        bool persist_json = true);
+        bool persist_json = true,
+        std::string client = {});
     asio::awaitable<std::expected<chain::Address, pt::PTDeployError>> deployTransformation(
         evm::EVM & evm,
         registry::Registry & registry,
         TransformationRecord transformation,
         const std::filesystem::path & storage_path,
-        bool persist_json = true);
+        bool persist_json = true,
+        std::string client = {});
     asio::awaitable<std::expected<chain::Address, pt::PTDeployError>> deployCondition(
         evm::EVM & evm,
         registry::Registry & registry,
         ConditionRecord condition,
         const std::filesystem::path & storage_path,
-        bool persist_json = true);
+        bool persist_json = true,
+        std::string client = {});
 
     asio::awaitable<bool> importJsonStorageToDatabase(
         evm::EVM & evm,

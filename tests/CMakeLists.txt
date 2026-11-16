@@ -152,6 +152,7 @@ add_executable("${UNIT_TEST_TARGET}"
     "src/chain_abi.cpp"
     "src/native_process.cpp"
     "src/evm_storage.cpp"
+    "src/resource_limits.cpp"
     "src/solc_cache.cpp"
 
     # --- rpc module test files ---

@@ -404,6 +404,7 @@ TEST_F(UnitTest, PT_ProxyUpgrade_RunnerUpgradePreservesGeneratedContext)
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name("PersistTransformation");
     transformation_record.mutable_transformation()->set_sol_src("return x + uint32(args[0]);");
+    transformation_record.mutable_transformation()->set_args_count(1);
     transformation_record.set_owner(owner_hex);
 
     ConditionRecord condition_record;

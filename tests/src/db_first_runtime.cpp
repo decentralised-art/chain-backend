@@ -1,10 +1,12 @@
 #include "unit-tests.hpp"
+#include "storage_admission.hpp"
 #include "test_connector_helpers.hpp"
 #include "events_test_harness.hpp"
 
 #include <array>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <fstream>
 #include <optional>
 #include <string>
@@ -1077,6 +1079,64 @@ TEST_F(UnitTest, API_PostTransformation_DuplicateAfterRestartReturnsAlreadyRegis
     }
 }
 
+// A creation refused for local capacity is the server's condition, not the client's:
+// it is answered 507 and nothing is compiled or stored.
+TEST_F(UnitTest, API_PostTransformation_StorageAdmissionRefusalReturnsInsufficientStorage)
+{
+    const auto storage_path = makeTestPath("post_transformation_storage_refused");
+    PathScope storage_scope(storage_path);
+    ASSERT_TRUE(prepareStorageLayout(storage_path));
+
+    auto & limits = loader::localStorageAdmission().limits;
+    struct RestoreLimits
+    {
+        loader::StorageLimits & limits;
+        loader::StorageLimits saved;
+        ~RestoreLimits() { limits = saved; }
+    } restore{limits, limits};
+    limits.free_bytes = std::numeric_limits<std::uintmax_t>::max();
+
+    const chain::Address caller = makeAddressFromByte(0x5D);
+    config::Config cfg;
+    cfg.storage_path = storage_path;
+
+    Transformation transformation;
+    transformation.set_name("tx_storage_refused");
+    transformation.set_sol_src("return x + 1;");
+    const auto transformation_json_res = parse::parseToJson(transformation, parse::use_protobuf);
+    ASSERT_TRUE(transformation_json_res.has_value());
+
+    asio::io_context io_context;
+    registry::Registry registry(io_context, (storage_path / "registry.sqlite").string());
+    auth::AuthManager auth_manager(io_context);
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+
+    http::Request request;
+    request.setMethod(http::Method::POST)
+           .setPath(http::URL("/transformation"))
+           .setVersion("HTTP/1.1")
+           .setBody(*transformation_json_res)
+           .setHeader(http::Header::Authorization, std::format("Bearer {}", auth_manager.generateAccessToken(caller)));
+
+    const auto response = runAwaitable(
+        io_context,
+        POST_transformation(
+            request,
+            std::vector<server::RouteArg>{},
+            server::QueryArgsList{},
+            auth_manager,
+            registry,
+            evm_instance,
+            cfg));
+
+    ASSERT_EQ(response.getCode(), http::Code::InsufficientStorage);
+    const auto body = json::parse(response.getBody(), nullptr, false);
+    ASSERT_FALSE(body.is_discarded());
+    EXPECT_EQ(body["message"], "Failed to deploy transformation. Error: Local storage capacity exhausted");
+    EXPECT_FALSE(std::filesystem::exists(storage_path / "transformations" / "tx_storage_refused.json"));
+}
+
 TEST_F(UnitTest, API_PostCondition_DuplicateAfterRestartReturnsAlreadyRegistered)
 {
     ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
@@ -1332,13 +1392,11 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
     io_context.run();
 
     const std::string owner_hex = chain::addressToHex(makeAddressFromByte(0x56));
-    const auto transformation_record = makeTransformationRecord(
-        "BiasedTx", owner_hex,
-        "return x + uint32(bias);\n}\nuint256 bias = 7;\nfunction unusedTail() internal pure {");
+    // This server only accepts a function body, so its own version adds the 7 in the body.
+    const auto transformation_record = makeTransformationRecord("BiasedTx", owner_hex, "return x + 7;");
     ConnectorRecord connector_record = makeConnectorRecord("ChainConnector", owner_hex);
     addConnectorDimension(connector_record, "", "BiasedTx");
 
-    // What another server published: its creation code and publication hashes.
     ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(
         publisher_evm, publisher_registry, transformation_record, publisher_storage)).has_value());
     const auto transformation_publication = runAwaitable(io_context, loader::prepareTransformationPublication(
@@ -1347,6 +1405,29 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
         publisher_evm, connector_record, publisher_storage, makeAddressFromByte(0xAB)));
     ASSERT_TRUE(transformation_publication.has_value());
     ASSERT_TRUE(connector_publication.has_value());
+
+    // What another publisher put on chain: a transformation keeping its bias in a state
+    // variable its constructor initializes, which only creation code can reproduce.
+    const auto biased = runAwaitable(io_context, publisher_evm.compileSource(
+        "BiasedTx.sol",
+        "//SPDX-License-Identifier: MIT\n"
+        "pragma solidity ^0.8.0;\n"
+        "import \"transformation/TransformationBase.sol\";\n"
+        "contract BiasedTx is TransformationBase{\n"
+        "constructor(bytes32 contentHash_, bytes32 metadataHash_) TransformationBase(\"BiasedTx\",0, contentHash_, metadataHash_){}\n"
+        "uint256 bias = 7;\n"
+        "function _runImpl(uint32 x, uint32 [] memory) internal view virtual override returns (uint32){ return x + uint32(bias); }\n"
+        "}",
+        "BiasedTx",
+        publisher_storage / "transformations" / "build"));
+    ASSERT_TRUE(biased.has_value()) << biased.error().message;
+    loader::PreparedPublication biased_publication = *transformation_publication;
+    biased_publication.creation_code = biased->creation_code;
+    const auto & content_hash = biased_publication.publication.content_hash;
+    const auto & metadata_hash = biased_publication.publication.metadata_hash;
+    biased_publication.creation_code.insert(biased_publication.creation_code.end(), content_hash.bytes, content_hash.bytes + 32);
+    biased_publication.creation_code.insert(biased_publication.creation_code.end(), metadata_hash.bytes, metadata_hash.bytes + 32);
+    biased_publication.publication.runtime_code_hash = chain::keccakBytes(biased->runtime_code);
 
     config::Config cfg;
     const auto simulate = [&](registry::Registry & registry, evm::EVM & evm, const std::filesystem::path & storage)
@@ -1383,7 +1464,7 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
     TransformationRecord chain_transformation = transformation_record;
     chain_transformation.mutable_transformation()->clear_sol_src();
     ASSERT_TRUE(runAwaitable(io_context, chain_registry.addTransformationVersion(
-        chainSource(*transformation_publication, -1), transformation_address, chain_transformation)));
+        chainSource(biased_publication, -1), transformation_address, chain_transformation)));
     ASSERT_TRUE(runAwaitable(io_context, chain_registry.addConnectorVersion(
         chainSource(*connector_publication, 3), connector_address, connector_record)));
     ASSERT_FALSE(runAwaitable(io_context, chain_registry.hasLocalEntity(pt::EntityKind::CONNECTOR, "ChainConnector")));
@@ -1396,7 +1477,7 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
 
     const std::string source_id = chainSource(*connector_publication, 3).source_id;
     ASSERT_TRUE(runAwaitable(io_context, chain_registry.putChainCreationCode(
-        source_id, transformation_address, transformation_publication->creation_code)));
+        source_id, transformation_address, biased_publication.creation_code)));
     ASSERT_TRUE(runAwaitable(io_context, chain_registry.putChainCreationCode(
         source_id, connector_address, connector_publication->creation_code)));
     const auto from_chain = simulate(chain_registry, chain_evm, chain_storage);

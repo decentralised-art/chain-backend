@@ -147,9 +147,23 @@ namespace dcn::http
              */
             const URL & getPath() const;
 
+            /**
+             * @brief Sets who sent the request, as the server identifies the client of its
+             * connection for per-client limits.
+             * @param[in] client The client key.
+             */
+            Request& setClient(std::string client);
+
+            /**
+             * @brief Gets who sent the request; empty when it did not arrive over a connection.
+             * @return The client key.
+             */
+            const std::string & getClient() const;
+
         private:
             Method _method;
             URL _path;
+            std::string _client;
     };
 
     class Response : public MessageBase

@@ -1,4 +1,5 @@
 #include "unit-tests.hpp"
+#include "storage_admission.hpp"
 
 #include <array>
 #include <chrono>
@@ -201,6 +202,7 @@ namespace
             TransformationRecord transformation_record;
             transformation_record.mutable_transformation()->set_name("DeployTransformation");
             transformation_record.mutable_transformation()->set_sol_src("return x + uint32(args[0]);");
+            transformation_record.mutable_transformation()->set_args_count(1);
             transformation_record.set_owner(owner_hex);
 
             ConditionRecord condition_record;
@@ -445,6 +447,118 @@ TEST_F(UnitTest, PT_Deploy_Connector_DuplicateName_ReturnsConnectorAlreadyRegist
     EXPECT_EQ(second_connector_deploy_result.error().kind, pt::PTDeployError::Kind::CONNECTOR_ALREADY_REGISTERED);
 }
 
+// The definition is staged before publication: a refused publication leaves no file of
+// its own and never replaces the definition of an entity that already has the name.
+TEST_F(UnitTest, PT_Deploy_Transformation_RefusedPublicationKeepsDefinitionsConsistent)
+{
+    ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
+    ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts")) << std::format("Missing PT contracts directory at '{}'", (ptPath() / "contracts").string());
+
+    const auto storage_path = makeDeployStoragePath();
+    ASSERT_TRUE(prepareDeployStorageDirectories(storage_path));
+
+    asio::io_context io_context;
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+
+    registry::Registry registry(io_context);
+    const chain::Address owner = makeAddressFromSuffix("pt_save_order_owner");
+    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+
+    TransformationRecord unsaved;
+    unsaved.mutable_transformation()->set_name("UnsavedTransformation");
+    unsaved.mutable_transformation()->set_sol_src("return x;");
+    unsaved.set_owner(evmc::hex(owner));
+    ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, unsaved, storage_path, false)));
+
+    const auto unsaved_path = storage_path / "transformations" / "UnsavedTransformation.json";
+    const auto refused = runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, unsaved, storage_path));
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().kind, pt::PTDeployError::Kind::TRANSFORMATION_ALREADY_REGISTERED);
+    EXPECT_FALSE(std::filesystem::exists(unsaved_path));
+
+    TransformationRecord saved = unsaved;
+    saved.mutable_transformation()->set_name("SavedTransformation");
+    ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, saved, storage_path)));
+    const auto saved_path = storage_path / "transformations" / "SavedTransformation.json";
+    const auto original = file::loadTextFile(saved_path);
+    ASSERT_TRUE(original);
+
+    saved.mutable_transformation()->set_sol_src("return x + 1;");
+    const auto duplicate = runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, saved, storage_path));
+    ASSERT_FALSE(duplicate);
+    EXPECT_EQ(duplicate.error().kind, pt::PTDeployError::Kind::TRANSFORMATION_ALREADY_REGISTERED);
+    EXPECT_EQ(file::loadTextFile(saved_path), original);
+    for(const auto & entry : std::filesystem::directory_iterator(storage_path / "transformations"))
+    {
+        EXPECT_NE(entry.path().extension(), ".tmp") << entry.path().string();
+    }
+}
+
+// Admission runs before anything is compiled or staged. A saved definition counts toward
+// its owner at once, without waiting for the storage root to be walked again.
+TEST_F(UnitTest, PT_Deploy_Transformation_StorageAdmissionGatesPersistedCreation)
+{
+    ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
+    ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts")) << std::format("Missing PT contracts directory at '{}'", (ptPath() / "contracts").string());
+
+    const auto storage_path = makeDeployStoragePath();
+    ASSERT_TRUE(prepareDeployStorageDirectories(storage_path));
+
+    auto & limits = loader::localStorageAdmission().limits;
+    struct RestoreLimits
+    {
+        loader::StorageLimits & limits;
+        loader::StorageLimits saved;
+        ~RestoreLimits() { limits = saved; }
+    } restore{limits, limits};
+
+    asio::io_context io_context;
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+
+    registry::Registry registry(io_context);
+    const chain::Address owner = makeAddressFromSuffix("pt_quota_owner");
+    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+
+    const auto record = [&](const std::string & name)
+    {
+        TransformationRecord transformation;
+        transformation.mutable_transformation()->set_name(name);
+        transformation.mutable_transformation()->set_sol_src("return x;");
+        transformation.set_owner(evmc::hex(owner));
+        return transformation;
+    };
+    const auto deploy = [&](const std::string & name)
+    {
+        return runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, record(name), storage_path));
+    };
+
+    limits.owner_entities = 1;
+    ASSERT_TRUE(deploy("QuotaFirst"));
+
+    const auto over_quota = deploy("QuotaSecond");
+    ASSERT_FALSE(over_quota);
+    EXPECT_EQ(over_quota.error().kind, pt::PTDeployError::Kind::STORAGE_OWNER_QUOTA);
+
+    limits.owner_entities = 2;
+    limits.interval = std::chrono::hours(1);
+    const auto too_soon = deploy("QuotaSecond");
+    ASSERT_FALSE(too_soon);
+    EXPECT_EQ(too_soon.error().kind, pt::PTDeployError::Kind::STORAGE_RATE_LIMITED);
+
+    // Runtime replays are not creations and are never gated.
+    ASSERT_TRUE(runAwaitable(io_context,
+        loader::deployTransformation(evm_instance, registry, record("QuotaReplay"), storage_path, false)));
+
+    limits.interval = {};
+    ASSERT_TRUE(deploy("QuotaSecond"));
+    EXPECT_TRUE(std::filesystem::exists(storage_path / "transformations" / "QuotaSecond.json"));
+    EXPECT_FALSE(std::filesystem::exists(storage_path / "transformations" / "QuotaReplay.json"));
+}
+
 TEST_F(UnitTest, PT_Connector_ConnectorAddedEvent_ExposesStaticRunningInstances)
 {
     ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
@@ -584,11 +698,13 @@ TEST_F(UnitTest, PT_Deploy_TransformationAndCondition_StoreTheirRuntimeCodeInThe
     TransformationRecord transformation;
     transformation.mutable_transformation()->set_name("StoredCodeAdd");
     transformation.mutable_transformation()->set_sol_src("return x + args[0];");
+    transformation.mutable_transformation()->set_args_count(1);
     transformation.set_owner(owner_hex);
 
     ConditionRecord condition;
     condition.mutable_condition()->set_name("StoredCodeCheck");
     condition.mutable_condition()->set_sol_src("return args[0] > 0;");
+    condition.mutable_condition()->set_args_count(1);
     condition.set_owner(owner_hex);
 
     const auto transformation_prepared = runAwaitable(
@@ -612,4 +728,181 @@ TEST_F(UnitTest, PT_Deploy_TransformationAndCondition_StoreTheirRuntimeCodeInThe
     ASSERT_TRUE(condition_code.has_value());
     EXPECT_EQ(*transformation_code, transformation_prepared->runtime_code);
     EXPECT_EQ(*condition_code, condition_prepared->runtime_code);
+}
+
+// A transformation or condition is only the body of its view function. Each escape below
+// compiles, so it is the syntax tree check that refuses it, before anything is deployed.
+TEST_F(UnitTest, PT_Deploy_EntityCode_IsConfinedToTheFunctionBody)
+{
+    ASSERT_TRUE(std::filesystem::exists(solcPath()));
+    ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts"));
+
+    const auto storage_path = makeDeployStoragePath();
+    ASSERT_TRUE(prepareDeployStorageDirectories(storage_path));
+
+    asio::io_context io_context;
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("pt_body_owner"));
+
+    const auto prepare = [&](const pt::EntityKind kind, const std::string & name, const std::string & body)
+    {
+        if(kind == pt::EntityKind::TRANSFORMATION)
+        {
+            TransformationRecord record;
+            record.mutable_transformation()->set_name(name);
+            record.mutable_transformation()->set_sol_src(body);
+            record.mutable_transformation()->set_args_count(1);
+            record.set_owner(owner_hex);
+            return runAwaitable(io_context, loader::prepareTransformationPublication(evm_instance, record, storage_path));
+        }
+        ConditionRecord record;
+        record.mutable_condition()->set_name(name);
+        record.mutable_condition()->set_sol_src(body);
+        record.mutable_condition()->set_args_count(1);
+        record.set_owner(owner_hex);
+        return runAwaitable(io_context, loader::prepareConditionPublication(evm_instance, record, storage_path));
+    };
+
+    struct Case
+    {
+        pt::EntityKind kind;
+        std::string name;
+        std::string body;
+    };
+    const std::array<Case, 8> escapes{{
+        // A state variable whose initializer runs in the constructor.
+        {pt::EntityKind::TRANSFORMATION, "EscapeInitializer",
+            "return x; } uint256 private _a = _f(); function _f() internal pure returns (uint256) { return 1;"},
+        {pt::EntityKind::TRANSFORMATION, "EscapeReceive",
+            "return x; } receive() external payable {} function _g() internal pure returns (uint32) { return 0;"},
+        {pt::EntityKind::TRANSFORMATION, "EscapeFallback",
+            "return x; } fallback() external {} function _g() internal pure returns (uint32) { return 0;"},
+        {pt::EntityKind::TRANSFORMATION, "EscapeMutator",
+            "return x; } uint256 private _s; function poke() external { _s = 1; } function _g() internal pure returns (uint32) { return 0;"},
+        {pt::EntityKind::TRANSFORMATION, "EscapeOverride",
+            "return x; } function runRange(uint32, uint32, uint32, uint32[] calldata) external pure override "
+            "returns (uint32[] memory out) { out = new uint32[](0);"},
+        {pt::EntityKind::TRANSFORMATION, "EscapeContract",
+            "return x; } } contract Extra { function f() external {} } contract Extra2 { function g() internal pure returns (uint32) { return 0;"},
+        {pt::EntityKind::TRANSFORMATION, "EscapeFreeFunction",
+            "return x; } } function freeF() pure returns (uint32) { return 0; } contract Extra3 { function g() internal pure returns (uint32) { return 0;"},
+        {pt::EntityKind::CONDITION, "EscapeCondition",
+            "return true; } function poke() external {} function _h() internal pure returns (bool) { return true;"},
+    }};
+    for(const auto & [kind, name, body] : escapes)
+    {
+        const auto prepared = prepare(kind, name, body);
+        ASSERT_FALSE(prepared) << name;
+        EXPECT_EQ(prepared.error().kind, pt::PTDeployError::Kind::CODE_OUTSIDE_BODY) << name;
+        EXPECT_NE(prepared.error().message.find("at line 1, column "), std::string::npos) << name << ": " << prepared.error().message;
+    }
+
+    // Anything a view function allows stays permitted: loops, oracle reads through staticcall,
+    // block values, assembly that ends the call, braces inside strings and comments.
+    EXPECT_TRUE(prepare(pt::EntityKind::TRANSFORMATION, "AcceptedBody",
+        "uint32 y = x;\n"
+        "for (uint32 i = 0; i < 3; i++) { y += 1; }\n"
+        "string memory braces = \"}}{\"; /* } */\n"
+        "(bool ok, bytes memory data) = address(0x1234).staticcall(abi.encodeWithSignature(\"value()\"));\n"
+        "if (ok && data.length == 32) { y += uint32(abi.decode(data, (uint256))); }\n"
+        "if (block.timestamp == 0) { assembly { mstore(0, 7) return(0, 32) } }\n"
+        "return y + uint32(bytes(braces).length) - 6 + args[0] - args[0];\n"
+        "// } trailing comment"));
+    EXPECT_TRUE(prepare(pt::EntityKind::CONDITION, "AcceptedCondition", "return args[0] > 0 && block.number > 0;"));
+    // An index the compiler cannot know stays the body's own concern.
+    EXPECT_TRUE(prepare(pt::EntityKind::TRANSFORMATION, "AcceptedDynamicIndex", "uint32 i = x; return args[i];"));
+    // The file name of an imported PT source unit: its own syntax tree is still the one checked.
+    EXPECT_TRUE(prepare(pt::EntityKind::TRANSFORMATION, "PTEntity", "return x;"));
+
+    // The base contract takes exactly args_count arguments, so a literal index at or past it
+    // always reverts: refused, with where it is read.
+    for(const auto & [kind, name, body] : std::array<Case, 3>{{
+        {pt::EntityKind::TRANSFORMATION, "ArgsPastCount", "return x + args[1];"},
+        {pt::EntityKind::TRANSFORMATION, "ArgsPastCountHex", "return x + args[0x01];"},
+        {pt::EntityKind::CONDITION, "ArgsPastCountCondition", "return args[2] > 0;"}}})
+    {
+        const auto prepared = prepare(kind, name, body);
+        ASSERT_FALSE(prepared) << name;
+        EXPECT_EQ(prepared.error().kind, pt::PTDeployError::Kind::INVALID_INPUT) << name;
+        EXPECT_NE(prepared.error().message.find("reads past args_count 1"), std::string::npos) << prepared.error().message;
+    }
+    const auto past = prepare(pt::EntityKind::TRANSFORMATION, "ArgsPastCountAt", "return x + args[1];");
+    ASSERT_FALSE(past);
+    EXPECT_EQ(past.error().message, "args[1] at line 1, column 12 reads past args_count 1");
+
+    // State changes inside the body never compile: the function is view.
+    for(const auto & [name, body] : std::array<std::pair<std::string, std::string>, 3>{{
+        {"RejectedSstore", "assembly { sstore(0, 1) } return x;"},
+        {"RejectedCall", "(bool ok, ) = address(0x1234).call(\"\"); return ok ? x : 0;"},
+        {"RejectedSelfdestruct", "selfdestruct(payable(address(0))); return x;"}}})
+    {
+        const auto prepared = prepare(pt::EntityKind::TRANSFORMATION, name, body);
+        ASSERT_FALSE(prepared) << name;
+        EXPECT_EQ(prepared.error().kind, pt::PTDeployError::Kind::INVALID_INPUT) << name;
+    }
+}
+
+// The check compares the whole syntax tree with the template, including where the body block
+// ends, so a tree solc could produce for an escape it accepted is refused too.
+TEST_F(UnitTest, PT_EntityContract_RefusesAnyTreeThatDiffersFromTheTemplate)
+{
+    ASSERT_TRUE(std::filesystem::exists(solcPath()));
+    ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts"));
+
+    const auto storage_path = makeDeployStoragePath();
+    ASSERT_TRUE(prepareDeployStorageDirectories(storage_path));
+
+    asio::io_context io_context;
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+
+    Transformation transformation;
+    transformation.set_name("TreeProbe");
+    transformation.set_sol_src("return x;");
+    const auto generated = constructTransformationSolidityCode(transformation);
+    ASSERT_TRUE(generated.has_value());
+    const auto compiled = runAwaitable(io_context, evm_instance.compileSource(
+        "TreeProbe.sol", generated->code, "TreeProbe", storage_path / "transformations" / "build", true));
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+    ASSERT_FALSE(compiled->ast.empty());
+
+    const auto check = [&](const json & ast)
+    {
+        return pt::checkEntityContract(pt::EntityKind::TRANSFORMATION, "TreeProbe", *generated, ast.dump());
+    };
+    const json ast = json::parse(compiled->ast);
+    ASSERT_TRUE(check(ast).has_value());
+    EXPECT_FALSE(pt::checkEntityContract(pt::EntityKind::CONDITION, "TreeProbe", *generated, compiled->ast).has_value());
+    EXPECT_FALSE(pt::checkEntityContract(pt::EntityKind::TRANSFORMATION, "OtherName", *generated, compiled->ast).has_value());
+    EXPECT_FALSE(pt::checkEntityContract(pt::EntityKind::TRANSFORMATION, "TreeProbe", *generated, "not json").has_value());
+
+    // The body block ends one byte early, as at a user's closing brace.
+    json early = ast;
+    json & block = early["nodes"][2]["nodes"][1]["body"];
+    const std::string src = block["src"].get<std::string>();
+    const auto first = src.find(':');
+    const auto second = src.find(':', first + 1);
+    const std::size_t length = std::stoul(src.substr(first + 1, second - first - 1));
+    block["src"] = src.substr(0, first + 1) + std::to_string(length - 1) + src.substr(second);
+    const auto ended = check(early);
+    ASSERT_FALSE(ended.has_value());
+    EXPECT_EQ(ended.error().kind, pt::PTDeployError::Kind::CODE_OUTSIDE_BODY);
+    EXPECT_NE(ended.error().message.find("code outside the function body"), std::string::npos);
+
+    json extra_member = ast;
+    extra_member["nodes"][2]["nodes"].push_back(extra_member["nodes"][2]["nodes"][1]);
+    EXPECT_FALSE(check(extra_member).has_value());
+
+    json extra_unit = ast;
+    extra_unit["nodes"].push_back(extra_unit["nodes"][2]);
+    EXPECT_FALSE(check(extra_unit).has_value());
+
+    json nonpayable = ast;
+    nonpayable["nodes"][2]["nodes"][1]["stateMutability"] = "nonpayable";
+    EXPECT_FALSE(check(nonpayable).has_value());
+
+    json second_base = ast;
+    second_base["nodes"][2]["baseContracts"].push_back(second_base["nodes"][2]["baseContracts"][0]);
+    EXPECT_FALSE(check(second_base).has_value());
 }

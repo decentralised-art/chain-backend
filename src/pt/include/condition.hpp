@@ -9,6 +9,7 @@
 
 #include "parser.hpp"
 #include "chain.hpp"
+#include "entity_source.hpp"
 
 namespace dcn
 {
@@ -26,13 +27,10 @@ namespace dcn
     }
 
     /**
-     * @brief Counts the number of distinct args[N] slots referenced by a condition's source.
-     *        This is the chain-derivable args_count (it matches the value registered on chain).
-     * @param sol_src The user-supplied Solidity source fragment.
+     * @brief The condition contract around its user-written function body, with where that
+     *        body sits in the code. The argument count is the record's own args_count.
      */
-    parse::Result<std::uint32_t> countConditionArgs(const std::string & sol_src);
-
-    parse::Result<std::string> constructConditionSolidityCode(const Condition & condition);
+    parse::Result<pt::EntitySolidity> constructConditionSolidityCode(const Condition & condition);
 }
 
 namespace dcn::pt

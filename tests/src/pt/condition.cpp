@@ -158,7 +158,7 @@ TEST_F(UnitTest, Condition_ConstructSolidityCode_UsesConstructorPattern)
     Condition condition = makeConditionSample();
     auto solidity_result = constructConditionSolidityCode(condition);
     ASSERT_TRUE(solidity_result.has_value());
-    const std::string & solidity = *solidity_result;
+    const std::string & solidity = solidity_result->code;
 
     // ConditionBase(name, argc, contentHash, metadataHash) binds the published hashes.
     EXPECT_NE(solidity.find(
@@ -188,22 +188,29 @@ TEST_F(UnitTest, Condition_ConstructSolidityCode_RejectsReservedKeywordContractI
     EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Condition_ConstructSolidityCode_RejectsArgIndexAtUint32MaxBoundary)
+TEST_F(UnitTest, Condition_ConstructSolidityCode_TakesArgsCountUpToTheLimit)
 {
     Condition condition = makeConditionSample();
-    condition.set_sol_src("return args[4294967295] == 0;");
+    condition.set_args_count(pt::MAX_ENTITY_ARGS_COUNT);
+    const auto accepted = constructConditionSolidityCode(condition);
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_NE(accepted->code.find(std::format("ConditionBase(\"condition_check\",{}, ", pt::MAX_ENTITY_ARGS_COUNT)), std::string::npos);
 
-    const auto solidity_result = constructConditionSolidityCode(condition);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
+    condition.set_args_count(pt::MAX_ENTITY_ARGS_COUNT + 1);
+    const auto refused = constructConditionSolidityCode(condition);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Condition_ConstructSolidityCode_AllowsArgIndexOneBelowUint32MaxBoundary)
+TEST_F(UnitTest, Condition_ConstructSolidityCode_LocatesTheFunctionBodyAfterTheArgumentCheck)
 {
-    Condition condition = makeConditionSample();
-    condition.set_sol_src("return args[4294967294] == 0;");
+    const Condition condition = makeConditionSample();
+    const auto generated = constructConditionSolidityCode(condition);
+    ASSERT_TRUE(generated.has_value());
 
-    const auto solidity_result = constructConditionSolidityCode(condition);
-    ASSERT_TRUE(solidity_result.has_value());
-    EXPECT_NE(solidity_result->find("ConditionBase(\"condition_check\",4294967295, contentHash_, metadataHash_)"), std::string::npos);
+    EXPECT_EQ(generated->code.substr(generated->body_begin, condition.sol_src().size()), condition.sol_src());
+    EXPECT_EQ(generated->code[generated->block_begin], '{');
+    EXPECT_EQ(generated->code[generated->block_end - 1], '}');
+    const std::string_view check = std::string_view(generated->code).substr(generated->block_begin, generated->body_begin - generated->block_begin);
+    EXPECT_NE(check.find("require(args.length == this.getArgsCount()"), std::string_view::npos);
 }
