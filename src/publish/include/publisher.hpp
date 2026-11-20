@@ -20,10 +20,6 @@ namespace dcn::publish
 {
     struct PublisherConfig
     {
-        // Validity window baked into the publication: the registry refuses the
-        // transaction once block.timestamp passes it.
-        std::uint64_t publication_ttl_s = 3'600;
-
         std::uint64_t gas_limit_headroom_percent = 20;
     };
 
@@ -60,12 +56,13 @@ namespace dcn::publish
     };
 
     /// Everything the registry factory needs for one entity, built by the loader from the
-    /// entity's local definition. Nonce and deadline are filled in by prepare().
+    /// entity's local definition. The salt is chosen by prepare().
     struct PublicationRequest
     {
         pt::Publication publication;
+        // The account that sends the publication and becomes the entity's owner.
+        chain::Address owner{};
         std::vector<std::uint8_t> creation_code;
-        std::optional<pt::ConnectorRegistration> registration;  // connectors only
         std::vector<pt::ArtifactDependency> dependencies;       // connectors only
     };
 
@@ -80,7 +77,7 @@ namespace dcn::publish
     };
 
     /// The transaction the owner's wallet sends. The owner pays for it, and the registry
-    /// accepts the empty owner signature because msg.sender is the owner.
+    /// makes the sender the entity's owner.
     struct PreparedTransaction
     {
         std::string from;
@@ -91,8 +88,7 @@ namespace dcn::publish
 
         std::string entity_address;   // deterministic CREATE2 address
         std::string content_hash;
-        std::uint64_t publication_nonce = 0;
-        std::uint64_t deadline = 0;
+        std::string salt;             // the publication's CREATE2 salt, 0x-prefixed 32 bytes
 
         // Present when the publication was prepared for relay through send().
         std::optional<SigningFields> signing;
@@ -126,9 +122,9 @@ namespace dcn::publish
             asio::awaitable<std::expected<std::optional<PublishResult>, PublishError>> findPublished(
                 const pt::Publication & publication) const;
 
-            /// Checks dependencies, binds the owner's current publication nonce and a
-            /// deadline, and returns the transaction to send. With `relay`, also returns the
-            /// account nonce and fees an offline signer needs.
+            /// Checks dependencies, picks a salt whose CREATE2 address is still free, and
+            /// returns the transaction to send. With `relay`, also returns the account nonce
+            /// and fees an offline signer needs.
             asio::awaitable<std::expected<PreparedTransaction, PublishError>> prepare(
                 PublicationRequest request,
                 bool relay = false) const;
@@ -161,6 +157,6 @@ namespace dcn::publish
             chain::Address _registry_address{};
     };
 
-    /// Decodes an `Error(string)` revert body into something an operator can act on.
+    /// Decodes PT custom errors and `Error(string)` revert bodies into something an operator can act on.
     std::string describeRevert(const std::string & data_hex);
 }

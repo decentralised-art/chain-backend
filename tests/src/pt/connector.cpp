@@ -490,21 +490,69 @@ TEST_F(UnitTest, ConnectorRecord_ParseToJson_RoundTripAcrossParsers)
     expectEqual(record, *from_protobuf_via_json);
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_UsesConstructorPattern)
+TEST_F(UnitTest, Connector_ConstructSolidityCode_SelectsCanonicalInstance)
 {
     Connector connector = makeConnectorSample();
     auto solidity_result = constructConnectorSolidityCode(connector);
     ASSERT_TRUE(solidity_result.has_value());
     const std::string & solidity = *solidity_result;
 
-    EXPECT_NE(solidity.find("constructor(address registryAddr, bytes32 contentHash_, bytes32 metadataHash_) "), std::string::npos);
-    EXPECT_NE(solidity.find("__ConnectorBase_finalizeInit"), std::string::npos);
-    EXPECT_NE(solidity.find("function _compositeDimIds()"), std::string::npos);
-    EXPECT_NE(solidity.find("function _compositeNames()"), std::string::npos);
-    EXPECT_NE(solidity.find("function _bindingDimIds()"), std::string::npos);
-    EXPECT_NE(solidity.find("function _bindingSlotIds()"), std::string::npos);
-    EXPECT_NE(solidity.find("function _bindingNames()"), std::string::npos);
-    EXPECT_EQ(solidity.find("function initialize(address registryAddr) external initializer"), std::string::npos);
+    EXPECT_NE(solidity.find("import \"connector/ConnectorInstance.sol\";"), std::string::npos);
+    Connector another = connector;
+    another.set_name("AnotherConnector");
+    const auto another_source = constructConnectorSolidityCode(another);
+    ASSERT_TRUE(another_source);
+    EXPECT_EQ(*another_source, *solidity_result);
+}
+
+TEST_F(UnitTest, Connector_DefinitionEncoding_BindsEveryExecutionInput)
+{
+    Connector connector = makeConnectorSample();
+    std::vector<pt::ArtifactDependency> dependencies;
+    for(const auto & name : {"comp_a", "comp_b", "comp_slot_a", "comp_slot_b"})
+        dependencies.push_back({.kind = pt::EntityKind::CONNECTOR, .name = name,
+            .content_hash = chain::bytes32ToHex(chain::keccakString(name)),
+            .execution_hash = chain::bytes32ToHex(chain::keccakString(name))});
+    for(const auto & name : {"transform_a", "transform_b"})
+        dependencies.push_back({.kind = pt::EntityKind::TRANSFORMATION, .name = name,
+            .content_hash = chain::bytes32ToHex(chain::keccakString(name)),
+            .execution_hash = chain::bytes32ToHex(chain::keccakString(name))});
+    dependencies.push_back({.kind = pt::EntityKind::CONDITION, .name = "condition_check",
+        .content_hash = chain::bytes32ToHex(chain::keccakString("condition_check")),
+        .execution_hash = chain::bytes32ToHex(chain::keccakString("condition_check"))});
+    const auto encoded = encodeConnectorDefinition(connector, dependencies);
+    ASSERT_TRUE(encoded);
+    std::ranges::reverse(dependencies);
+    const auto reordered = encodeConnectorDefinition(connector, dependencies);
+    ASSERT_TRUE(reordered);
+    EXPECT_EQ(encoded->data, reordered->data);
+
+    const auto differs = [&](const Connector & changed)
+    {
+        const auto other = encodeConnectorDefinition(changed, dependencies);
+        ASSERT_TRUE(other);
+        EXPECT_NE(encoded->data, other->data);
+    };
+    auto changed = connector;
+    changed.set_condition_args(0, -1);
+    differs(changed);
+    changed = connector;
+    changed.mutable_dimensions(0)->mutable_transformations(0)->set_args(0, 2);
+    differs(changed);
+    changed = connector;
+    (*changed.mutable_static_ri())[1].set_start_point(3);
+    differs(changed);
+    changed = connector;
+    (*changed.mutable_dimensions(0)->mutable_bindings())["0"] = "comp_slot_b";
+    changed.mutable_dimensions(1)->mutable_bindings()->clear();
+    (*changed.mutable_dimensions(1)->mutable_bindings())["1"] = "comp_slot_a";
+    differs(changed);
+
+    dependencies.pop_back();
+    EXPECT_FALSE(encodeConnectorDefinition(connector, dependencies));
+    changed = connector;
+    changed.mutable_dimensions(0)->mutable_transformations(0)->set_args(0, -1);
+    EXPECT_FALSE(constructConnectorSolidityCode(changed));
 }
 
 TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsNonNumericBindingSlots)
@@ -757,7 +805,7 @@ namespace dcn::tests
         std::vector<std::string> topics_hex;
     };
 
-    EncodedConnectorAddedEvent encodeConnectorAddedForTest(const ConnectorRecord & record)
+    EncodedConnectorAddedEvent encodeConnectorAddedForTest(const ConnectorRecord & record, const chain::Address & connector_address)
     {
         const Connector & connector = record.connector();
 
@@ -801,7 +849,6 @@ namespace dcn::tests
             tails.insert(tails.end(), blob.begin(), blob.end());
         };
 
-        chain::Address connector_address{};
         evmc::bytes32 format_hash{};
 
         // 0 name (string)
@@ -867,6 +914,11 @@ namespace dcn::tests
         out.topics_hex.push_back(toHexString(owner_word.data(), owner_word.size()));
 
         return out;
+    }
+
+    EncodedConnectorAddedEvent encodeConnectorAddedForTest(const ConnectorRecord & record)
+    {
+        return encodeConnectorAddedForTest(record, chain::Address{});
     }
 }
 

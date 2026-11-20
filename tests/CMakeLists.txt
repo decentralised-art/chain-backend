@@ -172,6 +172,7 @@ add_executable("${UNIT_TEST_TARGET}"
     "src/events/source_adapter_tests.cpp"
     "src/events/rpc_source_tests.cpp"
     "src/events/registry_projection_tests.cpp"
+    "src/events/registry_import_tests.cpp"
     "src/events/registry_source_precedence_tests.cpp"
     "src/events/registry_e2e_tests.cpp"
 

@@ -107,68 +107,19 @@ namespace dcn::loader
             return oss.str();
         }
 
-        static std::vector<std::uint8_t> makeSingleStringCallInput(
-            const std::string_view signature,
-            const std::string & value)
-        {
-            std::vector<std::uint8_t> input_data;
-            const auto selector = chain::constructSelector(std::string(signature));
-            input_data.insert(input_data.end(), selector.begin(), selector.end());
-
-            std::vector<std::uint8_t> offset(32, 0);
-            offset[31] = 0x20;
-            input_data.insert(input_data.end(), offset.begin(), offset.end());
-
-            const auto encoded_value = evm::encodeAsArg(value);
-            input_data.insert(input_data.end(), encoded_value.begin(), encoded_value.end());
-            return input_data;
-        }
-
-        static std::optional<bool> parseBoolWord(const std::vector<std::uint8_t> & output)
-        {
-            if(output.size() < 32)
-            {
-                return std::nullopt;
-            }
-
-            return output.back() != 0;
-        }
-
         static asio::awaitable<std::optional<bool>> containsRegistryEntry(
-            evm::EVM & evm,
-            const std::string_view signature,
-            const std::string & name)
+            evm::EVM & evm, pt::EntityKind kind, const std::string & name)
         {
-            auto input_data = makeSingleStringCallInput(signature, name);
+            auto call = chain::constructSelector("resolve(uint8,string)");
+            const auto args = pt::abi::encodeTuple({pt::abi::uintComponent(static_cast<unsigned>(kind)), pt::abi::stringComponent(name)});
+            call.insert(call.end(), args.begin(), args.end());
             co_await evm.setGas(evm.getRegistryAddress(), evm::DEFAULT_GAS_LIMIT);
-            const auto exec_result = co_await evm.execute(
-                evm.getRegistryAddress(),
-                evm.getRegistryAddress(),
-                std::move(input_data),
-                evm::DEFAULT_GAS_LIMIT,
-                0);
-            if(!exec_result)
-            {
-                spdlog::error(
-                    "Failed to call registry contains method '{}' for '{}': {}",
-                    signature,
-                    name,
-                    static_cast<int>(exec_result.error().kind));
-                co_return std::nullopt;
-            }
-
-            const auto parsed = parseBoolWord(exec_result.value());
-            if(!parsed.has_value())
-            {
-                spdlog::error(
-                    "Failed to parse contains result '{}' for '{}': invalid ABI output size={}",
-                    signature,
-                    name,
-                    exec_result.value().size());
-                co_return std::nullopt;
-            }
-
-            co_return parsed;
+            const auto result = co_await evm.execute(evm.getRegistryAddress(), evm.getRegistryAddress(),
+                std::move(call), evm::DEFAULT_GAS_LIMIT, 0);
+            if(!result) co_return std::nullopt;
+            const auto address = chain::readAddressWord(*result);
+            if(!address) co_return std::nullopt;
+            co_return *address != chain::Address{};
         }
 
         std::string ptSourceRevisionImpl(const std::filesystem::path & pt_path)
@@ -202,35 +153,7 @@ namespace dcn::loader
             return source.empty() ? std::string{} : chain::bytes32ToHex(chain::keccakString(source));
         }
 
-        // The paths of every `import "path";` directive. A plain scan: the source carries user
-        // code, and std::regex recurses per character.
-        static std::vector<std::string> solidityImports(const std::string_view source)
-        {
-            constexpr std::string_view keyword = "import";
-            constexpr std::string_view whitespace = " \t\n\v\f\r";
-            constexpr std::string_view quotes = "\"'";
-            constexpr auto npos = std::string_view::npos;
 
-            std::vector<std::string> imports;
-            for(std::size_t pos = source.find(keyword); pos != npos; pos = source.find(keyword, pos))
-            {
-                pos += keyword.size();
-                const std::size_t open = source.find_first_not_of(whitespace, pos);
-                if(open == pos || open == npos || quotes.find(source[open]) == npos) continue;
-
-                const std::size_t close = source.find_first_of(quotes, open + 1);
-                if(close == npos || close == open + 1) continue;
-
-                const std::size_t semicolon = source.find_first_not_of(whitespace, close + 1);
-                if(semicolon == npos || source[semicolon] != ';') continue;
-
-                imports.emplace_back(source.substr(open + 1, close - open - 1));
-                pos = semicolon + 1;
-            }
-            std::ranges::sort(imports);
-            imports.erase(std::ranges::unique(imports).begin(), imports.end());
-            return imports;
-        }
     }
 
     asio::awaitable<bool> ensureTransformationImported(
@@ -302,7 +225,7 @@ namespace dcn::loader
         dependencies.reserve(names.size());
         for(const auto & [kind, name] : names)
         {
-            std::vector<std::uint8_t> call = chain::constructSelector("getEntityContentHash(uint8,string)");
+            std::vector<std::uint8_t> call = chain::constructSelector("resolve(uint8,string)");
             const std::vector<std::uint8_t> key = pt::abi::encodeTuple({
                 pt::abi::uintComponent(static_cast<std::uint64_t>(kind)),
                 pt::abi::stringComponent(name)});
@@ -317,14 +240,26 @@ namespace dcn::loader
                 co_return std::unexpected(pt::PTDeployError{});
             }
 
+            const auto dependency_address = chain::readAddressWord(*output);
+            if(!dependency_address || *dependency_address == chain::Address{}) co_return std::unexpected(pt::PTDeployError{});
+            auto hash_call = chain::constructSelector("contentHash()");
+            const auto hash_output = co_await evm.execute(evm.getRegistryAddress(), *dependency_address,
+                std::move(hash_call), evm::DEFAULT_GAS_LIMIT, 0);
+            if(!hash_output || hash_output->size() != 32) co_return std::unexpected(pt::PTDeployError{});
             evmc::bytes32 content_hash{};
-            std::ranges::copy(*output, content_hash.bytes);
+            std::ranges::copy(*hash_output, content_hash.bytes);
             if(content_hash == evmc::bytes32{})
             {
                 spdlog::error("Cannot bundle connector '{}': dependency '{}' is not registered", connector.name(), name);
                 co_return std::unexpected(pt::PTDeployError{.kind = pt::PTDeployError::Kind::INVALID_INPUT});
             }
-            dependencies.push_back({.kind = kind, .name = name, .content_hash = chain::bytes32ToHex(content_hash)});
+            auto execution_call = chain::constructSelector("executionHash(uint8,string)");
+            execution_call.insert(execution_call.end(), key.begin(), key.end());
+            const auto execution = co_await evm.execute(evm.getRegistryAddress(), evm.getRegistryAddress(),
+                std::move(execution_call), evm::DEFAULT_GAS_LIMIT, 0);
+            if(!execution || execution->size() != 32) co_return std::unexpected(pt::PTDeployError{});
+            dependencies.push_back({.kind = kind, .name = name, .content_hash = chain::bytes32ToHex(content_hash),
+                .execution_hash = chain::bytesToHex(*execution)});
         }
         co_return dependencies;
     }
@@ -492,31 +427,7 @@ namespace dcn::loader
         }
     }
 
-    // keccak256 over the PT (and library) sources a compilation read, by stable source
-    // unit name and content hash, excluding the entity's own generated unit. Identifies
-    // exactly the protocol code an artifact was built against, so an unrelated PT change
-    // does not change it.
-    static std::string _sourcesRevision(
-        const std::map<std::string, std::string> & sources,
-        const std::string & own_unit)
-    {
-        std::string preimage;
-        for(const auto & [unit, content_hash] : sources)
-        {
-            if(unit == own_unit) continue;
-            preimage += unit;
-            preimage.push_back('\0');
-            preimage += content_hash;
-            preimage.push_back('\0');
-        }
-        return chain::bytes32ToHex(chain::keccakString(preimage));
-    }
 
-    // Compiles the entity, builds its artifact bundle and binds both into a publication.
-    // Shared by local simulation deployment and remote publication so an entity is
-    // registered the same way on the local EVM and on a real chain; `ctor_prefix_args`
-    // and the registry the publication is bound to are the only differences.
-    // `definition_json` is `object` already serialized, when the caller has it.
     template<class T, class InternalGetter, class SolidityCodeCtor>
     static asio::awaitable<std::expected<PreparedPublication, pt::PTDeployError>> _preparePublication(
         evm::EVM & evm,
@@ -526,7 +437,6 @@ namespace dcn::loader
         SolidityCodeCtor solidity_code_ctor,
         pt::EntityKind entity_kind,
         std::vector<std::uint8_t> ctor_prefix_args,
-        std::optional<pt::ConnectorRegistration> registration,
         std::vector<pt::ArtifactDependency> dependencies,
         std::string_view definition_json = {}
     )
@@ -536,7 +446,7 @@ namespace dcn::loader
         const std::string name = internal.name();
         spdlog::debug("_preparePublication '{}'", name);
 
-        // The name becomes a Solidity contract identifier and a file name.
+        // Names identify the source unit and the published entity.
         if(!pt::isValidEntityName(name))
         {
             spdlog::error("Entity name '{}' is not a valid identifier", name);
@@ -598,8 +508,9 @@ namespace dcn::loader
         }
 
         const std::string unit_name = name + ".sol";
-        const auto compiled = co_await evm.compileSource(
-            unit_name, solidity_code, name, out_dir / "build", user_code.has_value());
+        const auto compiled = entity_kind == pt::EntityKind::CONNECTOR
+            ? evm.connectorContract()
+            : co_await evm.compileSource(unit_name, solidity_code, name, out_dir / "build", user_code.has_value());
         if(!compiled)
         {
             spdlog::error("Failed to compile `{}`: {}", name, compiled.error().message);
@@ -623,13 +534,7 @@ namespace dcn::loader
         pt::Publication publication;
         publication.kind = entity_kind;
         publication.name = name;
-        publication.owner = *address_result;
         publication.metadata_hash = pt::computeMetadataHash(entity_kind, name);
-        publication.deadline = std::numeric_limits<std::uint64_t>::max();
-        if(registration)
-        {
-            publication.registration_hash = pt::computeRegistrationHash(*registration);
-        }
 
         std::string serialized;
         if(definition_json.empty())
@@ -665,13 +570,13 @@ namespace dcn::loader
             .definition = std::move(definition),
             .sol_src = std::move(source_fragment),
             .generated_solidity = solidity_code,
-            .pt_revision = _sourcesRevision(compiled->sources, unit_name),
+            .pt_revision = pt::artifactSourcesRevision(compiled->sources, unit_name),
             .solc_version = evm.solcVersion(),
             .evm_version = std::string(settings.evm_version),
             .optimizer = settings.optimizer,
             .optimizer_runs = settings.optimizer_runs,
             .via_ir = settings.via_ir,
-            .imports = solidityImports(solidity_code),
+            .imports = pt::artifactImports(solidity_code),
             .creation_code_hash = chain::bytes32ToHex(
                 chain::keccakBytes(compiled->creation_code.data(), compiled->creation_code.size())),
             .runtime_code_hash = chain::bytes32ToHex(
@@ -684,85 +589,72 @@ namespace dcn::loader
             co_return std::unexpected(pt::PTDeployError{});
         }
 
-        // The content hash is the protocol's commitment to the bundle; the bundle itself is
-        // not kept.
+        // The content hash commits to the exact canonical bundle bytes.
         publication.content_hash = pt::computeContentHash(*bundle_bytes);
         const std::string content_hash = chain::bytes32ToHex(publication.content_hash);
 
         // Publication is one transaction: the registry deploys with CREATE2, validates the
         // deployed runtime against these hashes, then registers and emits the event.
         std::vector<std::uint8_t> creation_code = compiled->creation_code;
-        creation_code.insert(creation_code.end(), ctor_prefix_args.begin(), ctor_prefix_args.end());
-        creation_code.insert(
-            creation_code.end(), publication.content_hash.bytes, publication.content_hash.bytes + 32);
-        creation_code.insert(
-            creation_code.end(), publication.metadata_hash.bytes, publication.metadata_hash.bytes + 32);
-
-        publication.creation_code_hash = chain::keccakBytes(creation_code.data(), creation_code.size());
-        publication.runtime_code_hash =
-            chain::keccakBytes(compiled->runtime_code.data(), compiled->runtime_code.size());
+        if constexpr(std::is_same_v<std::remove_cvref_t<Internal_t>, Connector>)
+        {
+            const auto connector_definition = encodeConnectorDefinition(internal, dependencies);
+            const auto registry_address = chain::readAddressWord(ctor_prefix_args);
+            if(!connector_definition || !registry_address)
+                co_return std::unexpected(pt::PTDeployError{.kind = pt::PTDeployError::Kind::INVALID_INPUT});
+            const auto arguments = pt::abi::encodeTuple({pt::abi::addressComponent(*registry_address),
+                pt::abi::bytes32Component(publication.content_hash), pt::abi::bytes32Component(publication.metadata_hash), *connector_definition});
+            creation_code.insert(creation_code.end(), arguments.begin(), arguments.end());
+        }
+        else
+        {
+            creation_code.insert(creation_code.end(), ctor_prefix_args.begin(), ctor_prefix_args.end());
+            creation_code.insert(creation_code.end(), publication.content_hash.bytes, publication.content_hash.bytes + 32);
+            creation_code.insert(creation_code.end(), publication.metadata_hash.bytes, publication.metadata_hash.bytes + 32);
+        }
 
         co_return PreparedPublication{
             .publication = std::move(publication),
+            .owner = *address_result,
             .creation_code = std::move(creation_code),
             .runtime_code = compiled->runtime_code,
             .artifact_bytes = *bundle_bytes,
             .content_hash = content_hash,
-            .registration = std::move(registration),
             .dependencies = std::move(dependencies)
         };
     }
 
-    // Calldata registering `prepared` with an empty owner signature: the sender is the owner.
-    static std::vector<std::uint8_t> _encodePublishCall(const PreparedPublication & prepared)
-    {
-        switch(prepared.publication.kind)
-        {
-        case pt::EntityKind::CONNECTOR:
-            return pt::encodePublishConnectorCall(
-                prepared.creation_code, prepared.publication, *prepared.registration, {});
-        case pt::EntityKind::TRANSFORMATION:
-            return pt::encodePublishTransformationCall(prepared.creation_code, prepared.publication, {});
-        case pt::EntityKind::CONDITION:
-            return pt::encodePublishConditionCall(prepared.creation_code, prepared.publication, {});
-        }
-        return {};
-    }
+    // A publication's CREATE2 address collides with an entity still deployed there only when
+    // its owner publishes a cleared name again with the same content; each retry takes the
+    // next salt.
+    constexpr std::uint64_t MAX_LOCAL_SALT_ATTEMPTS = 16;
 
     // Registers `prepared` with the in-process EVM's registry and returns the entity's
-    // address. The owner sends the publication itself, so the registry accepts an empty
-    // owner signature; the nonce is the local registry's.
+    // address. The owner sends the publication and becomes the entity's owner.
     static asio::awaitable<std::expected<chain::Address, pt::PTDeployError>> _publishLocally(
         evm::EVM & evm,
         PreparedPublication & prepared)
     {
         pt::Publication & publication = prepared.publication;
-        const chain::Address address = publication.owner;
+        const chain::Address address = prepared.owner;
         const std::string name = publication.name;
 
         co_await evm.addAccount(address, evm::DEFAULT_GAS_LIMIT);
         co_await evm.setGas(address, evm::DEFAULT_GAS_LIMIT);
 
-        const auto nonce_result = co_await evm.execute(
-            address,
-            evm.getRegistryAddress(),
-            pt::encodePublicationNonceCall(address),
-            evm::DEFAULT_GAS_LIMIT,
-            0);
-        const auto nonce = nonce_result ? chain::readUint64Word(*nonce_result) : std::nullopt;
-        if(!nonce)
+        std::expected<std::vector<std::uint8_t>, chain::ExecuteError> publish_result;
+        const std::vector<std::uint8_t> collision = chain::constructSelector("EntityDeploymentFailed()");
+        for(std::uint64_t attempt = 0; attempt < MAX_LOCAL_SALT_ATTEMPTS; ++attempt)
         {
-            spdlog::error("Failed to read publication nonce for `{}`", name);
-            co_return std::unexpected(pt::PTDeployError{});
+            publication.salt = evmc::bytes32{attempt};
+            publish_result = co_await evm.execute(
+                address,
+                evm.getRegistryAddress(),
+                pt::encodePublishCall(prepared.creation_code, publication),
+                evm::DEFAULT_GAS_LIMIT,
+                0);
+            if(publish_result || publish_result.error().result_bytes != collision) break;
         }
-        publication.nonce = *nonce;
-
-        const auto publish_result = co_await evm.execute(
-            address,
-            evm.getRegistryAddress(),
-            _encodePublishCall(prepared),
-            evm::DEFAULT_GAS_LIMIT,
-            0);
 
         if(!publish_result)
         {
@@ -823,7 +715,6 @@ namespace dcn::loader
         SolidityCodeCtor solidity_code_ctor,
         pt::EntityKind entity_kind,
         std::vector<std::uint8_t> ctor_prefix_args,
-        std::optional<pt::ConnectorRegistration> registration,
         std::vector<pt::ArtifactDependency> dependencies,
         std::optional<AdmittedCreation> creation = std::nullopt
     )
@@ -836,7 +727,6 @@ namespace dcn::loader
             std::forward<SolidityCodeCtor>(solidity_code_ctor),
             entity_kind,
             std::move(ctor_prefix_args),
-            std::move(registration),
             std::move(dependencies),
             creation ? std::string_view(creation->definition) : std::string_view{});
         if(!prepared)
@@ -855,12 +745,18 @@ namespace dcn::loader
 
         const std::string name = prepared->publication.name;
 
+        if(!co_await registry.putArtifact(
+            chain::bytes32ToHex(prepared->publication.content_hash), prepared->artifact_bytes))
+        {
+            co_return std::unexpected(pt::PTDeployError{});
+        }
+
         // The runtime code of a transformation or condition is kept with the registry, as
         // for chain entities. It is stored by its hash before the publication, so the
         // entity is never registered without it.
         if(entity_kind != pt::EntityKind::CONNECTOR
            && !co_await registry.putRuntimeCode(
-               chain::bytes32ToHex(prepared->publication.runtime_code_hash), prepared->runtime_code))
+               chain::bytes32ToHex(chain::keccakBytes(prepared->runtime_code)), prepared->runtime_code))
         {
             spdlog::error("Failed to store the runtime code of `{}`", name);
             co_return std::unexpected(pt::PTDeployError{});
@@ -920,75 +816,212 @@ namespace dcn::loader
         if(failure && failure->empty()) *failure = std::move(reason);
     }
 
+    // Calldata for one function of the OriginRegistryView or the local registry.
+    static std::vector<std::uint8_t> _localCall(const std::string & signature, const std::vector<pt::abi::Component> & arguments)
+    {
+        std::vector<std::uint8_t> call = chain::constructSelector(signature);
+        const std::vector<std::uint8_t> encoded = pt::abi::encodeTuple(arguments);
+        call.insert(call.end(), encoded.begin(), encoded.end());
+        return call;
+    }
+
+    // The genesis account owns the OriginRegistryView and the local registry.
+    static asio::awaitable<bool> _executeAsGenesis(evm::EVM & evm, const chain::Address & to, std::vector<std::uint8_t> call)
+    {
+        co_return static_cast<bool>(co_await evm.execute(
+            evm.getGenesisAddress(), to, std::move(call), evm::DEFAULT_GAS_LIMIT, 0));
+    }
+
+    // Deploys a replica of the entity at chain address `address`, deployed by a registry of
+    // another protocol (registry::OriginEntity), on the in-process EVM from the creation code the
+    // chain deployed it from, unless one exists, and returns the replica's address. A
+    // connector's dependencies are replayed first: the ones it pinned in its constructor,
+    // whatever their names resolve to today. Its constructor then resolves them by name, with
+    // its protocol's registry lookups, through the OriginRegistryView, bound to exactly those
+    // replicas. Every replica must run the chain's runtime code byte for byte.
+    static asio::awaitable<std::expected<chain::Address, std::string>> _replayOriginEntity(
+        evm::EVM & evm,
+        registry::Registry & registry,
+        const std::string & source_id,
+        const chain::Address & address,
+        const unsigned depth = 0)
+    {
+        const chain::Address view = evm.getOriginRegistryViewAddress();
+        if(depth > 32) co_return std::unexpected(std::format("entity {} pins too deep a graph", chain::addressToHex(address)));
+
+        // Calls are built before they are awaited: GCC 13 ICEs on braced-init temporaries
+        // inside co_await expressions.
+        std::vector<std::uint8_t> replica_call = _localCall("replicaOf(address)", {pt::abi::addressComponent(address)});
+        const auto known = co_await evm.execute(evm.getGenesisAddress(), view, std::move(replica_call), evm::DEFAULT_GAS_LIMIT, 0);
+        const auto replica = known ? chain::readAddressWord(*known) : std::nullopt;
+        if(replica && *replica != chain::Address{}) co_return *replica;
+
+        const auto entity = co_await registry.getOriginEntity(source_id, address);
+        if(!entity) co_return std::unexpected(std::format("{} is not a recorded entity of another protocol", chain::addressToHex(address)));
+        const std::string label = std::format("{} '{}' at {}",
+            pt::entityKindName(entity->kind), entity->name, chain::addressToHex(address));
+        const pt::OriginProtocol * protocol = pt::findOriginProtocol(entity->protocol_id, entity->protocol_version);
+        if(!protocol)
+        {
+            co_return std::unexpected(std::format("{}: its protocol {} version {} cannot be replayed",
+                label, entity->protocol_id, entity->protocol_version));
+        }
+
+        auto creation_code = co_await registry.getChainCreationCode(source_id, address);
+        if(!creation_code)
+        {
+            co_return std::unexpected(std::format("{}: its creation code could not be recovered from its publication "
+                "transaction (a relay that builds the call on chain), so its constructor state cannot be reproduced", label));
+        }
+
+        const bool connector = entity->kind == pt::EntityKind::CONNECTOR;
+        std::vector<std::pair<pt::DependencyPin, chain::Address>> bindings;
+        if(connector)
+        {
+            const auto pins = co_await registry.getDependencyPins(source_id, address);
+            if(!pins) co_return std::unexpected(std::format("{} has no readable pins", label));
+            for(const pt::DependencyPin & pin : *pins)
+            {
+                const auto pinned = co_await _replayOriginEntity(evm, registry, source_id, pin.address, depth + 1);
+                if(!pinned) co_return std::unexpected(pinned.error());
+                bindings.emplace_back(pin, *pinned);
+            }
+
+            // The constructor's arguments end the creation code, the registry among them.
+            const std::size_t from_end = protocol->connector_registry_argument_from_end;
+            const auto registry_argument = creation_code->size() >= from_end && from_end >= 32
+                ? chain::readAddressWord(creation_code->data(), creation_code->size(), creation_code->size() - from_end)
+                : std::nullopt;
+            if(!registry_argument || *registry_argument != entity->origin)
+            {
+                co_return std::unexpected(std::format("{}: its constructor does not name the registry that deployed it", label));
+            }
+            std::ranges::copy(evm::encodeAsArg(view), creation_code->end() - static_cast<std::ptrdiff_t>(from_end));
+            // The constructor asks its protocol's registry lookups for each dependency name: the
+            // view answers them with the replica of the address the chain connector pinned.
+            for(const auto & [pin, local] : bindings)
+            {
+                const auto ordinal = static_cast<std::size_t>(pin.kind);
+                const std::vector<pt::abi::Component> name_argument{pt::abi::stringComponent(pin.name)};
+                const std::vector<std::pair<std::vector<std::uint8_t>, pt::abi::Component>> answers{
+                    {_localCall(std::string(protocol->contains_signatures.at(ordinal)), name_argument), pt::abi::uintComponent(1)},
+                    {_localCall(std::string(protocol->address_signatures.at(ordinal)), name_argument), pt::abi::addressComponent(local)}};
+                for(const auto & [lookup, answer] : answers)
+                {
+                    std::vector<std::uint8_t> bind = _localCall("bind(bytes,bytes32)", {pt::abi::bytesComponent(lookup), answer});
+                    if(!co_await _executeAsGenesis(evm, view, std::move(bind)))
+                    {
+                        co_return std::unexpected(std::format("{}: cannot bind its dependency '{}'", label, pin.name));
+                    }
+                }
+            }
+        }
+
+        std::istringstream code(evmc::hex(evmc::bytes_view{creation_code->data(), creation_code->size()}));
+        const auto deployed = co_await evm.deploy(code, evm.getGenesisAddress(), {}, evm::DEFAULT_GAS_LIMIT, 0);
+        if(connector && !co_await _executeAsGenesis(evm, view, _localCall("unbindAll()", {})))
+        {
+            co_return std::unexpected(std::format("{}: cannot release its dependency bindings", label));
+        }
+        if(!deployed) co_return std::unexpected(std::format("{}: replaying its creation code failed", label));
+        if(chain::bytes32ToHex(co_await evm.getCodeHash(*deployed)) != entity->runtime_code_hash)
+        {
+            co_return std::unexpected(std::format("{}: its replica does not run the chain's runtime code", label));
+        }
+        std::vector<std::uint8_t> set_replica = _localCall("setReplica(address,address)", {
+            pt::abi::addressComponent(address), pt::abi::addressComponent(*deployed)});
+        if(!co_await _executeAsGenesis(evm, view, std::move(set_replica)))
+        {
+            co_return std::unexpected(std::format("{}: cannot record its replica", label));
+        }
+        spdlog::info("Replayed chain {} on the local EVM", label);
+        co_return *deployed;
+    }
+
     // Deploys the chain entity at `location` on the in-process EVM by running the creation
     // code the chain deployed it from, so it starts from exactly the constructor state the
-    // chain has. A connector's registry constructor argument is pointed at the local
-    // registry, where its dependencies are deployed the same way. The local registry checks
-    // the result against the entity's registry event as the chain registry did.
+    // chain has, and registers it in the local registry under `name`. An entity the chain
+    // registry published is published locally: a connector's registry constructor argument
+    // is pointed at the local registry, where its dependencies are deployed the same way. A
+    // entity the chain registry imported from a registry of another protocol is replayed with its pinned
+    // dependencies (_replayOriginEntity) and imported locally. Either way the replica must run
+    // the chain's runtime code.
     static asio::awaitable<std::expected<chain::Address, std::string>> _replayChainEntity(
         evm::EVM & evm,
         registry::Registry & registry,
         const pt::EntityKind kind,
         const std::string & name,
         const registry::EntityLocation & location,
-        const std::string & owner,
-        std::optional<pt::ConnectorRegistration> registration = std::nullopt)
+        const std::string & owner)
     {
         const registry::EntitySource & source = location.source;
         const std::string label = std::format("{} '{}'", pt::entityKindName(kind), name);
 
-        auto creation_code = co_await registry.getChainCreationCode(source.source_id, location.address);
-        if(!creation_code)
-        {
-            co_return std::unexpected(source.log_index < 0
-                ? std::format("{} was read from registry state and its publication could not be located, "
-                    "so its constructor state cannot be reproduced", label)
-                : std::format("{}: its creation code could not be recovered from its publication transaction "
-                    "(a relay that builds the call on chain), so its constructor state cannot be reproduced", label));
-        }
-
         const auto owner_address = evmc::from_hex<chain::Address>(owner);
         const auto content_hash = evmc::from_hex<evmc::bytes32>(source.content_hash);
         const auto metadata_hash = evmc::from_hex<evmc::bytes32>(source.metadata_hash);
-        const auto runtime_code_hash = evmc::from_hex<evmc::bytes32>(source.runtime_code_hash);
-        if(!owner_address || !content_hash || !metadata_hash || !runtime_code_hash)
+        if(!owner_address || !content_hash || !metadata_hash || source.runtime_code_hash.empty())
         {
             co_return std::unexpected(std::format("{}: its registry record is malformed", label));
         }
 
+        if(const auto origin_entity = co_await registry.getOriginEntity(source.source_id, location.address))
+        {
+            const auto replica = co_await _replayOriginEntity(evm, registry, source.source_id, location.address);
+            if(!replica) co_return std::unexpected(replica.error());
+            const pt::abi::Component imported{.dynamic = true, .data = pt::abi::encodeTuple({
+                pt::abi::uintComponent(static_cast<std::uint64_t>(kind)),
+                pt::abi::stringComponent(name),
+                pt::abi::addressComponent(*replica),
+                pt::abi::addressComponent(*owner_address),
+                pt::abi::addressComponent(origin_entity->origin)})};
+            std::vector<std::uint8_t> import_call = _localCall(
+                "importEntities((uint8,string,address,address,address)[])", {pt::abi::arrayComponent({imported})});
+            if(!co_await _executeAsGenesis(evm, evm.getRegistryAddress(), std::move(import_call)))
+            {
+                co_return std::unexpected(std::format("{}: importing its replica into the local registry failed", label));
+            }
+            co_return *replica;
+        }
+
+        auto creation_code = co_await registry.getChainCreationCode(source.source_id, location.address);
+        if(!creation_code)
+        {
+            co_return std::unexpected(std::format(
+                "{}: its creation code could not be rebuilt and proven, so its constructor state cannot be reproduced", label));
+        }
+
         if(kind == pt::EntityKind::CONNECTOR)
         {
-            // A PT connector's constructor arguments end with its registry, content hash and
-            // metadata hash words.
-            constexpr std::size_t TRAILING_ARGUMENT_BYTES = 3 * 32;
             const auto chain_registry = evmc::from_hex<chain::Address>(source.registry_address);
-            const auto registry_word = creation_code->size() >= TRAILING_ARGUMENT_BYTES
-                ? creation_code->end() - TRAILING_ARGUMENT_BYTES
-                : creation_code->end();
-            const std::vector<std::uint8_t> chain_registry_word =
-                chain_registry ? evm::encodeAsArg(*chain_registry) : std::vector<std::uint8_t>{};
-            if(!registration || registry_word == creation_code->end() || chain_registry_word.empty()
-               || !std::equal(chain_registry_word.begin(), chain_registry_word.end(), registry_word))
+            const auto bytes = co_await registry.getArtifact(source.content_hash);
+            if(!bytes) co_return std::unexpected(std::format("{} has no retained connector artifact", label));
+            const auto bundle = pt::decodeArtifactBundle(*bytes);
+            if(!chain_registry || !bundle)
+                co_return std::unexpected(std::format("{} has no verified connector artifact", label));
+            const auto record = parse::parseFromJson<ConnectorRecord>(bundle->definition.dump(), parse::use_protobuf);
+            if(!record) co_return std::unexpected(std::format("{} has an invalid connector definition", label));
+            const auto definition = encodeConnectorDefinition(record->connector(), bundle->dependencies);
+            if(!definition) co_return std::unexpected(std::format("{} has invalid connector dependencies", label));
+            const auto arguments = pt::abi::encodeTuple({pt::abi::addressComponent(*chain_registry),
+                pt::abi::bytes32Component(*content_hash), pt::abi::bytes32Component(*metadata_hash), *definition});
+            if(creation_code->size() < arguments.size()
+               || !std::equal(arguments.begin(), arguments.end(), creation_code->end() - arguments.size()))
             {
-                co_return std::unexpected(std::format(
-                    "{} does not take its registry as a PT connector constructor does", label));
+                co_return std::unexpected(std::format("{} constructor does not match its canonical definition", label));
             }
-            std::ranges::copy(evm::encodeAsArg(evm.getRegistryAddress()), registry_word);
+            std::ranges::copy(evm::encodeAsArg(evm.getRegistryAddress()), creation_code->end() - arguments.size());
         }
 
         PreparedPublication prepared{
             .publication = pt::Publication{
                 .kind = kind,
                 .name = name,
-                .owner = *owner_address,
                 .content_hash = *content_hash,
-                .metadata_hash = *metadata_hash,
-                .creation_code_hash = chain::keccakBytes(*creation_code),
-                .runtime_code_hash = *runtime_code_hash,
-                .registration_hash = registration ? pt::computeRegistrationHash(*registration) : evmc::bytes32{},
-                .deadline = std::numeric_limits<std::uint64_t>::max()},
+                .metadata_hash = *metadata_hash},
+            .owner = *owner_address,
             .creation_code = std::move(*creation_code),
-            .registration = std::move(registration)};
+            };
 
         const auto published = co_await _publishLocally(evm, prepared);
         if(!published)
@@ -996,6 +1029,10 @@ namespace dcn::loader
             co_return std::unexpected(std::format(
                 "{}: replaying its creation code on the local EVM failed (local registry error {})",
                 label, static_cast<int>(published.error().kind)));
+        }
+        if(chain::bytes32ToHex(co_await evm.getCodeHash(*published)) != source.runtime_code_hash)
+        {
+            co_return std::unexpected(std::format("{}: its replica does not run the chain's runtime code", label));
         }
         spdlog::info("Replayed chain {} on the local EVM", label);
         co_return *published;
@@ -1087,13 +1124,6 @@ namespace dcn::loader
             }
         }
 
-        auto registration = pt::buildConnectorRegistration(connector);
-        if(!registration)
-        {
-            spdlog::error("Connector '{}' has a binding slot that is not a uint32", connector.name());
-            co_return std::unexpected(pt::PTDeployError{.kind = pt::PTDeployError::Kind::INVALID_INPUT});
-        }
-
         auto dependencies = co_await collectConnectorDependencies(evm, connector);
         if(!dependencies) co_return std::unexpected(dependencies.error());
 
@@ -1106,7 +1136,6 @@ namespace dcn::loader
             &constructConnectorSolidityCode,
             pt::EntityKind::CONNECTOR,
             evm::encodeAsArg(evm.getRegistryAddress()),
-            std::move(registration),
             std::move(*dependencies),
             std::move(creation));
     }
@@ -1116,14 +1145,13 @@ namespace dcn::loader
         registry::Registry & registry,
         ConnectorRecord connector_record,
         const std::filesystem::path & storage_path,
-        bool persist_json,
-        std::string client)
+        std::optional<std::string> creation_client)
     {
         // Admitted before its dependencies are deployed, so the slot covers the whole creation.
         std::optional<AdmittedCreation> creation;
-        if(persist_json)
+        if(creation_client)
         {
-            auto admitted = _admitCreation(connector_record, storage_path, client);
+            auto admitted = _admitCreation(connector_record, storage_path, *creation_client);
             if(!admitted) co_return std::unexpected(admitted.error());
             creation = std::move(*admitted);
         }
@@ -1143,13 +1171,12 @@ namespace dcn::loader
         registry::Registry & registry,
         TransformationRecord transformation_record,
         const std::filesystem::path & storage_path,
-        bool persist_json,
-        std::string client)
+        std::optional<std::string> creation_client)
     {
         std::optional<AdmittedCreation> creation;
-        if(persist_json)
+        if(creation_client)
         {
-            auto admitted = _admitCreation(transformation_record, storage_path, client);
+            auto admitted = _admitCreation(transformation_record, storage_path, *creation_client);
             if(!admitted) co_return std::unexpected(admitted.error());
             creation = std::move(*admitted);
         }
@@ -1161,7 +1188,6 @@ namespace dcn::loader
             &constructTransformationSolidityCode,
             pt::EntityKind::TRANSFORMATION,
             std::vector<std::uint8_t>{},
-            std::nullopt,
             {},
             std::move(creation));
     }
@@ -1172,13 +1198,12 @@ namespace dcn::loader
         registry::Registry & registry,
         ConditionRecord condition_record,
         const std::filesystem::path & storage_path,
-        bool persist_json,
-        std::string client)
+        std::optional<std::string> creation_client)
     {
         std::optional<AdmittedCreation> creation;
-        if(persist_json)
+        if(creation_client)
         {
-            auto admitted = _admitCreation(condition_record, storage_path, client);
+            auto admitted = _admitCreation(condition_record, storage_path, *creation_client);
             if(!admitted) co_return std::unexpected(admitted.error());
             creation = std::move(*admitted);
         }
@@ -1190,7 +1215,6 @@ namespace dcn::loader
             &constructConditionSolidityCode,
             pt::EntityKind::CONDITION,
             std::vector<std::uint8_t>{},
-            std::nullopt,
             {},
             std::move(creation));
     }
@@ -1209,7 +1233,6 @@ namespace dcn::loader
             &constructTransformationSolidityCode,
             pt::EntityKind::TRANSFORMATION,
             std::vector<std::uint8_t>{},
-            std::nullopt,
             {});
     }
 
@@ -1226,7 +1249,6 @@ namespace dcn::loader
             &constructConditionSolidityCode,
             pt::EntityKind::CONDITION,
             std::vector<std::uint8_t>{},
-            std::nullopt,
             {});
     }
 
@@ -1236,12 +1258,6 @@ namespace dcn::loader
         const std::filesystem::path & storage_path,
         const chain::Address & target_registry)
     {
-        auto registration = pt::buildConnectorRegistration(connector_record.connector());
-        if(!registration)
-        {
-            co_return std::unexpected(pt::PTDeployError{.kind = pt::PTDeployError::Kind::INVALID_INPUT});
-        }
-
         auto dependencies = co_await collectConnectorDependencies(evm, connector_record.connector());
         if(!dependencies) co_return std::unexpected(dependencies.error());
 
@@ -1253,7 +1269,6 @@ namespace dcn::loader
             &constructConnectorSolidityCode,
             pt::EntityKind::CONNECTOR,
             evm::encodeAsArg(target_registry),
-            std::move(registration),
             std::move(*dependencies));
     }
 
@@ -1346,7 +1361,7 @@ namespace dcn::loader
                 registry,
                 loaded_connectors.at(name),
                 storage_path,
-                false);
+                std::nullopt);
             if(!deploy_result)
             {
                 spdlog::error("Failed to deploy connector `{}`", name);
@@ -1385,7 +1400,7 @@ namespace dcn::loader
                 registry,
                 transformation,
                 storage_path,
-                false);
+                std::nullopt);
             if(!deploy_result)
             {
                 spdlog::error("Failed to deploy transformation `{}`", name);
@@ -1423,7 +1438,7 @@ namespace dcn::loader
                 registry,
                 condition,
                 storage_path,
-                false);
+                std::nullopt);
             if(!deploy_result)
             {
                 spdlog::error("Failed to deploy condition `{}`", name);
@@ -1449,7 +1464,7 @@ namespace dcn::loader
             co_return false;
         }
 
-        const auto contains_res = co_await containsRegistryEntry(evm, "containsTransformation(string)", name);
+        const auto contains_res = co_await containsRegistryEntry(evm, pt::EntityKind::TRANSFORMATION, name);
         if(!contains_res.has_value())
         {
             co_return false;
@@ -1486,7 +1501,7 @@ namespace dcn::loader
             co_return false;
         }
 
-        const auto deploy_result = co_await deployTransformation(evm, registry, std::move(*record), storage_path, false);
+        const auto deploy_result = co_await deployTransformation(evm, registry, std::move(*record), storage_path, std::nullopt);
         if(!deploy_result &&
             deploy_result.error().kind != pt::PTDeployError::Kind::TRANSFORMATION_ALREADY_REGISTERED)
         {
@@ -1512,7 +1527,7 @@ namespace dcn::loader
             co_return true;
         }
 
-        const auto contains_res = co_await containsRegistryEntry(evm, "containsCondition(string)", name);
+        const auto contains_res = co_await containsRegistryEntry(evm, pt::EntityKind::CONDITION, name);
         if(!contains_res.has_value())
         {
             co_return false;
@@ -1549,7 +1564,7 @@ namespace dcn::loader
             co_return false;
         }
 
-        const auto deploy_result = co_await deployCondition(evm, registry, std::move(*record), storage_path, false);
+        const auto deploy_result = co_await deployCondition(evm, registry, std::move(*record), storage_path, std::nullopt);
         if(!deploy_result &&
             deploy_result.error().kind != pt::PTDeployError::Kind::CONDITION_ALREADY_REGISTERED)
         {
@@ -1736,7 +1751,7 @@ namespace dcn::loader
             registry,
             json_it->second,
             storage_path,
-            false);
+            std::nullopt);
 
         context.importing_transformations.erase(name);
 
@@ -1803,7 +1818,7 @@ namespace dcn::loader
             registry,
             json_it->second,
             storage_path,
-            false);
+            std::nullopt);
 
         context.importing_conditions.erase(name);
 
@@ -2030,7 +2045,7 @@ namespace dcn::loader
                 registry,
                 connector_record,
                 storage_path,
-                false);
+                std::nullopt);
             if(!deploy_result && deploy_result.error().kind != pt::PTDeployError::Kind::CONNECTOR_ALREADY_REGISTERED)
             {
                 spdlog::error(
@@ -2110,7 +2125,7 @@ namespace dcn::loader
             co_return false;
         }
 
-        const auto contains_res = co_await containsRegistryEntry(evm, "containsConnector(string)", name);
+        const auto contains_res = co_await containsRegistryEntry(evm, pt::EntityKind::CONNECTOR, name);
         if(!contains_res.has_value())
         {
             co_return false;
@@ -2145,6 +2160,21 @@ namespace dcn::loader
         {
             spdlog::error("Connector '{}' has no stored definition", name);
             co_return false;
+        }
+
+        // A connector imported from another protocol is replayed with the dependencies it pinned in its
+        // constructor, not with the current versions of their names.
+        if(chain_entity && co_await registry.getOriginEntity(location->source.source_id, location->address))
+        {
+            const auto replayed = co_await _replayChainEntity(
+                evm, registry, pt::EntityKind::CONNECTOR, name, *location, record->owner());
+            if(!replayed)
+            {
+                _noteFailure(&context.failure, replayed.error());
+                co_return false;
+            }
+            context.done.insert(name);
+            co_return true;
         }
 
         context.visiting.insert(name);
@@ -2254,8 +2284,7 @@ namespace dcn::loader
         if(ok && chain_entity)
         {
             const auto replayed = co_await _replayChainEntity(
-                evm, registry, pt::EntityKind::CONNECTOR, name, *location, record->owner(),
-                pt::buildConnectorRegistration(record->connector()));
+                evm, registry, pt::EntityKind::CONNECTOR, name, *location, record->owner());
             if(!replayed)
             {
                 _noteFailure(&context.failure, replayed.error());

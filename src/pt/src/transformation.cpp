@@ -26,7 +26,7 @@ namespace dcn
 
             function run(uint32 x, uint32 [] calldata args) view external returns (uint32)
             {
-                require(args.length == this.getArgsCount(), "wrong number of arguments");
+                if(args.length != this.getArgsCount()) revert ArgumentCountMismatch();
                 return x + args[0];
             }
         }

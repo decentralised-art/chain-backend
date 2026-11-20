@@ -141,6 +141,25 @@ namespace dcn
             : "0x0";
         (*json_res)["format_hash"] = evmc::hex(*format_hash);
 
+        // A connector imported from a registry of another protocol calls the dependencies it
+        // pinned in its constructor, whatever their names resolve to today.
+        if(location && location->address != chain::Address{})
+        {
+            const auto pins = co_await registry.getDependencyPins(location->source.source_id, location->address);
+            if(pins && !pins->empty())
+            {
+                json pinned = json::array();
+                for(const pt::DependencyPin & pin : *pins)
+                {
+                    pinned.push_back(json{
+                        {"kind", std::string(pt::entityKindName(pin.kind))},
+                        {"name", pin.name},
+                        {"address", chain::addressToHex(pin.address)}});
+                }
+                (*json_res)["pinned_dependencies"] = std::move(pinned);
+            }
+        }
+
         response.setCode(http::Code::OK)
             .setBodyWithContentLength(json_res->dump());
 
@@ -207,7 +226,7 @@ namespace dcn
         *connector_record.mutable_connector() = std::move(connector);
 
         const auto deploy_res = co_await loader::deployConnector(
-            evm, registry, connector_record, config.storage_path, true, request.getClient());
+            evm, registry, connector_record, config.storage_path, request.getClient());
         if(!deploy_res)
         {
             setDeployFailure(response, "connector", deploy_res.error());

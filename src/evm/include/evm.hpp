@@ -33,7 +33,8 @@
 #endif
 
 #include <spdlog/spdlog.h>
-#include <absl/container/flat_hash_map.h>
+#include <nlohmann/json.hpp>
+#include "absl_containers.hpp"
 
 #include "async.hpp"
 #include "crypto.hpp"
@@ -95,8 +96,8 @@ namespace dcn::evm
         std::map<std::string, std::string> sources{};
 
         // solc's compact JSON syntax tree of the compiled source unit itself, when
-        // compileSource was asked for it; empty otherwise.
-        std::string ast{};
+        // compileSource was asked for it; null otherwise.
+        nlohmann::json ast{};
     };
 
     class EVM
@@ -138,6 +139,9 @@ namespace dcn::evm
         // Exact compiler version, e.g. "0.8.30+commit.73712a01"; empty when it could not be read.
         const std::string & solcVersion() const;
 
+        // Canonical connector code emitted by the compilation of this EVM's Registry.
+        std::expected<CompiledContract, CompileError> connectorContract() const;
+
         asio::awaitable<std::expected<chain::Address, chain::DeployError>> deploy(  
                     std::istream & code_stream, 
                     chain::Address sender,
@@ -162,8 +166,17 @@ namespace dcn::evm
         asio::awaitable<std::vector<EmittedLogRecord>> getLogsSince(std::uint64_t after_seq, std::size_t limit) noexcept;
         asio::awaitable<std::int64_t> getHeadBlockNumber() noexcept;
 
+        // keccak256 of the code at `address`; zero when it has none.
+        asio::awaitable<evmc::bytes32> getCodeHash(chain::Address address) noexcept;
+
         chain::Address getRegistryAddress() const;
         chain::Address getRunnerAddress() const;
+        // The account that deployed the PT contracts: the local registry's owner.
+        chain::Address getGenesisAddress() const;
+        // The OriginRegistryView: the registry a connector deployed by a registry of another
+        // protocol resolves its dependencies through when it is replayed (see
+        // ORIGIN_REGISTRY_VIEW_SOURCE).
+        chain::Address getOriginRegistryViewAddress() const;
 
         const std::filesystem::path & getSolcPath() const;
         const std::filesystem::path & getPTPath() const;
@@ -196,7 +209,15 @@ namespace dcn::evm
 
         chain::Address _registry_address;
         chain::Address _runner_address;
+        chain::Address _origin_registry_view_address;
     };
+
+    // Solidity of the OriginRegistryView, deployed by the genesis account next to the local
+    // registry. It stands in for the registry of another protocol while a connector that registry
+    // deployed is replayed: it answers each exact call the owner bound (the lookups the
+    // connector's constructor makes, whatever their ABI) with the bound word, and remembers the
+    // replica of every chain entity replayed.
+    extern const std::string_view ORIGIN_REGISTRY_VIEW_SOURCE;
 
     asio::awaitable<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>> fetchOwner(EVM & evm, const chain::Address & address);
 

@@ -93,6 +93,7 @@ namespace dcn::tests::fake_eth
         std::optional<rpc::RpcError> send_error;
 
         bool contains_entity = false;
+        std::string resolved_name;
         std::string entity_content_hash = wordOfFill(0xAA);
         std::map<std::string, std::string> content_hash_by_name;
         std::string entity_address = wordOfAddress(hexAddress(0x55));
@@ -118,7 +119,9 @@ namespace dcn::tests::fake_eth
         std::string implementation_slot = wordOfAddress(REGISTRY_IMPL_ADDRESS);
         std::map<std::string, std::string> implementation_by_proxy;
         std::string owner_word = wordOfAddress(hexAddress(0x77));
-        std::uint64_t publication_nonce = 3;
+        // Answers eth_getStorageAt by "<address>:<slot>" (normalized hex) before the proxy
+        // implementation slot.
+        std::map<std::string, std::string> storage_by_slot;
 
         // Answered for every receipt lookup unless a deployment receipt was recorded for
         // the hash. A null receipt means "not mined yet".
@@ -189,6 +192,9 @@ namespace dcn::tests::fake_eth
 
             if(method == "eth_getStorageAt")
             {
+                const auto stored = storage_by_slot.find(chain::normalizeHex(params.at(0).get<std::string>())
+                    + ":" + chain::normalizeHex(params.at(1).get<std::string>()));
+                if(stored != storage_by_slot.end()) return rpcResult(request, stored->second);
                 const auto proxy = implementation_by_proxy.find(chain::normalizeHex(params.at(0).get<std::string>()));
                 return rpcResult(request, proxy != implementation_by_proxy.end() ? proxy->second : implementation_slot);
             }
@@ -253,26 +259,16 @@ namespace dcn::tests::fake_eth
                 }
 
                 const std::string data = params.at(0).value("data", "");
-                if(data.starts_with(selectorOf("containsTransformation(string)"))
-                   || data.starts_with(selectorOf("containsCondition(string)"))
-                   || data.starts_with(selectorOf("containsConnector(string)")))
+                if(data.starts_with(selectorOf("resolve(uint8,string)")))
                 {
-                    if(contains_error) return rpcError(request, contains_error->code, contains_error->message);
-                    return rpcResult(request, wordOfUint(contains_entity ? 1 : 0));
+                    if(contains_error) return rpcError(request,contains_error->code,contains_error->message);
+                    resolved_name=nameFromEntityCall(data);
+                    const auto named=content_hash_by_name.find(resolved_name);
+                    return rpcResult(request,(named!=content_hash_by_name.end() ? named->second!=wordOfUint(0) : contains_entity) ? entity_address : wordOfUint(0));
                 }
-                if(data.starts_with(selectorOf("getEntityContentHash(uint8,string)")))
-                {
-                    const auto named = content_hash_by_name.find(nameFromEntityCall(data));
-                    return rpcResult(request, named != content_hash_by_name.end() ? named->second : entity_content_hash);
-                }
-                if(data.starts_with(selectorOf("getEntityOwner(uint8,string)"))) return rpcResult(request, entity_owner);
-                if(data.starts_with(selectorOf("getTransformation(string)"))
-                   || data.starts_with(selectorOf("getCondition(string)"))
-                   || data.starts_with(selectorOf("getConnector(string)")))
-                {
-                    return rpcResult(request, entity_address);
-                }
-                if(data.starts_with(selectorOf("publicationNonce(address)"))) return rpcResult(request, wordOfUint(publication_nonce));
+                if(data.starts_with(selectorOf("contentHash()"))) { const auto named=content_hash_by_name.find(resolved_name); return rpcResult(request,named!=content_hash_by_name.end() ? named->second : entity_content_hash); }
+                if(data.starts_with(selectorOf("metadataHash()"))) return rpcResult(request,wordOfFill(0x22));
+                if(data.starts_with(selectorOf("ownerOf(uint8,string)"))) return rpcResult(request,entity_owner);
                 if(data.starts_with(selectorOf("protocolId()"))) return rpcResult(request, rpc::ptProtocolId());
                 if(data.starts_with(selectorOf("protocolVersion()"))) return rpcResult(request, wordOfUint(rpc::PT_PROTOCOL_VERSION));
                 if(data.starts_with(selectorOf("getOwner()"))) return rpcResult(request, owner_word);
@@ -348,24 +344,49 @@ namespace dcn::tests::fake_eth
         return chain::bytesToHex(pt::abi::encodeTuple({pt::abi::Component{.dynamic = true, .data = std::move(array)}}));
     }
 
-    // Non-indexed data of TransformationAdded(address caller, string name, address entity,
-    // address owner, uint32 argsCount, bytes32 contentHash, bytes32 metadataHash,
-    // bytes32 runtimeCodeHash).
+    // Non-indexed data of EntityPublished(address indexed owner, uint8 kind, string name,
+    // address entity, bytes32 contentHash, bytes32 metadataHash, bytes32 runtimeCodeHash,
+    // uint256 salt) for a transformation at 0x55 published with salt 0.
     inline std::string encodeTransformationAddedData(
         const std::string & name,
-        const chain::Address & owner,
         const evmc::bytes32 & content_hash,
         const evmc::bytes32 & metadata_hash)
     {
         return chain::bytesToHex(pt::abi::encodeTuple({
-            pt::abi::addressComponent(makeAddressFromByte(0x41)),
-            pt::abi::stringComponent(name),
+            pt::abi::uintComponent(1),pt::abi::stringComponent(name),
             pt::abi::addressComponent(makeAddressFromByte(0x55)),
-            pt::abi::addressComponent(owner),
+            pt::abi::bytes32Component(content_hash),pt::abi::bytes32Component(metadata_hash),
+            pt::abi::bytes32Component(bytes32OfFill(0xDD)),pt::abi::uintComponent(0)}));
+    }
+
+    // A `publishTransformation(bytes, Publication, bytes)` call as the "hypermusic.pt" 1
+    // registry, an origin protocol (pt::originProtocols), takes it. Its publication tuple is
+    // (kind, name, owner, contentHash, metadataHash, creationCodeHash, runtimeCodeHash,
+    // registrationHash, nonce, deadline); the nonce is the CREATE2 salt.
+    inline std::vector<std::uint8_t> encodeOriginPublishTransformationCall(
+        const std::vector<std::uint8_t> & creation_code,
+        const std::string & name,
+        const chain::Address & owner,
+        const evmc::bytes32 & content_hash,
+        const std::uint64_t nonce)
+    {
+        std::vector<std::uint8_t> call = chain::constructSelector(
+            "publishTransformation(bytes,(uint8,string,address,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint256),bytes)");
+        const pt::abi::Component publication{.dynamic = true, .data = pt::abi::encodeTuple({
             pt::abi::uintComponent(1),
+            pt::abi::stringComponent(name),
+            pt::abi::addressComponent(owner),
             pt::abi::bytes32Component(content_hash),
-            pt::abi::bytes32Component(metadata_hash),
-            pt::abi::bytes32Component(bytes32OfFill(0xDD))}));
+            pt::abi::bytes32Component(bytes32OfFill(0xC1)),
+            pt::abi::bytes32Component(chain::keccakBytes(creation_code)),
+            pt::abi::bytes32Component(bytes32OfFill(0xC2)),
+            pt::abi::bytes32Component(evmc::bytes32{}),
+            pt::abi::uintComponent(nonce),
+            pt::abi::uintComponent(1'900'000'000)})};
+        const std::vector<std::uint8_t> arguments = pt::abi::encodeTuple({
+            pt::abi::bytesComponent(creation_code), publication, pt::abi::bytesComponent({})});
+        call.insert(call.end(), arguments.begin(), arguments.end());
+        return call;
     }
 
     // Key of the entity owner in relayed-publication tests.
@@ -389,20 +410,15 @@ namespace dcn::tests::fake_eth
         return *signer;
     }
 
-    // A transformation publication `owner` authorizes, with the metadata hash the API
-    // derives from the kind and name.
-    inline pt::Publication makeRelayedPublication(const chain::Address & owner, const std::string & name)
+    // A transformation publication, with the metadata hash the API derives from the kind and
+    // name.
+    inline pt::Publication makeRelayedPublication(const std::string & name)
     {
         pt::Publication publication;
         publication.kind = pt::EntityKind::TRANSFORMATION;
         publication.name = name;
-        publication.owner = owner;
         publication.content_hash = bytes32OfFill(0xAA);
         publication.metadata_hash = pt::computeMetadataHash(pt::EntityKind::TRANSFORMATION, name);
-        publication.creation_code_hash = bytes32OfFill(0xCC);
-        publication.runtime_code_hash = bytes32OfFill(0xDD);
-        publication.nonce = 3;
-        publication.deadline = 1'900'000'000;
         return publication;
     }
 
@@ -417,8 +433,8 @@ namespace dcn::tests::fake_eth
             .gas_limit = 200'000,
             .to = evmc::from_hex<chain::Address>(REGISTRY_ADDRESS).value(),
             .value = 0,
-            .data = pt::encodePublishTransformationCall(
-                std::vector<std::uint8_t>{0x60, 0x00, 0x60, 0x00, 0xF3}, publication, {})};
+            .data = pt::encodePublishCall(
+                std::vector<std::uint8_t>{0x60, 0x00, 0x60, 0x00, 0xF3}, publication)};
     }
 
     inline std::string signTransaction(const publish::Signer & signer, const publish::Transaction & transaction)
@@ -428,7 +444,7 @@ namespace dcn::tests::fake_eth
         return *raw;
     }
 
-    // A receipt whose only log is a TransformationAdded event for an entity at 0x55.
+    // A receipt whose only log is an EntityPublished event for a transformation at 0x55.
     inline json makeTransformationAddedReceipt(
         const std::string & tx_hash,
         const std::string & name,
@@ -450,9 +466,9 @@ namespace dcn::tests::fake_eth
                 {"transactionIndex", "0x0"},
                 {"logIndex", "0x0"},
                 {"address", log_address},
-                {"data", encodeTransformationAddedData(name, owner, content_hash, metadata_hash)},
-                {"topics", json::array({topicForEvent(
-                    "TransformationAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)")})},
+                {"data", encodeTransformationAddedData(name, content_hash, metadata_hash)},
+                {"topics", json::array({topicForEvent(std::string(pt::ENTITY_PUBLISHED_SIGNATURE)),
+                    wordOfAddress(chain::addressToHex(owner))})},
                 {"removed", false}
             }})}
         };

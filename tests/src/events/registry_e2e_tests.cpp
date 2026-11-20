@@ -154,7 +154,7 @@ TEST_F(UnitTest, Events_Registry_E2E_ConnectorAndTransformationMaterializeInBoth
         tf_record.mutable_transformation()->set_sol_src("return x * 2;");
 
         const auto tf_result = co_await loader::deployTransformation(
-            evm, registry, tf_record, storage_path, /*persist_json=*/false);
+            evm, registry, tf_record, storage_path, /*creation_client=*/std::nullopt);
 
         if(!tf_result.has_value())
         {
@@ -173,7 +173,7 @@ TEST_F(UnitTest, Events_Registry_E2E_ConnectorAndTransformationMaterializeInBoth
         tf_def->set_name(tf_name);
 
         const auto conn_result = co_await loader::deployConnector(
-            evm, registry, conn_record, storage_path, /*persist_json=*/false);
+            evm, registry, conn_record, storage_path, /*creation_client=*/std::nullopt);
 
         if(!conn_result.has_value())
         {

@@ -2,7 +2,7 @@
 #include <string>
 #include <algorithm>
 
-#include <absl/hash/hash.h>
+#include "absl_containers.hpp"
 #include <spdlog/spdlog.h>
 
 #include "condition.pb.h"

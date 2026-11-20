@@ -112,7 +112,7 @@ namespace
         const pt::EntityKind kind,
         const std::string & name)
     {
-        std::vector<std::uint8_t> call = chain::constructSelector("getEntityOwner(uint8,string)");
+        std::vector<std::uint8_t> call = chain::constructSelector("ownerOf(uint8,string)");
         const std::vector<pt::abi::Component> args{
             pt::abi::uintComponent(static_cast<std::uint64_t>(kind)),
             pt::abi::stringComponent(name)};
@@ -154,10 +154,10 @@ namespace
         chain::Address condition_owner{};
         chain::Address connector_owner{};
 
-        // EVM-log-decoded entity data (replaces the former registry-DB readbacks)
-        pt::TransformationAddedEvent transformation_event{};
-        pt::ConditionAddedEvent condition_event{};
-        pt::ConnectorAddedEvent connector_event{};
+        events::DecodedEvent transformation_event{}, condition_event{}, connector_event{};
+        TransformationRecord transformation_record;
+        ConditionRecord condition_record;
+        ConnectorRecord connector_record;
     };
 
     PTDeployEntitiesSnapshot deployEntities()
@@ -249,33 +249,34 @@ namespace
             }
             snapshot.connector_address = connector_deploy_result.value();
 
-            // Verify EVM presence by decoding the emitted deployment logs
             const auto logs = runAwaitable(io_context, evm_instance.getLogsSince(0, 1024));
+            events::PTEventDecoder decoder;
             for(const auto & log : logs)
             {
-                if(snapshot.transformation_event.name.empty())
+                events::RawChainLog raw;
+                raw.data_hex=log.data_hex;
+                raw.address=log.address;
+                for(std::size_t i=0;i<log.topics.size() && i<raw.topics.size();++i) raw.topics[i]=log.topics[i];
+                const auto decoded=decoder.decode(raw);
+                if(!decoded || !decoded->content_hash) continue;
+                const auto bytes=runAwaitable(io_context,registry.getArtifact(*decoded->content_hash));
+                if(!bytes) continue;
+                const auto bundle=pt::decodeArtifactBundle(*bytes);
+                if(!bundle) continue;
+                if(decoded->name == "DeployTransformation")
                 {
-                    auto ev = pt::decodeTransformationAddedEvent(log.data_hex, log.topics);
-                    if(ev && ev->name == "DeployTransformation")
-                    {
-                        snapshot.transformation_event = *ev;
-                    }
+                    const auto record=parse::parseFromJson<TransformationRecord>(bundle->definition.dump(),parse::use_protobuf);
+                    if(record) { snapshot.transformation_event=*decoded; snapshot.transformation_record=*record; }
                 }
-                if(snapshot.condition_event.name.empty())
+                if(decoded->name == "DeployCondition")
                 {
-                    auto ev = pt::decodeConditionAddedEvent(log.data_hex, log.topics);
-                    if(ev && ev->name == "DeployCondition")
-                    {
-                        snapshot.condition_event = *ev;
-                    }
+                    const auto record=parse::parseFromJson<ConditionRecord>(bundle->definition.dump(),parse::use_protobuf);
+                    if(record) { snapshot.condition_event=*decoded; snapshot.condition_record=*record; }
                 }
-                if(snapshot.connector_event.name.empty())
+                if(decoded->name == "DeployConnector")
                 {
-                    auto ev = pt::decodeConnectorAddedEvent(log.data_hex, log.topics);
-                    if(ev && ev->name == "DeployConnector")
-                    {
-                        snapshot.connector_event = *ev;
-                    }
+                    const auto record=parse::parseFromJson<ConnectorRecord>(bundle->definition.dump(),parse::use_protobuf);
+                    if(record) { snapshot.connector_event=*decoded; snapshot.connector_record=*record; }
                 }
             }
 
@@ -352,7 +353,7 @@ TEST_F(UnitTest, PT_Deploy_Transformation_DeploysAndRegisters)
 
     // EVM-presence check: verify the TransformationAdded event was emitted on chain
     EXPECT_EQ(snapshot.transformation_event.name, "DeployTransformation");
-    EXPECT_EQ(snapshot.transformation_event.args_count, 1u);
+    EXPECT_EQ(snapshot.transformation_record.transformation().args_count(), 1u);
 }
 
 TEST_F(UnitTest, PT_Deploy_Condition_DeploysAndRegisters)
@@ -365,7 +366,7 @@ TEST_F(UnitTest, PT_Deploy_Condition_DeploysAndRegisters)
 
     // EVM-presence check: verify the ConditionAdded event was emitted on chain
     EXPECT_EQ(snapshot.condition_event.name, "DeployCondition");
-    EXPECT_EQ(snapshot.condition_event.args_count, 0u);
+    EXPECT_EQ(snapshot.condition_record.condition().args_count(), 0u);
 }
 
 TEST_F(UnitTest, PT_Deploy_Connector_DeploysAndRegisters)
@@ -378,15 +379,15 @@ TEST_F(UnitTest, PT_Deploy_Connector_DeploysAndRegisters)
 
     // EVM-presence check: verify the ConnectorAdded event was emitted on chain
     EXPECT_EQ(snapshot.connector_event.name, "DeployConnector");
-    EXPECT_EQ(snapshot.connector_event.dimensions_count, 1u);
-    ASSERT_EQ(snapshot.connector_event.transformations.count(0u), 1u);
-    ASSERT_EQ(snapshot.connector_event.transformations.at(0u).size(), 1u);
-    EXPECT_EQ(snapshot.connector_event.transformations.at(0u)[0].name(), "DeployTransformation");
-    ASSERT_EQ(snapshot.connector_event.transformations.at(0u)[0].args_size(), 1);
-    EXPECT_EQ(snapshot.connector_event.transformations.at(0u)[0].args(0), 7);
-    EXPECT_EQ(snapshot.connector_event.composites.count(0u), 0u); // no composite
-    EXPECT_EQ(snapshot.connector_event.condition_name, "DeployCondition");
-    EXPECT_EQ(snapshot.connector_event.condition_args.size(), 0u);
+    const auto & connector=snapshot.connector_record.connector();
+    ASSERT_EQ(connector.dimensions_size(),1);
+    ASSERT_EQ(connector.dimensions(0).transformations_size(),1);
+    EXPECT_EQ(connector.dimensions(0).transformations(0).name(),"DeployTransformation");
+    ASSERT_EQ(connector.dimensions(0).transformations(0).args_size(),1);
+    EXPECT_EQ(connector.dimensions(0).transformations(0).args(0),7);
+    EXPECT_TRUE(connector.dimensions(0).composite().empty());
+    EXPECT_EQ(connector.condition_name(),"DeployCondition");
+    EXPECT_EQ(connector.condition_args_size(),0);
 }
 
 TEST_F(UnitTest, PT_Deploy_Connector_DuplicateName_ReturnsConnectorAlreadyRegistered)
@@ -470,7 +471,7 @@ TEST_F(UnitTest, PT_Deploy_Transformation_RefusedPublicationKeepsDefinitionsCons
     unsaved.mutable_transformation()->set_name("UnsavedTransformation");
     unsaved.mutable_transformation()->set_sol_src("return x;");
     unsaved.set_owner(evmc::hex(owner));
-    ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, unsaved, storage_path, false)));
+    ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, unsaved, storage_path, std::nullopt)));
 
     const auto unsaved_path = storage_path / "transformations" / "UnsavedTransformation.json";
     const auto refused = runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, unsaved, storage_path));
@@ -551,7 +552,7 @@ TEST_F(UnitTest, PT_Deploy_Transformation_StorageAdmissionGatesPersistedCreation
 
     // Runtime replays are not creations and are never gated.
     ASSERT_TRUE(runAwaitable(io_context,
-        loader::deployTransformation(evm_instance, registry, record("QuotaReplay"), storage_path, false)));
+        loader::deployTransformation(evm_instance, registry, record("QuotaReplay"), storage_path, std::nullopt)));
 
     limits.interval = {};
     ASSERT_TRUE(deploy("QuotaSecond"));
@@ -600,28 +601,39 @@ TEST_F(UnitTest, PT_Connector_ConnectorAddedEvent_ExposesStaticRunningInstances)
         loader::deployConnector(evm_instance, registry, connector_record, storage_path));
     ASSERT_TRUE(connector_deploy_result) << std::format("deployConnector failed: {}", connector_deploy_result.error().kind);
 
-    // Reconstruct the connector's static running instances purely from the emitted ConnectorAdded log,
-    // proving they are now recoverable from chain alone.
-    const auto logs = runAwaitable(io_context, evm_instance.getLogsSince(0, 1024));
-
-    std::optional<pt::ConnectorAddedEvent> decoded;
-    for(const auto & log : logs)
+    // A stored position answers its instance; any other position answers "absent" with zeros.
+    const auto static_running_instance = [&](std::uint32_t position)
     {
-        auto candidate = pt::decodeConnectorAddedEvent(log.data_hex, log.topics);
-        if(candidate && candidate->name == "StaticRiConnector")
+        auto input = chain::constructSelector("getStaticRunningInstance(uint32)");
+        const auto argument = pt::abi::encodeTuple({pt::abi::uintComponent(position)});
+        input.insert(input.end(), argument.begin(), argument.end());
+        const auto output = runAwaitable(io_context, evm_instance.execute(
+            owner, *connector_deploy_result, std::move(input), evm::DEFAULT_GAS_LIMIT, 0));
+        EXPECT_TRUE(output.has_value());
+        const auto word = [&](std::size_t index)
         {
-            decoded = std::move(candidate);
-            break;
-        }
-    }
+            return output ? chain::readUint32Word(output->data(), output->size(), index * 32) : std::nullopt;
+        };
+        return std::array{word(0), word(1), word(2)};
+    };
+    using Instance = std::array<std::optional<std::uint32_t>, 3>;
+    EXPECT_EQ(static_running_instance(0), (Instance{1u, 11u, 22u}));
+    EXPECT_EQ(static_running_instance(1), (Instance{0u, 0u, 0u}));
 
-    ASSERT_TRUE(decoded.has_value()) << "ConnectorAdded event for StaticRiConnector was not decodable";
-    EXPECT_EQ(decoded->name, "StaticRiConnector");
-    EXPECT_EQ(decoded->dimensions_count, 1u);
-    ASSERT_EQ(decoded->static_ri.size(), 1u);
-    ASSERT_EQ(decoded->static_ri.count(0), 1u);
-    EXPECT_EQ(decoded->static_ri.at(0).first, 11u);
-    EXPECT_EQ(decoded->static_ri.at(0).second, 22u);
+    const auto prepared = runAwaitable(io_context,loader::prepareConnectorPublication(
+        evm_instance,connector_record,storage_path,evm_instance.getRegistryAddress()));
+    ASSERT_TRUE(prepared);
+    const auto retained = runAwaitable(io_context,registry.getArtifact(prepared->content_hash));
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(*retained,prepared->artifact_bytes);
+    const auto bundle = pt::decodeArtifactBundle(*retained);
+    ASSERT_TRUE(bundle);
+    const auto restored = parse::parseFromJson<ConnectorRecord>(bundle->definition.dump(),parse::use_protobuf);
+    ASSERT_TRUE(restored);
+    ASSERT_EQ(restored->connector().static_ri_size(),1);
+    EXPECT_EQ(restored->connector().static_ri().at(0).start_point(),11u);
+    EXPECT_EQ(restored->connector().static_ri().at(0).transformation_shift(),22u);
+
 }
 
 TEST_F(UnitTest, PT_Deploy_Connector_InvalidInput_CleansTemporarySoliditySourceFile)
@@ -713,8 +725,8 @@ TEST_F(UnitTest, PT_Deploy_TransformationAndCondition_StoreTheirRuntimeCodeInThe
         io_context, loader::prepareConditionPublication(evm_instance, condition, storage_path));
     ASSERT_TRUE(transformation_prepared);
     ASSERT_TRUE(condition_prepared);
-    const std::string transformation_hash = chain::bytes32ToHex(transformation_prepared->publication.runtime_code_hash);
-    const std::string condition_hash = chain::bytes32ToHex(condition_prepared->publication.runtime_code_hash);
+    const std::string transformation_hash = chain::bytes32ToHex(chain::keccakBytes(transformation_prepared->runtime_code));
+    const std::string condition_hash = chain::bytes32ToHex(chain::keccakBytes(condition_prepared->runtime_code));
     EXPECT_FALSE(runAwaitable(io_context, registry.getRuntimeCode(transformation_hash)).has_value());
 
     ASSERT_TRUE(runAwaitable(
@@ -865,17 +877,17 @@ TEST_F(UnitTest, PT_EntityContract_RefusesAnyTreeThatDiffersFromTheTemplate)
     const auto compiled = runAwaitable(io_context, evm_instance.compileSource(
         "TreeProbe.sol", generated->code, "TreeProbe", storage_path / "transformations" / "build", true));
     ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
-    ASSERT_FALSE(compiled->ast.empty());
+    ASSERT_TRUE(compiled->ast.is_object());
 
     const auto check = [&](const json & ast)
     {
-        return pt::checkEntityContract(pt::EntityKind::TRANSFORMATION, "TreeProbe", *generated, ast.dump());
+        return pt::checkEntityContract(pt::EntityKind::TRANSFORMATION, "TreeProbe", *generated, ast);
     };
-    const json ast = json::parse(compiled->ast);
+    const json & ast = compiled->ast;
     ASSERT_TRUE(check(ast).has_value());
     EXPECT_FALSE(pt::checkEntityContract(pt::EntityKind::CONDITION, "TreeProbe", *generated, compiled->ast).has_value());
     EXPECT_FALSE(pt::checkEntityContract(pt::EntityKind::TRANSFORMATION, "OtherName", *generated, compiled->ast).has_value());
-    EXPECT_FALSE(pt::checkEntityContract(pt::EntityKind::TRANSFORMATION, "TreeProbe", *generated, "not json").has_value());
+    EXPECT_FALSE(pt::checkEntityContract(pt::EntityKind::TRANSFORMATION, "TreeProbe", *generated, json::parse("not json", nullptr, false)).has_value());
 
     // The body block ends one byte early, as at a user's closing brace.
     json early = ast;

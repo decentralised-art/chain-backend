@@ -3,6 +3,7 @@
 #include <chrono>
 #include <format>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <string_view>
 #include <sstream>
@@ -10,6 +11,11 @@
 #include <spdlog/spdlog.h>
 
 #include "chain.hpp"
+#include "condition.hpp"
+#include "connector.hpp"
+#include "pt_reads.hpp"
+#include "registry_events.hpp"
+#include "transformation.hpp"
 #include "publication.hpp"
 #include "publisher.hpp"
 
@@ -386,6 +392,10 @@ namespace dcn::publish
         DeploymentManifest manifest,
         DeployConfig config)
     {
+        if(manifest.protocol_version != rpc::PT_PROTOCOL_VERSION)
+        {
+            co_return std::unexpected("a protocol version change requires a fresh deployment; proxy storage cannot be reused");
+        }
         const std::string_view label = contractLabel(contract);
         const ContractFields fields = fieldsOf(manifest, contract);
         if(fields.proxy.empty())
@@ -454,5 +464,235 @@ namespace dcn::publish
 
         spdlog::info("PT {} {} now delegates to {}", label, fields.proxy, fields.impl);
         co_return manifest;
+    }
+
+    namespace
+    {
+        // Why the entity at `entity`, deployed by the registry `origin` of `protocol`, cannot be
+        // replayed exactly; nullopt when it can. Memoized by address in `verdicts`. A transient
+        // RPC failure aborts the import instead.
+        asio::awaitable<std::expected<std::optional<std::string>, std::string>> unreplayable(
+            const rpc::EthClient & client,
+            const pt::OriginProtocol & protocol,
+            const chain::Address & origin,
+            const pt::EntityKind kind,
+            const std::string & name,
+            const chain::Address & entity,
+            const std::int64_t snapshot,
+            std::map<chain::Address, std::optional<std::string>> & verdicts,
+            const unsigned depth)
+        {
+            using Verdict = std::optional<std::string>;
+            if(const auto known = verdicts.find(entity); known != verdicts.end()) co_return known->second;
+            if(depth > 32) co_return Verdict{"its pins nest too deep"};
+
+            Verdict verdict;
+            const auto recovered = co_await rpc::recoverOriginPublication(client, protocol, origin, kind, name, entity, snapshot);
+            if(!recovered && recovered.error().retryable())
+            {
+                co_return std::unexpected(std::format("recovering {} failed: {}", chain::addressToHex(entity), recovered.error().message));
+            }
+            if(!recovered) verdict = std::format("its publication cannot be read: {}", recovered.error().message);
+            else if(!*recovered) verdict = "its publication is not found (a node without historical state cannot locate it)";
+            else if(!(**recovered).creation_code)
+            {
+                verdict = "its creation code cannot be recovered (published through a relay that builds the call on chain)";
+            }
+            else if(kind == pt::EntityKind::CONNECTOR)
+            {
+                const auto definition = protocol.connectorDefinition((**recovered).location.data_hex, (**recovered).location.topics);
+                if(!definition)
+                {
+                    verdict = "its definition cannot be decoded from its announcement";
+                }
+                else
+                {
+                    const auto pins = co_await rpc::readConnectorPins(client, protocol, entity, definition->connector(), snapshot);
+                    if(!pins && pins.error().retryable())
+                    {
+                        co_return std::unexpected(std::format(
+                            "reading the pins of {} failed: {}", chain::addressToHex(entity), pins.error().message));
+                    }
+                    if(!pins) verdict = std::format("its pins cannot be read: {}", pins.error().message);
+                    else for(const pt::DependencyPin & pin : *pins)
+                    {
+                        const auto pinned = co_await unreplayable(
+                            client, protocol, origin, pin.kind, pin.name, pin.address, snapshot, verdicts, depth + 1);
+                        if(!pinned) co_return std::unexpected(pinned.error());
+                        if(*pinned)
+                        {
+                            verdict = std::format("it pins {} '{}' at {}, which cannot be replayed: {}",
+                                pt::entityKindName(pin.kind), pin.name, chain::addressToHex(pin.address), **pinned);
+                            break;
+                        }
+                    }
+                }
+            }
+            verdicts[entity] = verdict;
+            co_return verdict;
+        }
+    }
+
+    asio::awaitable<std::expected<void, std::string>> openPublishing(
+        const rpc::EthClient & client,
+        const Signer & signer,
+        const DeploymentManifest & manifest,
+        DeployConfig config)
+    {
+        if(const auto owner = requireOwner(signer, manifest); !owner) co_return std::unexpected(owner.error());
+        const auto registry = evmc::from_hex<chain::Address>(manifest.registry);
+        if(!registry) co_return std::unexpected("the manifest has no registry");
+
+        Deployer deployer(client, signer, manifest.chain_id, config);
+        const auto receipt = co_await deployer.call(*registry, chain::constructSelector("openPublishing()"));
+        if(!receipt) co_return std::unexpected(std::format("opening publishing failed: {}", receipt.error()));
+        spdlog::info("Publishing is open on registry {}", manifest.registry);
+        co_return std::expected<void, std::string>{};
+    }
+
+    asio::awaitable<std::expected<RegistryImportReport, std::string>> importRegistry(
+        const rpc::EthClient & client,
+        const Signer & signer,
+        const DeploymentManifest & manifest,
+        RegistryImportConfig import,
+        DeployConfig config)
+    {
+        if(const auto owner = requireOwner(signer, manifest); !owner) co_return std::unexpected(owner.error());
+        const auto registry = evmc::from_hex<chain::Address>(manifest.registry);
+        if(!registry) co_return std::unexpected("the manifest has no registry");
+        if(import.log_batch_blocks <= 0 || import.batch_size == 0) co_return std::unexpected("the import batch sizes must be positive");
+        const std::string origin_hex = chain::addressToHex(import.origin);
+
+        const auto identified = co_await rpc::identifyOriginProtocol(client, origin_hex);
+        if(!identified) co_return std::unexpected(identified.error());
+        const pt::OriginProtocol & protocol = **identified;
+
+        RegistryImportReport report;
+        if(import.snapshot_block)
+        {
+            report.snapshot_block = *import.snapshot_block;
+        }
+        else
+        {
+            const auto finalized = co_await client.blockByTag(rpc::BLOCK_TAG_FINALIZED);
+            if(!finalized || !*finalized) co_return std::unexpected("cannot read the finalized block");
+            report.snapshot_block = (**finalized).number;
+        }
+        const std::int64_t snapshot = report.snapshot_block;
+        const std::string tag = chain::toHexQuantity(snapshot);
+        spdlog::info("Importing the entries of {} registry {} at block {}", protocol.label(), origin_hex, snapshot);
+
+        // The last announcement of each name, which is the one a surviving entry comes from.
+        struct Candidate
+        {
+            pt::EntityKind kind;
+            std::string name;
+            std::int64_t block = 0;
+            std::int64_t log_index = 0;
+        };
+        std::map<std::pair<pt::EntityKind, std::string>, Candidate> latest;
+        for(std::int64_t from = import.from_block; from <= snapshot; from += import.log_batch_blocks)
+        {
+            const rpc::LogFilter filter{
+                .from_block = from,
+                .to_block = std::min(snapshot, from + import.log_batch_blocks - 1),
+                .address = origin_hex,
+                .topic0 = protocol.announcement_topics};
+            const auto logs = co_await client.getLogs(filter);
+            if(!logs) co_return std::unexpected(std::format("reading the announcements of {} failed: {}", origin_hex, logs.error().message));
+            for(const nlohmann::json & log : *logs)
+            {
+                const auto data = log.find("data");
+                const auto topics = log.find("topics");
+                const auto block = log.find("blockNumber");
+                const auto index = log.find("logIndex");
+                if(data == log.end() || topics == log.end() || block == log.end() || index == log.end()
+                   || !data->is_string() || !topics->is_array() || !block->is_string() || !index->is_string())
+                {
+                    continue;
+                }
+                std::vector<std::string> topic_list;
+                for(const nlohmann::json & topic : *topics)
+                {
+                    if(topic.is_string()) topic_list.push_back(chain::normalizeHex(topic.get<std::string>()));
+                }
+                const auto announced = protocol.announced(data->get<std::string>(), topic_list);
+                const auto block_number = parse::parseHexQuantity(block->get<std::string>());
+                const auto log_index = parse::parseHexQuantity(index->get<std::string>());
+                if(!announced || !block_number || !log_index) continue;
+                Candidate candidate{.kind = announced->kind, .name = announced->name, .block = *block_number, .log_index = *log_index};
+                auto [entry, inserted] = latest.try_emplace(std::pair(announced->kind, announced->name), candidate);
+                if(!inserted && std::pair(entry->second.block, entry->second.log_index) < std::pair(candidate.block, candidate.log_index))
+                {
+                    entry->second = candidate;
+                }
+            }
+        }
+        std::vector<Candidate> ordered;
+        for(auto & [key, candidate] : latest) ordered.push_back(std::move(candidate));
+        std::ranges::sort(ordered, [](const Candidate & a, const Candidate & b)
+        {
+            return std::pair(a.block, a.log_index) < std::pair(b.block, b.log_index);
+        });
+
+        std::map<chain::Address, std::optional<std::string>> verdicts;
+        std::vector<pt::abi::Component> entries;
+        for(const Candidate & candidate : ordered)
+        {
+            const std::string label = std::format("{} '{}'", pt::entityKindName(candidate.kind), candidate.name);
+            const auto origin_entry = co_await rpc::readOriginEntry(client, protocol, origin_hex, candidate.kind, candidate.name, tag);
+            if(!origin_entry) co_return std::unexpected(std::format("reading {} failed: {}", label, origin_entry.error().message));
+            if(!*origin_entry) continue;
+            const std::string & address = (**origin_entry).entity_address;
+            const auto entity = evmc::from_hex<chain::Address>(address);
+            const auto owner_address = evmc::from_hex<chain::Address>((**origin_entry).owner);
+            if(!entity || !owner_address) co_return std::unexpected(std::format("{} has a malformed entry", label));
+
+            const auto verdict = co_await unreplayable(
+                client, protocol, import.origin, candidate.kind, candidate.name, *entity, snapshot, verdicts, 0);
+            if(!verdict) co_return std::unexpected(verdict.error());
+            if(*verdict)
+            {
+                report.excluded.push_back(std::format("{} at {}: {}", label, address, **verdict));
+                continue;
+            }
+
+            const auto existing = co_await rpc::readRegistryEntry(client, manifest.registry, candidate.kind, candidate.name);
+            if(!existing) co_return std::unexpected(std::format("reading {} in {} failed: {}", label, manifest.registry, existing.error().message));
+            if(*existing)
+            {
+                if(chain::normalizeHex((**existing).entity_address) == chain::normalizeHex(address)) ++report.already_registered;
+                else report.excluded.push_back(std::format("{} at {}: the name maps to {} in {}",
+                    label, address, (**existing).entity_address, manifest.registry));
+                continue;
+            }
+
+            entries.push_back(pt::abi::Component{.dynamic = true, .data = pt::abi::encodeTuple({
+                pt::abi::uintComponent(static_cast<std::uint64_t>(candidate.kind)),
+                pt::abi::stringComponent(candidate.name),
+                pt::abi::addressComponent(*entity),
+                pt::abi::addressComponent(*owner_address),
+                pt::abi::addressComponent(import.origin)})});
+        }
+
+        Deployer deployer(client, signer, manifest.chain_id, config);
+        for(std::size_t first = 0; first < entries.size(); first += import.batch_size)
+        {
+            const std::size_t last = std::min(entries.size(), first + import.batch_size);
+            const std::vector<pt::abi::Component> batch(entries.begin() + static_cast<std::ptrdiff_t>(first),
+                entries.begin() + static_cast<std::ptrdiff_t>(last));
+            std::vector<std::uint8_t> data = chain::constructSelector("importEntities((uint8,string,address,address,address)[])");
+            const std::vector<std::uint8_t> arguments = pt::abi::encodeTuple({pt::abi::arrayComponent(batch)});
+            data.insert(data.end(), arguments.begin(), arguments.end());
+            const auto receipt = co_await deployer.call(*registry, std::move(data));
+            if(!receipt)
+            {
+                co_return std::unexpected(std::format("importing entities {} to {} of {} failed after {} were imported: {}",
+                    first + 1, last, entries.size(), report.imported, receipt.error()));
+            }
+            report.imported += last - first;
+            spdlog::info("Imported {} of {} entities of {}", report.imported, entries.size(), protocol.label());
+        }
+        co_return report;
     }
 }

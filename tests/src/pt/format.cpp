@@ -151,36 +151,6 @@ namespace
         transformation->set_name(kFormatIdentityTransformation);
     }
 
-    std::vector<std::uint8_t> encodeSelectorAndStringArg(const std::string & signature, const std::string & value)
-    {
-        std::vector<std::uint8_t> input = chain::constructSelector(signature);
-
-        std::vector<std::uint8_t> offset(32, 0);
-        offset[31] = 0x20;
-        input.insert(input.end(), offset.begin(), offset.end());
-
-        const auto encoded_value = evm::encodeAsArg(value);
-        input.insert(input.end(), encoded_value.begin(), encoded_value.end());
-        return input;
-    }
-
-    std::vector<std::uint8_t> encodeSelectorAndBytes32Arg(const std::string & signature, const evmc::bytes32 & value)
-    {
-        std::vector<std::uint8_t> input = chain::constructSelector(signature);
-        input.insert(input.end(), std::begin(value.bytes), std::end(value.bytes));
-        return input;
-    }
-
-    std::vector<std::uint8_t> encodeSelectorAndBytes32UintArg(const std::string & signature, const evmc::bytes32 & hash, std::uint32_t index)
-    {
-        std::vector<std::uint8_t> input = chain::constructSelector(signature);
-        input.insert(input.end(), std::begin(hash.bytes), std::end(hash.bytes));
-
-        const auto encoded_index = evm::encodeAsArg(index);
-        input.insert(input.end(), encoded_index.begin(), encoded_index.end());
-        return input;
-    }
-
     std::expected<std::vector<std::uint8_t>, std::string> callRegistry(
         asio::io_context & io_context,
         evm::EVM & evm_instance,
@@ -204,13 +174,15 @@ namespace
         return result.value();
     }
 
-    std::expected<evmc::bytes32, std::string> callGetFormatHash(
+    std::expected<chain::Address, std::string> resolveConnector(
         asio::io_context & io_context,
         evm::EVM & evm_instance,
         const chain::Address & caller,
         const std::string & connector_name)
     {
-        const auto connector_input = encodeSelectorAndStringArg("getConnector(string)", connector_name);
+        auto connector_input = chain::constructSelector("resolve(uint8,string)");
+        const auto key=pt::abi::encodeTuple({pt::abi::uintComponent(0),pt::abi::stringComponent(connector_name)});
+        connector_input.insert(connector_input.end(),key.begin(),key.end());
         auto connector_output = callRegistry(io_context, evm_instance, caller, connector_input);
         if(!connector_output)
         {
@@ -221,6 +193,38 @@ namespace
         if(!connector_address)
         {
             return std::unexpected("failed to decode getConnector output");
+        }
+        return *connector_address;
+    }
+
+    // The raw outcome of getScalarHash(scalar_id) on the connector registered under `connector_name`.
+    auto callGetScalarHash(
+        asio::io_context & io_context,
+        evm::EVM & evm_instance,
+        const chain::Address & caller,
+        const std::string & connector_name,
+        std::uint32_t scalar_id)
+    {
+        const auto connector_address = resolveConnector(io_context, evm_instance, caller, connector_name);
+        EXPECT_TRUE(connector_address.has_value()) << connector_address.error();
+        auto input = chain::constructSelector("getScalarHash(uint32)");
+        const auto argument = pt::abi::encodeTuple({pt::abi::uintComponent(scalar_id)});
+        input.insert(input.end(), argument.begin(), argument.end());
+        return runAwaitable(
+            io_context,
+            evm_instance.execute(caller, connector_address.value_or(chain::Address{}), std::move(input), evm::DEFAULT_GAS_LIMIT, 0));
+    }
+
+    std::expected<evmc::bytes32, std::string> callGetFormatHash(
+        asio::io_context & io_context,
+        evm::EVM & evm_instance,
+        const chain::Address & caller,
+        const std::string & connector_name)
+    {
+        const auto connector_address = resolveConnector(io_context, evm_instance, caller, connector_name);
+        if(!connector_address)
+        {
+            return std::unexpected(connector_address.error());
         }
 
         const auto hash_input = chain::constructSelector("getFormatHash()");
@@ -245,51 +249,6 @@ namespace
         evmc::bytes32 hash{};
         std::memcpy(hash.bytes, output.value().data(), sizeof(hash.bytes));
         return hash;
-    }
-
-    std::expected<std::size_t, std::string> callFormatConnectorsCount(
-        asio::io_context & io_context,
-        evm::EVM & evm_instance,
-        const chain::Address & caller,
-        const evmc::bytes32 & format_hash)
-    {
-        const auto input = encodeSelectorAndBytes32Arg("formatConnectorsCount(bytes32)", format_hash);
-        auto output = callRegistry(io_context, evm_instance, caller, input);
-        if(!output)
-        {
-            return std::unexpected(output.error());
-        }
-
-        const auto count = chain::readWordAsSizeT(output->data(), output->size(), 0);
-        if(!count)
-        {
-            return std::unexpected("failed to decode formatConnectorsCount output");
-        }
-
-        return *count;
-    }
-
-    std::expected<chain::Address, std::string> callGetFormatConnector(
-        asio::io_context & io_context,
-        evm::EVM & evm_instance,
-        const chain::Address & caller,
-        const evmc::bytes32 & format_hash,
-        std::uint32_t index)
-    {
-        const auto input = encodeSelectorAndBytes32UintArg("getFormatConnector(bytes32,uint256)", format_hash, index);
-        auto output = callRegistry(io_context, evm_instance, caller, input);
-        if(!output)
-        {
-            return std::unexpected(output.error());
-        }
-
-        const auto address_res = chain::readAddressWord(*output);
-        if(!address_res)
-        {
-            return std::unexpected("failed to decode getFormatConnector output");
-        }
-
-        return *address_res;
     }
 
     using dcn::crypto::readUint64BE;
@@ -431,6 +390,37 @@ namespace
     {
         return std::memcmp(lhs.bytes, rhs.bytes, sizeof(lhs.bytes)) == 0;
     }
+
+    evmc::bytes32 expectedLabel(std::string_view scalar_name, std::uint32_t dim_id)
+    {
+        return scalarPathLabelHash(
+            keccakBytes(reinterpret_cast<const std::uint8_t *>(scalar_name.data()), scalar_name.size()),
+            pathHash({dim_id}));
+    }
+
+    // Checks every per-scalar label of `connector_name` and that the next scalar id is out of range.
+    void expectScalarLabels(
+        asio::io_context & io_context,
+        evm::EVM & evm_instance,
+        const chain::Address & caller,
+        const std::string & connector_name,
+        const std::vector<evmc::bytes32> & labels)
+    {
+        SCOPED_TRACE(connector_name);
+        for(std::uint32_t scalar_id = 0; scalar_id < labels.size(); ++scalar_id)
+        {
+            const auto output = callGetScalarHash(io_context, evm_instance, caller, connector_name, scalar_id);
+            ASSERT_TRUE(output.has_value()) << std::format("getScalarHash({}) failed: {}", scalar_id, output.error().kind);
+            ASSERT_GE(output->size(), sizeof(evmc::bytes32));
+            evmc::bytes32 label{};
+            std::memcpy(label.bytes, output->data(), sizeof(label.bytes));
+            EXPECT_TRUE(equalBytes32(label, labels[scalar_id])) << "scalar " << scalar_id;
+        }
+        const auto past_end = callGetScalarHash(
+            io_context, evm_instance, caller, connector_name, static_cast<std::uint32_t>(labels.size()));
+        ASSERT_FALSE(past_end.has_value());
+        EXPECT_EQ(past_end.error().result_bytes, chain::constructSelector("ScalarIdOutOfRange()"));
+    }
 }
 
 TEST_F(UnitTest, PT_Registry_FormatHash_MatchesForSeparateConnectorsWithSameProducedLabels)
@@ -475,14 +465,12 @@ TEST_F(UnitTest, PT_Registry_FormatHash_MatchesForSeparateConnectorsWithSameProd
     addDimension(first, "PITCH");
     const auto first_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, first, storage_path));
     ASSERT_TRUE(first_result.has_value()) << std::format("deployConnector(SAME_A) failed: {}", first_result.error().kind);
-    const chain::Address first_address = *first_result;
 
     ConnectorRecord second = makeConnectorRecord("SAME_B", owner_hex);
     addDimension(second, "TIME");
     addDimension(second, "PITCH");
     const auto second_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, second, storage_path));
     ASSERT_TRUE(second_result.has_value()) << std::format("deployConnector(SAME_B) failed: {}", second_result.error().kind);
-    const chain::Address second_address = *second_result;
 
     const auto first_hash_res = callGetFormatHash(io_context, evm_instance, owner, "SAME_A");
     ASSERT_TRUE(first_hash_res.has_value()) << first_hash_res.error();
@@ -491,18 +479,7 @@ TEST_F(UnitTest, PT_Registry_FormatHash_MatchesForSeparateConnectorsWithSameProd
 
     EXPECT_TRUE(equalBytes32(*first_hash_res, *second_hash_res));
 
-    const auto format_count_res = callFormatConnectorsCount(io_context, evm_instance, owner, *first_hash_res);
-    ASSERT_TRUE(format_count_res.has_value()) << format_count_res.error();
-    ASSERT_EQ(*format_count_res, 2u);
 
-    const auto first_bucket_item = callGetFormatConnector(io_context, evm_instance, owner, *first_hash_res, 0);
-    ASSERT_TRUE(first_bucket_item.has_value()) << first_bucket_item.error();
-    const auto second_bucket_item = callGetFormatConnector(io_context, evm_instance, owner, *first_hash_res, 1);
-    ASSERT_TRUE(second_bucket_item.has_value()) << second_bucket_item.error();
-
-    EXPECT_TRUE(
-        (*first_bucket_item == first_address && *second_bucket_item == second_address) ||
-        (*first_bucket_item == second_address && *second_bucket_item == first_address));
 }
 
 TEST_F(UnitTest, PT_Registry_FormatHash_IsOrderIndependentAcrossDimensionOrder)
@@ -547,7 +524,6 @@ TEST_F(UnitTest, PT_Registry_FormatHash_IsOrderIndependentAcrossDimensionOrder)
     addDimension(left, "PITCH");
     const auto left_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, left, storage_path));
     ASSERT_TRUE(left_result.has_value()) << std::format("deployConnector(LEFT) failed: {}", left_result.error().kind);
-    const chain::Address left_address = *left_result;
 
     ConnectorRecord right = makeConnectorRecord("RIGHT", owner_hex);
     addDimension(right, "PITCH");
@@ -570,17 +546,7 @@ TEST_F(UnitTest, PT_Registry_FormatHash_IsOrderIndependentAcrossDimensionOrder)
         {"TIME", pathHash({0})}
     })));
 
-    const auto left_count_res = callFormatConnectorsCount(io_context, evm_instance, owner, *left_hash_res);
-    ASSERT_TRUE(left_count_res.has_value()) << left_count_res.error();
-    ASSERT_EQ(*left_count_res, 2u);
 
-    const auto first_bucket_item = callGetFormatConnector(io_context, evm_instance, owner, *left_hash_res, 0);
-    ASSERT_TRUE(first_bucket_item.has_value()) << first_bucket_item.error();
-    const auto second_bucket_item = callGetFormatConnector(io_context, evm_instance, owner, *left_hash_res, 1);
-    ASSERT_TRUE(second_bucket_item.has_value()) << second_bucket_item.error();
-    EXPECT_TRUE(
-        (*first_bucket_item == left_address && *second_bucket_item == *right_result) ||
-        (*first_bucket_item == *right_result && *second_bucket_item == left_address));
 }
 
 TEST_F(UnitTest, PT_Registry_FormatHash_IgnoresScalarMultiplicity)
@@ -777,5 +743,112 @@ TEST_F(UnitTest, PT_Registry_FormatHash_MatchesForSameScalarNamesWhenTailLabelsM
     EXPECT_TRUE(equalBytes32(*bound_hash_res, expectedFormatHash({
         {"TIME", pathHash({0})},
         {"PITCH", pathHash({0})}
+    })));
+}
+
+// Repeated labels are stored once: a connector, and a parent reading through it, still answer
+// every scalar id with its own label, and an all-distinct connector answers by identity.
+TEST_F(UnitTest, PT_Registry_ScalarLabels_AnswerEveryScalarIdWhenLabelsRepeat)
+{
+    ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
+    ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts")) << std::format("Missing PT contracts at '{}'", (ptPath() / "contracts").string());
+
+    const FormatStorageScope storage_scope(makeFormatStoragePath());
+    const std::filesystem::path & storage_path = storage_scope.storage_path;
+    ASSERT_TRUE(prepareFormatStorageDirectories(storage_path));
+
+    asio::io_context io_context;
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+
+    registry::Registry registry(io_context);
+    const chain::Address owner = makeAddressFromSuffix("pt_format_label_ids");
+    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const std::string owner_hex = evmc::hex(owner);
+
+    TransformationRecord transformation_record;
+    transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
+    transformation_record.mutable_transformation()->set_sol_src("return x;");
+    transformation_record.set_owner(owner_hex);
+    ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, transformation_record, storage_path)).has_value());
+
+    const auto deploy = [&](const std::string & name, std::initializer_list<std::string> composites)
+    {
+        ConnectorRecord record = makeConnectorRecord(name, owner_hex);
+        for(const auto & composite : composites) addDimension(record, composite);
+        const auto deployed = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, record, storage_path));
+        ASSERT_TRUE(deployed.has_value()) << std::format("deployConnector({}) failed: {}", name, deployed.error().kind);
+    };
+    deploy("PITCH", {""});
+    deploy("PAIR", {"", ""});
+    deploy("TWO_PITCH", {"PITCH", "PITCH"});
+    deploy("MIXED", {"TWO_PITCH", "", "PAIR"});
+
+    const auto pitch = expectedLabel("PITCH", 0);
+    expectScalarLabels(io_context, evm_instance, owner, "PAIR", {expectedLabel("PAIR", 0), expectedLabel("PAIR", 1)});
+    expectScalarLabels(io_context, evm_instance, owner, "TWO_PITCH", {pitch, pitch});
+    expectScalarLabels(io_context, evm_instance, owner, "MIXED",
+        {pitch, pitch, expectedLabel("MIXED", 1), expectedLabel("PAIR", 0), expectedLabel("PAIR", 1)});
+
+    const auto mixed_hash = callGetFormatHash(io_context, evm_instance, owner, "MIXED");
+    ASSERT_TRUE(mixed_hash.has_value()) << mixed_hash.error();
+    EXPECT_TRUE(equalBytes32(*mixed_hash, expectedFormatHash({
+        {"PITCH", pathHash({0})},
+        {"MIXED", pathHash({1})},
+        {"PAIR", pathHash({0})},
+        {"PAIR", pathHash({1})}
+    })));
+}
+
+// A binding replaces exactly the bound slot's label, also when it repeats a label the parent already holds.
+TEST_F(UnitTest, PT_Registry_ScalarLabels_BindingReplacesTheBoundSlot)
+{
+    ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
+    ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts")) << std::format("Missing PT contracts at '{}'", (ptPath() / "contracts").string());
+
+    const FormatStorageScope storage_scope(makeFormatStoragePath());
+    const std::filesystem::path & storage_path = storage_scope.storage_path;
+    ASSERT_TRUE(prepareFormatStorageDirectories(storage_path));
+
+    asio::io_context io_context;
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+
+    registry::Registry registry(io_context);
+    const chain::Address owner = makeAddressFromSuffix("pt_format_label_bind");
+    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const std::string owner_hex = evmc::hex(owner);
+
+    TransformationRecord transformation_record;
+    transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
+    transformation_record.mutable_transformation()->set_sol_src("return x;");
+    transformation_record.set_owner(owner_hex);
+    ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, transformation_record, storage_path)).has_value());
+
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    addDimension(pitch, "");
+    ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, pitch, storage_path)).has_value());
+
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    addDimension(base2, "");
+    addDimension(base2, "");
+    ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, base2, storage_path)).has_value());
+
+    ConnectorRecord bound = makeConnectorRecord("BOUND", owner_hex);
+    addDimension(bound, "PITCH");
+    addDimension(bound, "BASE2", {{"1", "PITCH"}});
+    const auto bound_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, bound, storage_path));
+    ASSERT_TRUE(bound_result.has_value()) << std::format("deployConnector(BOUND) failed: {}", bound_result.error().kind);
+
+    const auto pitch_label = expectedLabel("PITCH", 0);
+    expectScalarLabels(io_context, evm_instance, owner, "BOUND", {pitch_label, expectedLabel("BASE2", 0), pitch_label});
+
+    const auto bound_hash = callGetFormatHash(io_context, evm_instance, owner, "BOUND");
+    ASSERT_TRUE(bound_hash.has_value()) << bound_hash.error();
+    EXPECT_TRUE(equalBytes32(*bound_hash, expectedFormatHash({
+        {"PITCH", pathHash({0})},
+        {"BASE2", pathHash({0})}
     })));
 }

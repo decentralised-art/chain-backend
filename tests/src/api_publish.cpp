@@ -231,7 +231,7 @@ TEST_F(UnitTest, API_PublishSend_ValidatesRouteAuthenticationAndBody)
     const publish::Publisher publisher(makeClient(node), makeManifest());
 
     const auto owner = makeOwnerSigner();
-    const pt::Publication publication = makeRelayedPublication(owner->address(), "PubTx");
+    const pt::Publication publication = makeRelayedPublication("PubTx");
     const std::string token = auth_manager.generateAccessToken(owner->address());
     const json body{
         {"name", "PubTx"},
@@ -273,7 +273,7 @@ TEST_F(UnitTest, API_PublishSend_ForwardsOnlyTheOwnersSignedPublication)
     const publish::Publisher publisher(makeClient(node), makeManifest());
 
     const auto owner = makeOwnerSigner();
-    const pt::Publication publication = makeRelayedPublication(owner->address(), "PubTx");
+    const pt::Publication publication = makeRelayedPublication("PubTx");
     const std::string raw = signTransaction(*owner, makePublicationTransaction(publication));
     const json body{
         {"name", "PubTx"},
@@ -326,6 +326,7 @@ TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnOwnerPaid
     ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, record, storage)).has_value());
 
     auto node = std::make_shared<FakeNode>();
+    node->code = "0x";
     const publish::Publisher publisher(makeClient(node), makeManifest());
     config::Config cfg;
     cfg.storage_path = storage;
@@ -335,7 +336,7 @@ TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnOwnerPaid
         const std::string token = auth_manager.generateAccessToken(caller);
         return runAwaitable(io_context, POST_publishPrepare(
             postRequest("/publish/transformation/prepare", token, request_body),
-            {kindArg("transformation")}, {}, auth_manager, evm_instance, &publisher, cfg));
+            {kindArg("transformation")}, {}, auth_manager, evm_instance, &publisher, cfg, registry));
     };
     const auto prepare = [&](const chain::Address & caller, const std::string & name)
     {
@@ -346,12 +347,21 @@ TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnOwnerPaid
     ASSERT_EQ(prepared.getCode(), http::Code::OK) << prepared.getBody();
     const json body = bodyOf(prepared);
     EXPECT_EQ(body["status"], "prepared");
+    const auto artifact = runAwaitable(io_context,GET_artifact(http::Request{},
+        {kindArg(body["content_hash"].get<std::string>())},{},registry));
+    ASSERT_EQ(artifact.getCode(),http::Code::OK);
+    EXPECT_EQ(pt::artifactContentHash(artifact.getBody()),body["content_hash"].get<std::string>());
+    EXPECT_TRUE(pt::decodeArtifactBundle(artifact.getBody()));
+    const auto missing_artifact = runAwaitable(io_context,GET_artifact(http::Request{},
+        {kindArg(chain::bytes32ToHex(evmc::bytes32{}))},{},registry));
+    EXPECT_EQ(missing_artifact.getCode(),http::Code::NotFound);
     EXPECT_EQ(body["transaction"]["from"], chain::addressToHex(owner));
     EXPECT_EQ(body["transaction"]["to"], REGISTRY_ADDRESS);
     EXPECT_EQ(body["transaction"]["chainId"], "0x1");
     EXPECT_EQ(body["transaction"]["gas"], "0x2bf20");
     EXPECT_TRUE(body["transaction"]["data"].get<std::string>().starts_with("0x"));
-    EXPECT_EQ(body["publication_nonce"], 3);
+    EXPECT_EQ(body["salt"], chain::bytes32ToHex(evmc::bytes32{}));
+    EXPECT_FALSE(body.contains("publication_nonce"));
     // A browser wallet picks its own nonce and fees.
     EXPECT_FALSE(body.contains("signing"));
 
@@ -409,6 +419,14 @@ TEST_F(UnitTest, API_Execute_RunsTheConnectorAsAGasCappedEthCallOnTheRunner)
             revert = chain::constructSelector("ConditionNotMet(bytes32)");
             revert.resize(revert.size() + 32, 0);
         }
+        else if(runner_answer == "missing")
+        {
+            revert = chain::constructSelector("RunnerConnectorMissing()");
+        }
+        else if(runner_answer == "arguments")
+        {
+            revert = chain::constructSelector("ArgumentCountMismatch()");
+        }
         else
         {
             revert = chain::constructSelector("Error(string)");
@@ -461,8 +479,13 @@ TEST_F(UnitTest, API_Execute_RunsTheConnectorAsAGasCappedEthCallOnTheRunner)
     EXPECT_EQ(rejected.getCode(), http::Code::BadRequest);
     EXPECT_NE(bodyOf(rejected)["message"].get<std::string>().find("Execution rejected"), std::string::npos);
 
+    runner_answer = "arguments";
+    const auto invalid_arguments = execute(&chain_access);
+    EXPECT_EQ(invalid_arguments.getCode(), http::Code::BadRequest);
+    EXPECT_NE(invalid_arguments.getBody().find("wrong number of arguments"), std::string::npos);
+
     // The configured registry does not hold the name.
-    runner_answer = "cannot find connector";
+    runner_answer = "missing";
     EXPECT_EQ(execute(&chain_access).getCode(), http::Code::NotFound);
 
     ChainAccess no_runner = chain_access;

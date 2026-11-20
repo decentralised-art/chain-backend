@@ -484,7 +484,7 @@ TEST_F(UnitTest, PT_ProxyUpgrade_RunnerUpgradePreservesGeneratedContext)
                 evm::DEFAULT_GAS_LIMIT,
                 0));
         ASSERT_FALSE(generation_in_other_registry.has_value());
-        EXPECT_EQ(chain::decodeRevertReason(generation_in_other_registry.error().result_bytes), "cannot find connector");
+        EXPECT_EQ(generation_in_other_registry.error().result_bytes, chain::constructSelector("RunnerConnectorMissing()"));
     }
 
     const auto runner_v2_result = deployRunnerV2(env);

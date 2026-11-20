@@ -40,6 +40,17 @@ namespace dcn::parse
             return pt::PTExecuteError{pt::PTExecuteError::Kind::RUNNING_INSTANCE_STATIC_OVERRIDE};
         }
 
+        if(r == chain::constructSelector("RunnerConnectorMissing()"))
+        {
+            return pt::PTExecuteError{.kind = pt::PTExecuteError::Kind::CONNECTOR_MISSING};
+        }
+        if(const auto error = decodeBytes<pt::PTDeployError>(r); error && !error->message.empty())
+        {
+            return pt::PTExecuteError{
+                .kind = pt::PTExecuteError::Kind::INVALID_INPUT,
+                .message = error->message};
+        }
+
         return std::unexpected(ParseError{ParseError::Kind::UNKNOWN, "unknown error"});
     }
 
@@ -52,6 +63,55 @@ namespace dcn::parse
         }
 
         std::vector<std::uint8_t> selector;
+
+        if(r.size() == 4)
+        {
+            static constexpr const char * errors[][2] = {
+                {"EmptyEntityName()", "name is empty"},
+                {"ZeroContentHash()", "content hash is zero"},
+                {"ZeroMetadataHash()", "metadata hash is zero"},
+                {"EmptyCreationCode()", "creation code is empty"},
+                {"EntityDeploymentFailed()", "entity deployment failed"},
+                {"EmptyRuntimeCode()", "entity has no runtime code"},
+                {"EntityKindMismatch()", "entity kind mismatch"},
+                {"EntityProtocolVersionMismatch()", "entity protocol version mismatch"},
+                {"EntityNameMismatch()", "entity name mismatch"},
+                {"EntityContentHashMismatch()", "entity content hash mismatch"},
+                {"EntityMetadataHashMismatch()", "entity metadata hash mismatch"},
+                {"NotEntityOwner()", "caller is not entity owner"},
+                {"ConnectorRegistryMismatch()", "connector is bound to another registry"},
+                {"ConnectorHasNoScalars()", "connector has zero scalars"},
+                {"ConnectorScalarsOpenSlotsMismatch()", "connector scalars/open slots mismatch"},
+                {"ZeroOwner()", "owner is zero"},
+                {"EntityMissing()", "entity missing"},
+                {"PublishingClosed()", "publishing is not open"},
+                {"NotOwner()", "Caller is not owner"},
+                {"ZeroRegistry()", "registry is zero"},
+                {"ZeroDimensions()", "dimensions is zero"},
+                {"ConnectorAlreadyFinalized()", "already finalized"},
+                {"ConnectorCreationCodeMismatch()", "connector creation code is not the protocol factory code"},
+                {"ConnectorDefinitionMismatch()", "connector definition is not canonical"},
+                {"ConnectorDependencyMismatch()", "connector dependency does not match its captured identity"},
+                {"InvalidDimensions()", "invalid dimensions"},
+                {"ChildScalarsOpenSlotsMismatch()", "child scalars/open slots mismatch"},
+                {"BindingScalarsOpenSlotsMismatch()", "binding scalars/open slots mismatch"},
+                {"InvalidScalarHashes()", "invalid scalar hashes"},
+                {"ScalarIdOutOfRange()", "scalar id out of range"},
+                {"InvalidDimensionId()", "invalid dimension id"},
+                {"ArgumentCountMismatch()", "wrong number of arguments"},
+                {"InvalidParticlesCount()", "number of particles must be greater than 0"},
+                {"RunnerConnectorMissing()", "cannot find connector"},
+            };
+            for(const auto & error : errors)
+            {
+                if(chain::constructSelector(error[0]) == r)
+                {
+                    return pt::PTDeployError{
+                        .kind = pt::PTDeployError::Kind::INVALID_INPUT,
+                        .message = error[1]};
+                }
+            }
+        }
 
         selector = chain::constructSelector("ConnectorAlreadyRegistered(bytes32)");
         if (std::equal(selector.begin(), selector.end(), r.data()))
@@ -105,12 +165,6 @@ namespace dcn::parse
         if (std::equal(selector.begin(), selector.end(), r.data()))
         {
             return pt::PTDeployError{pt::PTDeployError::Kind::CONDITION_MISSING};
-        }
-
-        selector = chain::constructSelector("RegistryError(uint32)");
-        if (std::equal(selector.begin(), selector.end(), r.data()))
-        {
-            return pt::PTDeployError{pt::PTDeployError::Kind::REGISTRY_ERROR};
         }
 
         return std::unexpected{ParseError{ParseError::Kind::UNKNOWN, "unknown error"}};

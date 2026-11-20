@@ -47,6 +47,24 @@ namespace dcn::registry
         bool active = true;
     };
 
+    // An entity a registry of another PT protocol deployed, by its chain address: imported
+    // into a source's registry, or pinned by an imported connector without being imported at
+    // that address. `origin` is the registry that deployed it, and `protocol_id` and
+    // `protocol_version` its protocol (see pt::findOriginProtocol).
+    struct OriginEntity
+    {
+        EntityKind kind = EntityKind::TRANSFORMATION;
+        std::string name{};
+        chain::Address address{};
+        chain::Address origin{};
+        std::string protocol_id{};
+        std::uint64_t protocol_version = 0;
+        std::string runtime_code_hash{};
+        // A connector's definition, as ConnectorRecord JSON from the log that announced it;
+        // empty for a transformation or condition.
+        std::string definition{};
+    };
+
     struct ConnectorBatchItem
     {
         chain::Address address{};
@@ -175,6 +193,8 @@ namespace dcn::registry
 
             // Deployed runtime bytecode, keyed by its keccak256 (0x-prefixed lowercase hex).
             // Code that does not hash to `code_hash` is refused.
+            virtual bool putArtifact(const std::string & content_hash, const std::string & bytes) = 0;
+            virtual std::optional<std::string> getArtifact(const std::string & content_hash) const = 0;
             virtual bool putRuntimeCode(const std::string & code_hash, const std::vector<std::uint8_t> & code) = 0;
             virtual std::optional<std::vector<std::uint8_t>> getRuntimeCode(const std::string & code_hash) const = 0;
             virtual bool hasRuntimeCode(const std::string & code_hash) const = 0;
@@ -188,6 +208,17 @@ namespace dcn::registry
                 const std::string & source_id,
                 const chain::Address & entity) const = 0;
             virtual bool hasChainCreationCode(const std::string & source_id, const chain::Address & entity) const = 0;
+
+            virtual bool putOriginEntity(const std::string & source_id, const OriginEntity & entity) = 0;
+            virtual std::optional<OriginEntity> getOriginEntity(const std::string & source_id, const chain::Address & address) const = 0;
+            // The pins of the origin connector at `connector`; nullopt when they cannot be read.
+            virtual bool putDependencyPins(
+                const std::string & source_id,
+                const chain::Address & connector,
+                const std::vector<pt::DependencyPin> & pins) = 0;
+            virtual std::optional<std::vector<pt::DependencyPin>> getDependencyPins(
+                const std::string & source_id,
+                const chain::Address & connector) const = 0;
 
             virtual bool addConditionsBatch(
                 const std::vector<ConditionBatchItem> & items,

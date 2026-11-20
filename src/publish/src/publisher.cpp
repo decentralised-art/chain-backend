@@ -11,6 +11,7 @@
 #include "registry_events.hpp"
 
 #include "publisher.hpp"
+#include "error.hpp"
 
 namespace dcn::publish
 {
@@ -32,11 +33,9 @@ namespace dcn::publish
                 .tx_hash = std::move(tx_hash)};
         }
 
-        std::uint64_t _unixNowSeconds()
-        {
-            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count());
-        }
+        // A publication's CREATE2 address is taken only when its owner publishes a cleared
+        // name again with the same content; each taken address moves to the next salt.
+        constexpr std::uint64_t MAX_SALT_ATTEMPTS = 16;
 
         events::EventType _addedEventType(const pt::EntityKind kind)
         {
@@ -75,6 +74,13 @@ namespace dcn::publish
     {
         const auto bytes = evmc::from_hex(data_hex);
         if(!bytes || bytes->size() < 4) return "transaction reverted";
+
+        if(const auto error = parse::decodeBytes<pt::PTDeployError>(
+                std::vector<std::uint8_t>(bytes->begin(), bytes->end()));
+            error && !error->message.empty())
+        {
+            return std::format("transaction reverted: {}", error->message);
+        }
 
         if(const auto reason = chain::decodeRevertReason(*bytes))
         {
@@ -115,55 +121,18 @@ namespace dcn::publish
             co_return std::unexpected(_upstream("no registry address is configured"));
         }
 
-        const auto contains = co_await rpc::registryContainsEntity(
-            *_client, _manifest.registry, publication.kind, publication.name);
-        if(!contains)
+        const auto entry=co_await rpc::readRegistryEntry(*_client,_manifest.registry,publication.kind,publication.name);
+        if(!entry) co_return std::unexpected(_upstream(entry.error().message));
+        if(!*entry) co_return std::optional<PublishResult>{};
+        const auto & recorded=**entry;
+        const auto expected=chain::bytes32ToHex(publication.content_hash);
+        if(recorded.content_hash != expected)
         {
-            co_return std::unexpected(_upstream(
-                std::format("registry membership check failed: {}", contains.error().message)));
+            co_return std::unexpected(PublishError{.kind=PublishError::Kind::CONFLICT,
+                .message=std::format("'{}' already exists on the target registry with a different identity",publication.name)});
         }
-        if(!*contains)
-        {
-            co_return std::optional<PublishResult>{};
-        }
-
-        const std::string expected_content = chain::bytes32ToHex(publication.content_hash);
-        const auto recorded = co_await rpc::readEntityContentHash(
-            *_client, _manifest.registry, publication.kind, publication.name);
-        if(!recorded)
-        {
-            co_return std::unexpected(_upstream(
-                std::format("getEntityContentHash failed: {}", recorded.error().message)));
-        }
-        if(*recorded != expected_content)
-        {
-            co_return std::unexpected(PublishError{
-                .kind = PublishError::Kind::CONFLICT,
-                .message = std::format(
-                    "'{}' already exists on the target registry with a different identity", publication.name)});
-        }
-
-        const auto address = co_await rpc::readEntityAddress(
-            *_client, _manifest.registry, publication.kind, publication.name);
-        if(!address)
-        {
-            co_return std::unexpected(_upstream(
-                std::format("registry entity lookup failed: {}", address.error().message)));
-        }
-
-        const auto owner = co_await rpc::readEntityOwner(
-            *_client, _manifest.registry, publication.kind, publication.name);
-        if(!owner)
-        {
-            co_return std::unexpected(_upstream(
-                std::format("registry owner lookup failed: {}", owner.error().message)));
-        }
-
         co_return std::optional<PublishResult>{PublishResult{
-            .entity_address = *address,
-            .owner = *owner,
-            .content_hash = expected_content,
-            .already_published = true}};
+            .entity_address=recorded.entity_address,.owner=recorded.owner,.content_hash=expected,.already_published=true}};
     }
 
     asio::awaitable<std::expected<PreparedTransaction, PublishError>> Publisher::prepare(
@@ -187,11 +156,6 @@ namespace dcn::publish
 
         if(publication.kind == pt::EntityKind::CONNECTOR)
         {
-            if(!request.registration)
-            {
-                co_return std::unexpected(_invalid("connector publication requires a registration"));
-            }
-
             // A connector binds its dependencies by name on the target registry, so each one
             // must already be registered there with the content the connector was built against.
             PublishError conflict{
@@ -220,43 +184,36 @@ namespace dcn::publish
                 co_return std::unexpected(std::move(conflict));
             }
 
-            publication.registration_hash = pt::computeRegistrationHash(*request.registration);
-        }
-        else
-        {
-            publication.registration_hash = evmc::bytes32{};
         }
 
-        const std::string owner_hex = chain::addressToHex(publication.owner);
-        const auto nonce = co_await rpc::readPublicationNonce(*_client, _manifest.registry, owner_hex);
-        if(!nonce)
+        const std::string owner_hex = chain::addressToHex(request.owner);
+        std::optional<chain::Address> entity_address;
+        for(std::uint64_t attempt = 0; attempt < MAX_SALT_ATTEMPTS && !entity_address; ++attempt)
         {
-            co_return std::unexpected(_upstream(
-                std::format("cannot read the publication nonce: {}", nonce.error().message)));
+            publication.salt = evmc::bytes32{attempt};
+            const chain::Address predicted = pt::predictEntityAddress(_registry_address, publication, request.owner, request.creation_code);
+            const auto code = co_await _client->getCode(chain::addressToHex(predicted));
+            if(!code)
+            {
+                co_return std::unexpected(_upstream(std::format("cannot read the code at {}: {}",
+                    chain::addressToHex(predicted), code.error().message)));
+            }
+            if(*code == "0x") entity_address = predicted;
         }
-        publication.nonce = *nonce;
-        publication.deadline = _unixNowSeconds() + _config.publication_ttl_s;
+        if(!entity_address)
+        {
+            co_return std::unexpected(PublishError{
+                .kind = PublishError::Kind::CONFLICT,
+                .message = std::format("every address this owner can publish '{}' at is taken", publication.name)});
+        }
 
         const std::string content_hash = chain::bytes32ToHex(publication.content_hash);
 
-        std::vector<std::uint8_t> calldata;
-        switch(publication.kind)
-        {
-        case pt::EntityKind::TRANSFORMATION:
-            calldata = pt::encodePublishTransformationCall(request.creation_code, publication, {});
-            break;
-        case pt::EntityKind::CONDITION:
-            calldata = pt::encodePublishConditionCall(request.creation_code, publication, {});
-            break;
-        case pt::EntityKind::CONNECTOR:
-            calldata = pt::encodePublishConnectorCall(
-                request.creation_code, publication, *request.registration, {});
-            break;
-        }
+        const auto calldata = pt::encodePublishCall(request.creation_code,publication);
         const std::string data_hex = chain::bytesToHex(calldata);
 
-        // A deterministic revert (name taken, stale nonce, identity mismatch) is reported
-        // now instead of after the owner paid for a failing transaction.
+        // A deterministic revert (name taken, publishing closed, identity mismatch) is
+        // reported now instead of after the owner paid for a failing transaction.
         const auto estimate = co_await _client->estimateGas(owner_hex, _manifest.registry, data_hex);
         if(!estimate)
         {
@@ -291,11 +248,9 @@ namespace dcn::publish
             .data = data_hex,
             .chain_id = _manifest.chain_id,
             .gas = *estimate + (*estimate * _config.gas_limit_headroom_percent) / 100,
-            .entity_address = chain::addressToHex(
-                pt::predictEntityAddress(_registry_address, publication, request.creation_code)),
+            .entity_address = chain::addressToHex(*entity_address),
             .content_hash = content_hash,
-            .publication_nonce = publication.nonce,
-            .deadline = publication.deadline,
+            .salt = chain::bytes32ToHex(publication.salt),
             .signing = signing
         };
     }
@@ -347,7 +302,7 @@ namespace dcn::publish
         {
             co_return std::unexpected(_invalid("the transaction is not a registry publication call", tx_hash));
         }
-        if(publication->kind != claim.kind || publication->name != claim.name || publication->owner != claim.owner
+        if(publication->kind != claim.kind || publication->name != claim.name
            || chain::normalizeHex(chain::bytes32ToHex(publication->content_hash)) != chain::normalizeHex(claim.content_hash)
            || chain::normalizeHex(chain::bytes32ToHex(publication->metadata_hash)) != chain::normalizeHex(claim.metadata_hash))
         {
@@ -416,7 +371,7 @@ namespace dcn::publish
         const rpc::TransactionReceipt & receipt,
         const PublicationClaim & claim) const
     {
-        const std::string expected_topic = pt::eventTopic(pt::addedEventSignature(claim.kind));
+        const std::string expected_topic = pt::eventTopic(pt::ENTITY_PUBLISHED_SIGNATURE);
         const events::EventType expected_type = _addedEventType(claim.kind);
 
         std::optional<events::DecodedEvent> matched;

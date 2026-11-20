@@ -23,7 +23,7 @@
 #endif
 
 #include <spdlog/spdlog.h>
-#include <absl/container/flat_hash_map.h>
+#include "absl_containers.hpp"
 
 #include "keccak256.hpp"
 

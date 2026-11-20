@@ -66,12 +66,10 @@ namespace
         publish::PublicationRequest request;
         request.publication.kind = pt::EntityKind::TRANSFORMATION;
         request.publication.name = "published_tx";
-        request.publication.owner = owner;
+        request.owner = owner;
         request.publication.content_hash = pt::computeContentHash(
             makeArtifactBytes(pt::EntityKind::TRANSFORMATION, "published_tx"));
         request.publication.metadata_hash = bytes32OfFill(0xBB);
-        request.publication.creation_code_hash = bytes32OfFill(0xCC);
-        request.publication.runtime_code_hash = bytes32OfFill(0xDD);
         request.creation_code = std::vector<std::uint8_t>{0x60, 0x00, 0x60, 0x00, 0xF3};
         return request;
     }
@@ -81,18 +79,12 @@ namespace
         publish::PublicationRequest request;
         request.publication.kind = pt::EntityKind::CONNECTOR;
         request.publication.name = "published_connector";
-        request.publication.owner = owner;
+        request.owner = owner;
         request.publication.content_hash = pt::computeContentHash(
             makeArtifactBytes(pt::EntityKind::CONNECTOR, "published_connector"));
         request.publication.metadata_hash = bytes32OfFill(0xBB);
-        request.publication.creation_code_hash = bytes32OfFill(0xCC);
-        request.publication.runtime_code_hash = bytes32OfFill(0xDD);
         request.creation_code = std::vector<std::uint8_t>{0x60, 0x00, 0x60, 0x00, 0xF3};
-        request.registration = pt::ConnectorRegistration{
-            .dimensions_count = 1,
-            .transformation_dim_ids = {0},
-            .transformation_names = {"dep_tx"},
-            .transformation_arg_counts = {0}};
+
         return request;
     }
 
@@ -171,12 +163,12 @@ namespace
         return out;
     }
 
-    publish::PublicationClaim relayClaim(const pt::Publication & publication)
+    publish::PublicationClaim relayClaim(const pt::Publication & publication, const chain::Address & owner)
     {
         return publish::PublicationClaim{
             .kind = publication.kind,
             .name = publication.name,
-            .owner = publication.owner,
+            .owner = owner,
             .content_hash = chain::bytes32ToHex(publication.content_hash),
             .metadata_hash = chain::bytes32ToHex(publication.metadata_hash)};
     }
@@ -429,77 +421,35 @@ TEST(PublishEthTx, RefusesEveryFormButTheCanonicalSignedTransaction)
     EXPECT_TRUE(refused(publish::encodeSignedTransaction(transaction, twin)));
 }
 
-namespace
-{
-    // `call` with its publication's deadline set to type(uint256).max.
-    std::vector<std::uint8_t> withMaxDeadline(std::vector<std::uint8_t> call)
-    {
-        const std::size_t tuple = 4 + chain::readWordAsSizeT(call.data() + 4, call.size() - 4, 32).value();
-        std::fill_n(call.begin() + static_cast<std::ptrdiff_t>(tuple + 9 * 32), 32, std::uint8_t{0xFF});
-        return call;
-    }
-}
-
-TEST(PublishPublication, DecodesThePublicationOfEveryPublishCall)
+TEST(PublishPublication, DecodesThePublicationOfAPublishCall)
 {
     const publish::PublicationRequest connector = makeConnectorRequest(makeAddressFromByte(0x42));
     pt::Publication publication = connector.publication;
-    publication.registration_hash = bytes32OfFill(0x01);
-    publication.nonce = 3;
-    publication.deadline = 1'900'000'000;
-
-    const auto encode = [&](const pt::Publication & target)
-    {
-        switch(target.kind)
-        {
-        case pt::EntityKind::TRANSFORMATION:
-            return pt::encodePublishTransformationCall(connector.creation_code, target, {});
-        case pt::EntityKind::CONDITION:
-            return pt::encodePublishConditionCall(connector.creation_code, target, {});
-        case pt::EntityKind::CONNECTOR:
-            break;
-        }
-        return pt::encodePublishConnectorCall(connector.creation_code, target, *connector.registration, {});
-    };
+    publication.salt = evmc::bytes32{std::uint64_t{7}};
 
     for(const pt::EntityKind kind : {pt::EntityKind::TRANSFORMATION, pt::EntityKind::CONDITION, pt::EntityKind::CONNECTOR})
     {
         pt::Publication expected = publication;
         expected.kind = kind;
-        const auto decoded = pt::decodePublishCall(encode(expected));
+        const auto decoded = pt::decodePublishCall(pt::encodePublishCall(connector.creation_code, expected));
         ASSERT_TRUE(decoded.has_value()) << pt::entityKindName(kind);
         EXPECT_EQ(decoded->kind, kind);
         EXPECT_EQ(decoded->name, expected.name);
-        EXPECT_EQ(decoded->owner, expected.owner);
         EXPECT_EQ(decoded->content_hash, expected.content_hash);
         EXPECT_EQ(decoded->metadata_hash, expected.metadata_hash);
-        EXPECT_EQ(decoded->creation_code_hash, expected.creation_code_hash);
-        EXPECT_EQ(decoded->runtime_code_hash, expected.runtime_code_hash);
-        EXPECT_EQ(decoded->registration_hash, expected.registration_hash);
-        EXPECT_EQ(decoded->nonce, expected.nonce);
-        EXPECT_EQ(decoded->deadline, expected.deadline);
+        EXPECT_EQ(decoded->salt, expected.salt);
     }
 
-    // A uint256 deadline beyond 64 bits, such as type(uint256).max, never expires.
-    pt::Publication unbounded = publication;
-    unbounded.kind = pt::EntityKind::TRANSFORMATION;
-    const auto unbounded_decoded = pt::decodePublishCall(withMaxDeadline(encode(unbounded)));
-    ASSERT_TRUE(unbounded_decoded.has_value());
-    EXPECT_EQ(unbounded_decoded->deadline, std::numeric_limits<std::uint64_t>::max());
-
     // Any other registry call.
-    EXPECT_FALSE(pt::decodePublishCall(pt::encodePublicationNonceCall(publication.owner)).has_value());
+    EXPECT_FALSE(pt::decodePublishCall(chain::constructSelector("openPublishing()")).has_value());
 
-    // A publication tuple whose kind disagrees with the called function.
+    // Entity kinds outside the protocol enum are invalid.
     pt::Publication condition = publication;
-    condition.kind = pt::EntityKind::CONDITION;
-    EXPECT_FALSE(pt::decodePublishCall(
-        pt::encodePublishTransformationCall(connector.creation_code, condition, {})).has_value());
+    condition.kind = static_cast<pt::EntityKind>(3);
+    EXPECT_FALSE(pt::decodePublishCall(pt::encodePublishCall(connector.creation_code, condition)).has_value());
 
     // Truncated calldata.
-    pt::Publication transformation = publication;
-    transformation.kind = pt::EntityKind::TRANSFORMATION;
-    std::vector<std::uint8_t> truncated = encode(transformation);
+    std::vector<std::uint8_t> truncated = pt::encodePublishCall(connector.creation_code, publication);
     truncated.resize(4 + 64);
     EXPECT_FALSE(pt::decodePublishCall(truncated).has_value());
     EXPECT_FALSE(pt::decodePublishCall(std::vector<std::uint8_t>{0x01, 0x02}).has_value());
@@ -507,26 +457,34 @@ TEST(PublishPublication, DecodesThePublicationOfEveryPublishCall)
 
 namespace
 {
-    // One transformation publication and the publish call that carries it.
-    struct PublishedFixture
+    // The origin protocol the fixture's publish calls are encoded for.
+    const pt::OriginProtocol & originProtocol()
+    {
+        const pt::OriginProtocol * protocol =
+            pt::findOriginProtocol(chain::bytes32ToHex(chain::keccakString("hypermusic.pt")), 1);
+        if(!protocol) throw std::runtime_error("the hypermusic.pt 1 origin protocol is not listed");
+        return *protocol;
+    }
+
+    // One transformation a registry of the origin protocol published, and its publish call.
+    struct OriginPublishedFixture
     {
         std::vector<std::uint8_t> creation_code{0x60, 0x80, 0x60, 0x40, 0x52, 0x34};
         chain::Address registry = evmc::from_hex<chain::Address>(REGISTRY_ADDRESS).value();
+        chain::Address owner = makeAddressFromByte(0x42);
         pt::Publication publication;
         chain::Address entity{};
         std::vector<std::uint8_t> publish_call;
 
-        PublishedFixture()
+        OriginPublishedFixture()
         {
             publication.kind = pt::EntityKind::TRANSFORMATION;
             publication.name = "found_tf";
-            publication.owner = makeAddressFromByte(0x42);
             publication.content_hash = bytes32OfFill(0xC0);
-            publication.metadata_hash = bytes32OfFill(0xC1);
-            publication.creation_code_hash = chain::keccakBytes(creation_code);
-            publication.runtime_code_hash = bytes32OfFill(0xC2);
-            entity = pt::predictEntityAddress(registry, publication, creation_code);
-            publish_call = pt::encodePublishTransformationCall(creation_code, publication, {});
+            // This origin protocol salts with the owner's publication nonce.
+            publication.salt = evmc::bytes32{std::uint64_t{5}};
+            entity = pt::predictEntityAddress(registry, publication, owner, creation_code);
+            publish_call = encodeOriginPublishTransformationCall(creation_code, publication.name, owner, publication.content_hash, 5);
         }
 
         // `call` as the bytes argument of a relay call, behind three unrelated bytes.
@@ -544,15 +502,15 @@ namespace
     };
 }
 
-// The creation code behind a registry event is found in the transaction's own publish call
-// or in one a relay embeds, by the CREATE2 address the registry deploys it to.
-TEST(PublishPublication, FindsTheCreationCodeOfAPublishCallDirectOrEmbedded)
+// The creation code of an origin protocol's entity is found in its publication's own
+// publish call or in one a relay embeds, by the CREATE2 address the registry deploys it to.
+TEST(PublishPublication, FindsTheOriginCreationCodeOfAPublishCallDirectOrEmbedded)
 {
-    const PublishedFixture fixture;
+    const OriginPublishedFixture fixture;
     const auto codeOf = [&](const std::vector<std::uint8_t> & calldata, const chain::Address & registry)
         -> std::optional<std::vector<std::uint8_t>>
     {
-        const auto codes = pt::findPublishedCreationCodes(calldata, registry);
+        const auto codes = originProtocol().publishedCreationCodes(calldata, registry);
         const auto found = codes.find(fixture.entity);
         if(found == codes.end()) return std::nullopt;
         return found->second;
@@ -560,28 +518,29 @@ TEST(PublishPublication, FindsTheCreationCodeOfAPublishCallDirectOrEmbedded)
     const auto expected = std::optional<std::vector<std::uint8_t>>(fixture.creation_code);
 
     EXPECT_EQ(codeOf(fixture.publish_call, fixture.registry), expected);
-    EXPECT_EQ(codeOf(PublishedFixture::relayed(fixture.publish_call), fixture.registry), expected);
-    EXPECT_EQ(codeOf(withMaxDeadline(fixture.publish_call), fixture.registry), expected);
+    EXPECT_EQ(codeOf(OriginPublishedFixture::relayed(fixture.publish_call), fixture.registry), expected);
 
     // Another registry deploys the same publication elsewhere.
     EXPECT_FALSE(codeOf(fixture.publish_call, makeAddressFromByte(0xBA)));
 
-    // A decoy call ahead of the real one, with the same name, owner, nonce and hashes but
-    // other creation code that hashes to the creation code hash it claims. It deploys
-    // elsewhere, so it never stands in for the entity's code.
+    // A decoy call ahead of the real one, with the same name, owner, nonce and content but
+    // other creation code. It deploys elsewhere, so it never stands in for the entity's code.
     const std::vector<std::uint8_t> decoy_code{0x60, 0x80, 0x60, 0x40, 0x52, 0x35};
-    pt::Publication decoy = fixture.publication;
-    decoy.creation_code_hash = chain::keccakBytes(decoy_code);
-    const std::vector<std::uint8_t> decoy_call = pt::encodePublishTransformationCall(decoy_code, decoy, {});
+    const std::vector<std::uint8_t> decoy_call =
+        encodeOriginPublishTransformationCall(decoy_code, fixture.publication.name, fixture.owner, fixture.publication.content_hash, 5);
     std::vector<std::uint8_t> batched = decoy_call;
     batched.insert(batched.end(), fixture.publish_call.begin(), fixture.publish_call.end());
     EXPECT_EQ(codeOf(batched, fixture.registry), expected);
     EXPECT_FALSE(codeOf(decoy_call, fixture.registry));
 
     // Every publish call in the calldata is indexed, each by its own address.
-    const auto both = pt::findPublishedCreationCodes(batched, fixture.registry);
+    const auto both = originProtocol().publishedCreationCodes(batched, fixture.registry);
     EXPECT_EQ(both.size(), 2u);
-    EXPECT_TRUE(both.contains(pt::predictEntityAddress(fixture.registry, decoy, decoy_code)));
+    EXPECT_TRUE(both.contains(pt::predictEntityAddress(fixture.registry, fixture.publication, fixture.owner, decoy_code)));
+
+    // This protocol's own publish call is not one of the origin protocol's.
+    EXPECT_TRUE(originProtocol().publishedCreationCodes(
+        pt::encodePublishCall(fixture.creation_code, fixture.publication), fixture.registry).empty());
 
     // Calldata without the call, or cut short.
     EXPECT_FALSE(codeOf(std::vector<std::uint8_t>{}, fixture.registry));
@@ -591,19 +550,19 @@ TEST(PublishPublication, FindsTheCreationCodeOfAPublishCallDirectOrEmbedded)
     EXPECT_FALSE(codeOf(truncated, fixture.registry));
 }
 
-TEST(PtReads, ReadsTheCreationCodeOfAPublicationTransaction)
+TEST(PtReads, ReadsTheOriginCreationCodeOfAPublicationTransaction)
 {
     asio::io_context io_context;
-    const PublishedFixture fixture;
+    const OriginPublishedFixture fixture;
     auto node = std::make_shared<FakeNode>();
     const std::string block_hash = hexBytes(0xAA, 32);
-    node->addTransaction(hexBytes(0x01, 32), block_hash, PublishedFixture::relayed(fixture.publish_call));
+    node->addTransaction(hexBytes(0x01, 32), block_hash, OriginPublishedFixture::relayed(fixture.publish_call));
     node->addTransaction(hexBytes(0x02, 32), block_hash, {0x12, 0x34});
     const auto client = makeClient(node);
 
     const auto read = [&](const std::string & tx_hash, const std::string & block)
     {
-        return runAwaitable(io_context, rpc::readPublishedCreationCodes(*client, tx_hash, block, fixture.registry));
+        return runAwaitable(io_context, rpc::readPublishedCreationCodes(*client, originProtocol(), tx_hash, block, fixture.registry));
     };
 
     const auto relayed = read(hexBytes(0x01, 32), block_hash);
@@ -621,8 +580,8 @@ TEST(PtReads, ReadsTheCreationCodeOfAPublicationTransaction)
     EXPECT_FALSE(read(hexBytes(0x01, 32), hexBytes(0xBB, 32)).has_value());
 }
 
-// A back-filled entity's publication is found from the block its code first appears in,
-// with a binary search rather than a scan of the registry's history.
+// An entity's publication is found from the block its code first appears in, with a binary
+// search rather than a scan of the registry's history.
 TEST(PtReads, LocatesAnEntityPublicationFromItsCreationBlock)
 {
     asio::io_context io_context;
@@ -631,18 +590,19 @@ TEST(PtReads, LocatesAnEntityPublicationFromItsCreationBlock)
     node->code_created_at[chain::addressToHex(entity)] = 37;
 
     const std::string topic = pt::eventTopic(pt::TRANSFORMATION_ADDED_SIGNATURE);
-    const auto log = [&](const std::string & name, const chain::Address & address, const std::uint8_t tx_byte)
+    const auto log = [&](const std::string & name, const chain::Address & address, const std::uint8_t tx_byte, const int index)
     {
         return json{
             {"address", REGISTRY_ADDRESS},
             {"topics", json::array({topic})},
             {"data", encodeSimpleAddedEventDataV2(makeAddressFromByte(0x41), name, address, makeAddressFromByte(0x42), 0)},
             {"transactionHash", hexBytes(tx_byte, 32)},
-            {"blockHash", hexBytes(0x37, 32)}};
+            {"blockHash", hexBytes(0x37, 32)},
+            {"logIndex", chain::toHexQuantity(index)}};
     };
     node->logs_by_block_number[37] = json::array({
-        log("unrelated_tf", makeAddressFromByte(0x44), 0x01),
-        log("located_tf", entity, 0x02)});
+        log("unrelated_tf", makeAddressFromByte(0x44), 0x01, 0),
+        log("located_tf", entity, 0x02, 1)});
     const auto client = makeClient(node);
 
     const auto located = runAwaitable(io_context, rpc::findEntityPublication(
@@ -651,6 +611,10 @@ TEST(PtReads, LocatesAnEntityPublicationFromItsCreationBlock)
     ASSERT_TRUE(located->has_value());
     EXPECT_EQ((**located).tx_hash, hexBytes(0x02, 32));
     EXPECT_EQ((**located).block_hash, hexBytes(0x37, 32));
+    EXPECT_EQ((**located).block_number, 37);
+    EXPECT_EQ((**located).log_index, 1);
+    ASSERT_EQ((**located).topics.size(), 1u);
+    EXPECT_EQ((**located).topics.front(), topic);
     // One read at the latest block, then a binary search over 101 blocks.
     EXPECT_LE(node->code_requests.size(), 9u);
 
@@ -667,67 +631,117 @@ TEST(PtReads, LocatesAnEntityPublicationFromItsCreationBlock)
     EXPECT_FALSE(unnamed->has_value());
 }
 
-TEST(PublishPublication, DigestBindsChainRegistryAndFields)
-{
-    const chain::Address owner = makeAddressFromByte(0x42);
-    pt::Publication publication;
-    publication.kind = pt::EntityKind::TRANSFORMATION;
-    publication.name = "bound";
-    publication.owner = owner;
-    publication.content_hash = bytes32OfFill(0xAA);
-    publication.metadata_hash = bytes32OfFill(0xBB);
-    publication.creation_code_hash = bytes32OfFill(0xCC);
-    publication.runtime_code_hash = bytes32OfFill(0xDD);
-    publication.nonce = 1;
-    publication.deadline = 1'900'000'000;
-
-    const chain::Address registry = evmc::from_hex<chain::Address>(REGISTRY_ADDRESS).value();
-    const chain::Address other_registry = makeAddressFromByte(0xBA);
-
-    const evmc::bytes32 base = pt::publicationDigest(1, registry, publication);
-    EXPECT_NE(base, pt::publicationDigest(2, registry, publication));
-    EXPECT_NE(base, pt::publicationDigest(1, other_registry, publication));
-
-    pt::Publication renamed = publication;
-    renamed.name = "bound2";
-    EXPECT_NE(base, pt::publicationDigest(1, registry, renamed));
-
-    pt::Publication replayed = publication;
-    replayed.nonce = 2;
-    EXPECT_NE(base, pt::publicationDigest(1, registry, replayed));
-
-    // The connector arrays the event will carry are part of what the owner authorizes.
-    pt::Publication registered = publication;
-    registered.registration_hash = bytes32OfFill(0x01);
-    EXPECT_NE(base, pt::publicationDigest(1, registry, registered));
-
-    // Stable for identical input: the client and the registry must agree byte for byte.
-    EXPECT_EQ(base, pt::publicationDigest(1, registry, publication));
-}
-
 TEST(PublishPublication, EntityAddressDependsOnEveryBoundField)
 {
     const chain::Address registry = evmc::from_hex<chain::Address>(REGISTRY_ADDRESS).value();
-    const publish::PublicationRequest request = makeTransformationRequest(makeAddressFromByte(0x42));
+    const chain::Address owner = makeAddressFromByte(0x42);
+    const publish::PublicationRequest request = makeTransformationRequest(owner);
 
-    const chain::Address address = pt::predictEntityAddress(registry, request.publication, request.creation_code);
+    const chain::Address address = pt::predictEntityAddress(registry, request.publication, owner, request.creation_code);
     EXPECT_NE(address, chain::Address{});
-    EXPECT_EQ(address, pt::predictEntityAddress(registry, request.publication, request.creation_code));
+    EXPECT_EQ(address, pt::predictEntityAddress(registry, request.publication, owner, request.creation_code));
 
     pt::Publication renamed = request.publication;
     renamed.name = "other";
-    EXPECT_NE(address, pt::predictEntityAddress(registry, renamed, request.creation_code));
+    EXPECT_NE(address, pt::predictEntityAddress(registry, renamed, owner, request.creation_code));
 
     // A cleared name published again with the same content lands at a fresh address.
     pt::Publication republished = request.publication;
-    republished.nonce = request.publication.nonce + 1;
-    EXPECT_NE(address, pt::predictEntityAddress(registry, republished, request.creation_code));
+    republished.salt = evmc::bytes32{std::uint64_t{1}};
+    EXPECT_NE(address, pt::predictEntityAddress(registry, republished, owner, request.creation_code));
+
+    // The sender is the owner, and part of the address.
+    EXPECT_NE(address, pt::predictEntityAddress(registry, request.publication, makeAddressFromByte(0x43), request.creation_code));
 
     std::vector<std::uint8_t> other_code = request.creation_code;
     other_code.push_back(0x00);
-    EXPECT_NE(address, pt::predictEntityAddress(registry, request.publication, other_code));
+    EXPECT_NE(address, pt::predictEntityAddress(registry, request.publication, owner, other_code));
 
-    EXPECT_NE(address, pt::predictEntityAddress(makeAddressFromByte(0xBA), request.publication, request.creation_code));
+    EXPECT_NE(address, pt::predictEntityAddress(makeAddressFromByte(0xBA), request.publication, owner, request.creation_code));
+}
+
+TEST(PublishPublication, DescribesRegistryCustomErrors)
+{
+    static constexpr const char * errors[][2] = {
+        {"EmptyEntityName()", "name is empty"},
+        {"ZeroContentHash()", "content hash is zero"},
+        {"ZeroMetadataHash()", "metadata hash is zero"},
+        {"EmptyCreationCode()", "creation code is empty"},
+        {"EntityDeploymentFailed()", "entity deployment failed"},
+        {"EmptyRuntimeCode()", "entity has no runtime code"},
+        {"EntityKindMismatch()", "entity kind mismatch"},
+        {"EntityProtocolVersionMismatch()", "entity protocol version mismatch"},
+        {"EntityNameMismatch()", "entity name mismatch"},
+        {"EntityContentHashMismatch()", "entity content hash mismatch"},
+        {"EntityMetadataHashMismatch()", "entity metadata hash mismatch"},
+        {"NotEntityOwner()", "caller is not entity owner"},
+        {"ConnectorRegistryMismatch()", "connector is bound to another registry"},
+        {"ConnectorHasNoScalars()", "connector has zero scalars"},
+        {"ConnectorScalarsOpenSlotsMismatch()", "connector scalars/open slots mismatch"},
+        {"ZeroOwner()", "owner is zero"},
+        {"EntityMissing()", "entity missing"},
+        {"PublishingClosed()", "publishing is not open"},
+        {"NotOwner()", "Caller is not owner"},
+        {"ZeroRegistry()", "registry is zero"},
+        {"ZeroDimensions()", "dimensions is zero"},
+        {"ConnectorAlreadyFinalized()", "already finalized"},
+        {"ConnectorCreationCodeMismatch()", "connector creation code is not the protocol factory code"},
+        {"ConnectorDefinitionMismatch()", "connector definition is not canonical"},
+        {"ConnectorDependencyMismatch()", "connector dependency does not match its captured identity"},
+        {"InvalidDimensions()", "invalid dimensions"},
+        {"ChildScalarsOpenSlotsMismatch()", "child scalars/open slots mismatch"},
+        {"BindingScalarsOpenSlotsMismatch()", "binding scalars/open slots mismatch"},
+        {"InvalidScalarHashes()", "invalid scalar hashes"},
+        {"ScalarIdOutOfRange()", "scalar id out of range"},
+        {"InvalidDimensionId()", "invalid dimension id"},
+        {"ArgumentCountMismatch()", "wrong number of arguments"},
+        {"InvalidParticlesCount()", "number of particles must be greater than 0"},
+        {"RunnerConnectorMissing()", "cannot find connector"},
+    };
+    for(const auto & error : errors)
+    {
+        SCOPED_TRACE(error[0]);
+        auto data = chain::constructSelector(error[0]);
+        const auto decoded = parse::decodeBytes<pt::PTDeployError>(data);
+        ASSERT_TRUE(decoded);
+        EXPECT_EQ(decoded->kind, pt::PTDeployError::Kind::INVALID_INPUT);
+        EXPECT_EQ(decoded->message, error[1]);
+        const auto execution_error = parse::decodeBytes<pt::PTExecuteError>(data);
+        ASSERT_TRUE(execution_error);
+        if(std::string_view(error[0]) == "RunnerConnectorMissing()")
+        {
+            EXPECT_EQ(execution_error->kind, pt::PTExecuteError::Kind::CONNECTOR_MISSING);
+        }
+        else
+        {
+            EXPECT_EQ(execution_error->kind, pt::PTExecuteError::Kind::INVALID_INPUT);
+            EXPECT_EQ(execution_error->message, error[1]);
+        }
+        EXPECT_EQ(publish::describeRevert(chain::bytesToHex(data)),
+            std::format("transaction reverted: {}", error[1]));
+
+        data.push_back(0);
+        EXPECT_FALSE(parse::decodeBytes<pt::PTDeployError>(data));
+        EXPECT_FALSE(parse::decodeBytes<pt::PTExecuteError>(data));
+        data.resize(3);
+        EXPECT_FALSE(parse::decodeBytes<pt::PTDeployError>(data));
+    }
+}
+
+TEST(PublishPublication, ReadsExistingPublicationAtOnePinnedBlock)
+{
+    asio::io_context io;
+    auto node=std::make_shared<FakeNode>();
+    node->contains_entity=true;
+    const auto entry=runAwaitable(io,rpc::readRegistryEntry(*makeClient(node),REGISTRY_ADDRESS,
+        pt::EntityKind::TRANSFORMATION,"published_tx"));
+    ASSERT_TRUE(entry);
+    ASSERT_TRUE(*entry);
+    ASSERT_EQ(node->calls.size(),3u);
+    const auto block=node->calls.front().at(1);
+    EXPECT_TRUE(block.is_object());
+    for(const auto & call : node->calls) EXPECT_EQ(call.at(1),block);
+    EXPECT_EQ((**entry).content_hash,node->entity_content_hash);
 }
 
 TEST(PublishPublication, DescribesARevertReason)
@@ -885,6 +899,7 @@ TEST(PublishPublisher, PreparesAnUnsignedTransactionTheOwnerSends)
     auto node = std::make_shared<FakeNode>();
     publish::Publisher publisher(makeClient(node), makeManifest());
 
+    node->code = "0x";
     const chain::Address owner = makeAddressFromByte(0x42);
     const publish::PublicationRequest request = makeTransformationRequest(owner);
 
@@ -895,22 +910,48 @@ TEST(PublishPublisher, PreparesAnUnsignedTransactionTheOwnerSends)
     EXPECT_EQ(prepared->to, REGISTRY_ADDRESS);
     EXPECT_EQ(prepared->chain_id, CHAIN_ID);
     EXPECT_EQ(prepared->gas, 180'000u);   // estimate plus 20% headroom
-    EXPECT_EQ(prepared->publication_nonce, 3u);
     EXPECT_EQ(prepared->content_hash, chain::bytes32ToHex(request.publication.content_hash));
-    EXPECT_GT(prepared->deadline, 1'700'000'000u);
+    EXPECT_EQ(prepared->salt, chain::bytes32ToHex(evmc::bytes32{}));
 
-    // The calldata is the factory call for exactly this publication with no signature:
-    // the registry accepts that because the owner sends it.
-    pt::Publication expected = request.publication;
-    expected.nonce = 3;
-    expected.deadline = prepared->deadline;
-    EXPECT_EQ(prepared->data, chain::bytesToHex(
-        pt::encodePublishTransformationCall(request.creation_code, expected, {})));
+    // The calldata is the factory call for exactly this publication, sent by its owner.
+    const pt::Publication expected = request.publication;
+    EXPECT_EQ(prepared->data, chain::bytesToHex(pt::encodePublishCall(request.creation_code, expected)));
     EXPECT_EQ(prepared->entity_address, chain::addressToHex(pt::predictEntityAddress(
-        evmc::from_hex<chain::Address>(REGISTRY_ADDRESS).value(), expected, request.creation_code)));
+        evmc::from_hex<chain::Address>(REGISTRY_ADDRESS).value(), expected, owner, request.creation_code)));
 
     // The server never sends anything itself.
     EXPECT_TRUE(node->sent_raw_transactions.empty());
+}
+
+// An address already holding code (a cleared name published again with the same content)
+// moves the publication to the next salt.
+TEST(PublishPublisher, PreparesThePublicationAtTheFirstFreeAddress)
+{
+    asio::io_context io_context;
+    auto node = std::make_shared<FakeNode>();
+    node->code = "0x";
+    publish::Publisher publisher(makeClient(node), makeManifest());
+
+    const chain::Address owner = makeAddressFromByte(0x42);
+    const chain::Address registry = evmc::from_hex<chain::Address>(REGISTRY_ADDRESS).value();
+    const publish::PublicationRequest request = makeTransformationRequest(owner);
+    pt::Publication first = request.publication;
+    pt::Publication second = request.publication;
+    second.salt = evmc::bytes32{std::uint64_t{1}};
+    node->code_by_address[chain::addressToHex(pt::predictEntityAddress(registry, first, owner, request.creation_code))] = "0x6000";
+
+    const auto prepared = runAwaitable(io_context, publisher.prepare(request));
+    ASSERT_TRUE(prepared.has_value()) << (prepared ? "" : prepared.error().message);
+    EXPECT_EQ(prepared->salt, chain::bytes32ToHex(second.salt));
+    EXPECT_EQ(prepared->entity_address, chain::addressToHex(pt::predictEntityAddress(registry, second, owner, request.creation_code)));
+    EXPECT_EQ(prepared->data, chain::bytesToHex(pt::encodePublishCall(request.creation_code, second)));
+
+    // Every address taken.
+    node->code = "0x6000";
+    node->code_by_address.clear();
+    const auto taken = runAwaitable(io_context, publisher.prepare(request));
+    ASSERT_FALSE(taken.has_value());
+    EXPECT_EQ(taken.error().kind, publish::PublishError::Kind::CONFLICT);
 }
 
 TEST(PublishPublisher, ReportsADeterministicRevertBeforeTheOwnerPays)
@@ -921,6 +962,7 @@ TEST(PublishPublisher, ReportsADeterministicRevertBeforeTheOwnerPays)
         .kind = rpc::RpcError::Kind::EXECUTION,
         .code = 3,
         .message = "execution reverted"};
+    node->code = "0x";
     publish::Publisher publisher(makeClient(node), makeManifest());
 
     const auto result = runAwaitable(
@@ -936,13 +978,14 @@ TEST(PublishPublisher, ConnectorDependenciesMustBeTheArtifactsOnTheTargetRegistr
     node->content_hash_by_name["dep_tx"] = wordOfFill(0x00);        // not registered
     node->content_hash_by_name["dep_cond"] = wordOfFill(0x11);      // registered, other content
     node->content_hash_by_name["dep_ok"] = wordOfFill(0x22);
+    node->code = "0x";
     publish::Publisher publisher(makeClient(node), makeManifest());
 
     publish::PublicationRequest request = makeConnectorRequest(makeAddressFromByte(0x42));
     request.dependencies = {
-        {.kind = pt::EntityKind::TRANSFORMATION, .name = "dep_tx", .content_hash = wordOfFill(0x33)},
-        {.kind = pt::EntityKind::CONDITION, .name = "dep_cond", .content_hash = wordOfFill(0x44)},
-        {.kind = pt::EntityKind::TRANSFORMATION, .name = "dep_ok", .content_hash = wordOfFill(0x22)}};
+        {.kind = pt::EntityKind::TRANSFORMATION, .name = "dep_tx", .content_hash = wordOfFill(0x33), .execution_hash = wordOfFill(0x55)},
+        {.kind = pt::EntityKind::CONDITION, .name = "dep_cond", .content_hash = wordOfFill(0x44), .execution_hash = wordOfFill(0x55)},
+        {.kind = pt::EntityKind::TRANSFORMATION, .name = "dep_ok", .content_hash = wordOfFill(0x22), .execution_hash = wordOfFill(0x55)}};
 
     const auto result = runAwaitable(io_context, publisher.prepare(request));
     ASSERT_FALSE(result.has_value());
@@ -950,18 +993,13 @@ TEST(PublishPublisher, ConnectorDependenciesMustBeTheArtifactsOnTheTargetRegistr
     EXPECT_EQ(result.error().missing, (std::vector<std::string>{"dep_tx"}));
     EXPECT_EQ(result.error().mismatched, (std::vector<std::string>{"dep_cond"}));
 
-    // With every dependency in place the connector publication binds its registration.
+    // With every dependency in place the connector publication can be prepared.
     node->content_hash_by_name["dep_tx"] = wordOfFill(0x33);
     node->content_hash_by_name["dep_cond"] = wordOfFill(0x44);
     const auto prepared = runAwaitable(io_context, publisher.prepare(request));
     ASSERT_TRUE(prepared.has_value()) << (prepared ? "" : prepared.error().message);
 
-    pt::Publication expected = request.publication;
-    expected.nonce = 3;
-    expected.deadline = prepared->deadline;
-    expected.registration_hash = pt::computeRegistrationHash(*request.registration);
-    EXPECT_EQ(prepared->data, chain::bytesToHex(
-        pt::encodePublishConnectorCall(request.creation_code, expected, *request.registration, {})));
+    EXPECT_EQ(prepared->data, chain::bytesToHex(pt::encodePublishCall(request.creation_code, request.publication)));
 }
 
 TEST(PublishPublisher, FindsAnIdenticalPublicationAndRefusesAForeignOne)
@@ -1077,6 +1115,7 @@ TEST(PublishPublisher, PreparesTheAccountNonceAndFeesOnlyForARelay)
 {
     asio::io_context io_context;
     auto node = std::make_shared<FakeNode>();
+    node->code = "0x";
     publish::Publisher publisher(makeClient(node), makeManifest());
     const chain::Address owner = makeAddressFromByte(0x42);
 
@@ -1101,10 +1140,10 @@ TEST(PublishPublisher, SendsTheOwnersSignedPublicationThroughTheProvider)
     publish::Publisher publisher(makeClient(node), makeManifest());
 
     const auto owner = makeOwnerSigner();
-    const pt::Publication publication = makeRelayedPublication(owner->address(), "relayed_tx");
+    const pt::Publication publication = makeRelayedPublication("relayed_tx");
     const std::string raw = signTransaction(*owner, makePublicationTransaction(publication));
 
-    const auto sent = runAwaitable(io_context, publisher.send(relayClaim(publication), raw));
+    const auto sent = runAwaitable(io_context, publisher.send(relayClaim(publication, owner->address()), raw));
     ASSERT_TRUE(sent.has_value()) << (sent ? "" : sent.error().message);
     EXPECT_EQ(*sent, publish::transactionHash(raw));
     ASSERT_EQ(node->sent_raw_transactions.size(), 1u);
@@ -1113,7 +1152,7 @@ TEST(PublishPublisher, SendsTheOwnersSignedPublicationThroughTheProvider)
     // Confirmation then proceeds exactly as for a transaction a wallet sent.
     node->receipt = makeTransformationAddedReceipt(
         *sent, publication.name, owner->address(), publication.content_hash, publication.metadata_hash);
-    const auto confirmed = runAwaitable(io_context, publisher.confirm(relayClaim(publication), *sent));
+    const auto confirmed = runAwaitable(io_context, publisher.confirm(relayClaim(publication, owner->address()), *sent));
     ASSERT_TRUE(confirmed.has_value()) << (confirmed ? "" : confirmed.error().message);
     EXPECT_EQ(confirmed->tx_hash, *sent);
 }
@@ -1127,7 +1166,7 @@ TEST(PublishPublisher, SendRefusesAnythingButExactlyTheOwnersPublication)
     publish::Publisher publisher(makeClient(node), makeManifest());
 
     const auto owner = makeOwnerSigner();
-    const pt::Publication publication = makeRelayedPublication(owner->address(), "relayed_tx");
+    const pt::Publication publication = makeRelayedPublication("relayed_tx");
     const publish::Transaction transaction = makePublicationTransaction(publication);
 
     const auto refusal = [&](const publish::PublicationClaim & claim, const publish::Transaction & candidate)
@@ -1139,50 +1178,50 @@ TEST(PublishPublisher, SendRefusesAnythingButExactlyTheOwnersPublication)
     };
 
     // Signed by the owner, but sent by a caller claiming it as their own.
-    publish::PublicationClaim other_caller = relayClaim(publication);
+    publish::PublicationClaim other_caller = relayClaim(publication, owner->address());
     other_caller.owner = makeAddressFromByte(0x43);
     EXPECT_EQ(refusal(other_caller, transaction), Kind::FORBIDDEN);
 
     publish::Transaction other_chain = transaction;
     other_chain.chain_id = 5;
-    EXPECT_EQ(refusal(relayClaim(publication), other_chain), Kind::INVALID);
+    EXPECT_EQ(refusal(relayClaim(publication, owner->address()), other_chain), Kind::INVALID);
 
     publish::Transaction other_contract = transaction;
     other_contract.to = makeAddressFromByte(0xBA);
-    EXPECT_EQ(refusal(relayClaim(publication), other_contract), Kind::INVALID);
+    EXPECT_EQ(refusal(relayClaim(publication, owner->address()), other_contract), Kind::INVALID);
 
     publish::Transaction with_value = transaction;
     with_value.value = 1;
-    EXPECT_EQ(refusal(relayClaim(publication), with_value), Kind::INVALID);
+    EXPECT_EQ(refusal(relayClaim(publication, owner->address()), with_value), Kind::INVALID);
 
     publish::Transaction other_call = transaction;
-    other_call.data = pt::encodePublicationNonceCall(owner->address());
-    EXPECT_EQ(refusal(relayClaim(publication), other_call), Kind::INVALID);
+    other_call.data = chain::constructSelector("openPublishing()");
+    EXPECT_EQ(refusal(relayClaim(publication, owner->address()), other_call), Kind::INVALID);
 
     // A publication other than the one the request names.
-    publish::PublicationClaim renamed = relayClaim(publication);
+    publish::PublicationClaim renamed = relayClaim(publication, owner->address());
     renamed.name = "other_tx";
     EXPECT_EQ(refusal(renamed, transaction), Kind::INVALID);
-    publish::PublicationClaim other_content = relayClaim(publication);
+    publish::PublicationClaim other_content = relayClaim(publication, owner->address());
     other_content.content_hash = chain::bytes32ToHex(bytes32OfFill(0x11));
     EXPECT_EQ(refusal(other_content, transaction), Kind::INVALID);
-    publish::PublicationClaim other_kind = relayClaim(publication);
+    publish::PublicationClaim other_kind = relayClaim(publication, owner->address());
     other_kind.kind = pt::EntityKind::CONDITION;
     EXPECT_EQ(refusal(other_kind, transaction), Kind::INVALID);
 
     // Too little gas to succeed would still cost the owner.
     publish::Transaction low_gas = transaction;
     low_gas.gas_limit = node->gas_estimate - 1;
-    EXPECT_EQ(refusal(relayClaim(publication), low_gas), Kind::INVALID);
+    EXPECT_EQ(refusal(relayClaim(publication, owner->address()), low_gas), Kind::INVALID);
 
     node->estimate_error = rpc::RpcError{
         .kind = rpc::RpcError::Kind::EXECUTION,
         .code = 3,
         .message = "execution reverted"};
-    EXPECT_EQ(refusal(relayClaim(publication), transaction), Kind::REVERTED);
+    EXPECT_EQ(refusal(relayClaim(publication, owner->address()), transaction), Kind::REVERTED);
     node->estimate_error.reset();
 
-    const auto malformed = runAwaitable(io_context, publisher.send(relayClaim(publication), "0x1234"));
+    const auto malformed = runAwaitable(io_context, publisher.send(relayClaim(publication, owner->address()), "0x1234"));
     ASSERT_FALSE(malformed.has_value());
     EXPECT_EQ(malformed.error().kind, Kind::INVALID);
 
@@ -1198,14 +1237,14 @@ TEST(PublishPublisher, SendMapsTheProvidersAnswers)
     publish::Publisher publisher(makeClient(node), makeManifest());
 
     const auto owner = makeOwnerSigner();
-    const pt::Publication publication = makeRelayedPublication(owner->address(), "relayed_tx");
+    const pt::Publication publication = makeRelayedPublication("relayed_tx");
     const std::string raw = signTransaction(*owner, makePublicationTransaction(publication));
     const std::string tx_hash = publish::transactionHash(raw);
 
     const auto sendAgainst = [&](const int code, const std::string & message)
     {
         node->send_error = rpc::RpcError{.kind = rpc::RpcError::Kind::EXECUTION, .code = code, .message = message};
-        return runAwaitable(io_context, publisher.send(relayClaim(publication), raw));
+        return runAwaitable(io_context, publisher.send(relayClaim(publication, owner->address()), raw));
     };
 
     // A retry of a transaction the provider already holds is the same broadcast.
@@ -1525,6 +1564,20 @@ TEST(PublishDeploy, RefusesToDeployARegistryNextToAnUnverifiedRunnerWithoutSpend
         EXPECT_FALSE(deployed.has_value());
         EXPECT_TRUE(node->sent_raw_transactions.empty());
     }
+}
+
+TEST(PublishUpgrade, RefusesAProtocolVersionChangeWithoutSpendingGas)
+{
+    asio::io_context io_context;
+    const auto signer=makeSigner();
+    auto node=makeDeployedNode(*signer);
+    auto manifest=operatorManifest(*node,*signer);
+    manifest.protocol_version=rpc::PT_PROTOCOL_VERSION-1;
+    const auto upgraded=runAwaitable(io_context,publish::upgradeContract(
+        *makeClient(node),*signer,publish::PtContract::REGISTRY,{},manifest));
+    ASSERT_FALSE(upgraded);
+    EXPECT_NE(upgraded.error().find("fresh deployment"),std::string::npos);
+    EXPECT_TRUE(node->sent_raw_transactions.empty());
 }
 
 TEST(PublishUpgrade, UpgradesEitherProxyInPlace)

@@ -224,7 +224,7 @@ namespace dcn
         *transformation_record.mutable_transformation() = std::move(transformation);
 
         const auto deploy_res = co_await loader::deployTransformation(
-            evm, registry, transformation_record, config.storage_path, true, request.getClient());
+            evm, registry, transformation_record, config.storage_path, request.getClient());
         if(!deploy_res)
         {
             setDeployFailure(response, "transformation", deploy_res.error());

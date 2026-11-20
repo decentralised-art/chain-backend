@@ -224,7 +224,7 @@ namespace dcn
         *condition_record.mutable_condition() = std::move(condition);
 
         const auto deploy_res = co_await loader::deployCondition(
-            evm, registry, condition_record, config.storage_path, true, request.getClient());
+            evm, registry, condition_record, config.storage_path, request.getClient());
         if(!deploy_res)
         {
             setDeployFailure(response, "condition", deploy_res.error());

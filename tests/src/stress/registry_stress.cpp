@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <absl/container/flat_hash_set.h>
+#include "absl_containers.hpp"
 
 using namespace dcn;
 using namespace dcn::tests;

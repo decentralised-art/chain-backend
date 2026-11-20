@@ -10,7 +10,7 @@ only while it deploys or upgrades a registry or runner.
 flowchart LR
     Prepare["POST /publish/&lt;kind&gt;/prepare"] --> Rebuild["loader::prepare*Publication<br/>rebuild from retained JSON"]
     Rebuild --> Check["Publisher::findPublished<br/>+ dependency identity check"]
-    Check --> Tx["unsigned registry call<br/>nonce, deadline, gas estimate"]
+    Check --> Tx["unsigned registry call<br/>free salt, gas estimate"]
     Tx --> Wallet["owner's wallet<br/>eth_sendTransaction"]
     Tx -->|relay| Sign["owner signs offline<br/>eth_signTransaction"]
     Sign --> Send["POST /publish/&lt;kind&gt;/send<br/>checks + eth_sendRawTransaction"]
@@ -47,11 +47,11 @@ flowchart LR
    `mismatched` names. Dependencies are never published recursively.
 3. The answer is `200 {"status": "prepared", "transaction": {...}}` with `from`,
    `to`, `data`, `chainId` and `gas` ready for `eth_sendTransaction`, plus the
-   deterministic entity `address`, the `content_hash`, the bound
-   `publication_nonce` and the `deadline`. The calldata carries an empty owner
-   signature: the registry accepts that because the owner is the sender. A
-   deterministic revert (name taken, stale nonce, identity mismatch) is reported
-   here, before the owner pays for it.
+   deterministic entity `address`, the `content_hash` and the `salt`. The
+   registry makes the sender the entity's owner, so the transaction must come
+   from `from`. The salt is the first, from 0, whose CREATE2 address holds no
+   code. A deterministic revert (name taken, publishing not open, identity
+   mismatch) is reported here, before the owner pays for it.
 4. The owner's wallet sends the transaction.
 5. `POST /publish/<kind>` with `{"name", "content_hash", "tx_hash"}` looks the
    receipt up once. `202 {"status": "pending"}` while it is unmined — repeating
@@ -100,14 +100,38 @@ owner, and keeps confirming while the transaction is pending.
 
 ## Identity bound into a publication
 
-- The EIP-712 digest binds chain id and registry address (domain), kind, name,
-  owner, content, metadata, creation-code and runtime-code hashes, the
-  connector's registration hash, the owner's nonce and a deadline.
-- For a connector, `registrationHash = keccak256(abi.encode(registration))`, so
-  the arrays `ConnectorAdded` carries are the ones the owner authorized.
-- The CREATE2 salt binds registry, kind, name, owner, content hash and nonce, so
-  the entity address is known before the transaction is sent, and a cleared name
-  can be published again with the same content.
+- The sender is the owner: the registry accepts no publication on anyone
+  else's behalf.
+- The CREATE2 salt binds registry, kind, name, owner, content hash and the
+  publication's `salt`, so the entity address is known before the transaction
+  is sent, and a cleared name can be published again with the same content under
+  another salt. `EntityPublished` carries the owner and the salt, so an indexer
+  proves creation code rebuilt from the artifact against the address without
+  reading the transaction.
+- A connector's creation code is the protocol's `ConnectorInstance` code and
+  its canonical definition, which the registry checks before deploying it.
+
+## Importing a registry of another protocol
+
+`--publish-import-registry <address>` copies the entries a registry of another PT
+protocol holds into the manifest registry with `importEntities`, under the same
+kind, name, address and owner, after any contract action of the same run.
+
+- The origin registry's `protocolId()` and `protocolVersion()` select how it is
+  read (`pt::originProtocols()`); a protocol not listed there is refused. Adding
+  an entry there is what a migration from a newly retired protocol needs.
+- Candidates are the names it announced from `--publish-import-from-block` on;
+  each is kept only when the origin registry still maps it at the snapshot block
+  (`--publish-import-snapshot-block`, the finalized head by default).
+- An entity is left out, and logged, when it cannot be replayed exactly: its
+  creation code cannot be recovered from its publication transaction and proven
+  by its CREATE2 address, or, for a connector, an entity it pinned in its
+  constructor cannot be, transitively.
+- Names the manifest registry already maps to the same entity are skipped, so
+  a later pass from a newer snapshot imports only what changed.
+- A registry deployed in the same run keeps publishing closed, so no name can
+  be published before its import lands. `--publish-open-publishing` opens it
+  after the last pass. A registry deployed without an import opens at once.
 
 ## CLI
 

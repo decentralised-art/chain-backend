@@ -155,12 +155,6 @@ export async function sendPublication() {
     if (busy || prepared?.status !== 'prepared' || byId('publishTxHash').value.trim()) {
         return;
     }
-    if (prepared.deadline * 1000 <= Date.now()) {
-        prepared.status = 'expired';
-        updatePublishActionAvailability();
-        setStatus('The prepared transaction has expired. Prepare again before sending.', { isError: true });
-        return;
-    }
     if (typeof window.ethereum === 'undefined') {
         setStatus('A browser wallet such as MetaMask is needed to send the transaction.', { isError: true });
         return;

@@ -27,7 +27,7 @@ const owner = `0x${'42'.repeat(20)}`;
 const txHash = `0x${'99'.repeat(32)}`;
 const publication = {
     status: 'prepared', address: `0x${'55'.repeat(20)}`, content_hash: `0x${'aa'.repeat(32)}`,
-    deadline: Math.floor(Date.now() / 1000) + 3600,
+    salt: `0x${'00'.repeat(32)}`,
     transaction: { from: owner, to: `0x${'11'.repeat(20)}`, chainId: '0x1', data: '0xab', gas: '0x1234' }
 };
 const response = (status, body) => ({ status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(body) });
@@ -195,15 +195,8 @@ assert.equal(confirm.disabled, false);
 assert.equal(elements.publishName.disabled, false);
 assert.match(elements.publishStatus.textContent, /RPC unavailable/);
 
-// Expired preparations never open the wallet; failed preparation leaves no sendable draft.
+// A failed preparation leaves no sendable draft.
 ui.resetPublication();
-reply = () => response(200, { ...publication, deadline: 1 });
-await ui.preparePublication();
-const beforeExpired = walletCalls.length;
-await ui.sendPublication();
-assert.equal(walletCalls.length, beforeExpired);
-assert.ok(send.disabled);
-assert.match(elements.publishStatus.textContent, /expired/);
 reply = () => response(409, { message: 'Dependencies are missing', missing: ['Required'] });
 await ui.preparePublication();
 assert.ok(send.disabled && confirm.disabled && !prepare.disabled);

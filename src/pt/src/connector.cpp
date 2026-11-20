@@ -4,397 +4,129 @@
 #include <limits>
 #include <ranges>
 #include <set>
-#include <string_view>
-#include <tuple>
 #include <vector>
-
-#include <spdlog/spdlog.h>
-
-#include "crypto.hpp"
 
 #include "connector.hpp"
 #include "solidity_identifier.hpp"
 
 namespace dcn
 {
-    namespace
-    {
-        std::string _escapeSolidityStringLiteral(std::string_view value)
-        {
-            auto toHex = [](std::uint8_t nibble) -> char
-            {
-                return static_cast<char>((nibble < 10) ? ('0' + nibble) : ('A' + (nibble - 10)));
-            };
-
-            std::string escaped;
-            escaped.reserve(value.size());
-
-            for(unsigned char ch : value)
-            {
-                switch(ch)
-                {
-                case '\\':
-                    escaped += "\\\\";
-                    break;
-                case '"':
-                    escaped += "\\\"";
-                    break;
-                case '\n':
-                    escaped += "\\n";
-                    break;
-                case '\r':
-                    escaped += "\\r";
-                    break;
-                case '\t':
-                    escaped += "\\t";
-                    break;
-                default:
-                    if(ch < 0x20 || ch >= 0x7F)
-                    {
-                        escaped += "\\x";
-                        escaped.push_back(toHex(static_cast<std::uint8_t>((ch >> 4) & 0x0F)));
-                        escaped.push_back(toHex(static_cast<std::uint8_t>(ch & 0x0F)));
-                    }
-                    else
-                    {
-                        escaped.push_back(static_cast<char>(ch));
-                    }
-                    break;
-                }
-            }
-
-            return escaped;
-        }
-
-    }
-
     parse::Result<std::string> constructConnectorSolidityCode(const Connector & connector)
     {
-        if(connector.dimensions_size() <= 0)
+        const auto invalid = [](std::string message) -> parse::Result<std::string>
         {
-            spdlog::error("Connector `{}` has no dimensions", connector.name());
-            return std::unexpected(parse::ParseError{
-                parse::ParseError::Kind::INVALID_VALUE,
-                std::format("Connector `{}` has no dimensions", connector.name())});
-        }
-
-        if(!pt::isValidSolidityIdentifier(connector.name()))
+            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, std::move(message)});
+        };
+        if(!pt::isValidSolidityIdentifier(connector.name())) return invalid("Invalid connector name");
+        if(connector.dimensions_size() == 0) return invalid("Connector has no dimensions");
+        if(!connector.condition_name().empty() && !pt::isValidEntityName(connector.condition_name()))
+            return invalid("Invalid condition name");
+        if(connector.condition_name().empty() && connector.condition_args_size() != 0)
+            return invalid("Condition arguments require a condition");
+        for(const auto & dimension : connector.dimensions())
         {
-            spdlog::error("Connector `{}` has invalid Solidity identifier name", connector.name());
-            return std::unexpected(parse::ParseError{
-                parse::ParseError::Kind::INVALID_VALUE,
-                std::format("Connector `{}` has invalid Solidity identifier name", connector.name())});
-        }
-
-        std::string composite_dim_ids_code;
-        std::string composite_names_code;
-        std::string binding_dim_ids_code;
-        std::string binding_slot_ids_code;
-        std::string binding_names_code;
-        std::string static_ri_positions_code;
-        std::string static_ri_start_points_code;
-        std::string static_ri_transform_shifts_code;
-        std::string condition_args_code;
-        std::string transform_def_code;
-
-        std::vector<std::pair<std::uint32_t, std::string>> sorted_composites;
-        std::vector<std::tuple<std::uint32_t, std::uint32_t, std::string>> sorted_bindings;
-        std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> sorted_static_ri;
-        std::set<std::pair<std::uint32_t, std::uint32_t>> canonical_binding_slots;
-        const std::string escaped_connector_name = _escapeSolidityStringLiteral(connector.name());
-        const std::string escaped_condition_name = _escapeSolidityStringLiteral(connector.condition_name());
-
-        std::size_t total_bindings_count = 0;
-        for(int dim_idx = 0; dim_idx < connector.dimensions_size(); ++dim_idx)
-        {
-            const Dimension & dimension = connector.dimensions(dim_idx);
-            total_bindings_count += static_cast<std::size_t>(dimension.bindings_size());
-
-            for(int tx_idx = 0; tx_idx < dimension.transformations_size(); ++tx_idx)
+            if(!dimension.composite().empty() && !pt::isValidSolidityIdentifier(dimension.composite()))
+                return invalid("Invalid composite connector name");
+            if(dimension.composite().empty() && !dimension.bindings().empty())
+                return invalid("Bindings require a composite dimension");
+            for(const auto & [slot, name] : dimension.bindings())
             {
-                const TransformationDef & transformation = dimension.transformations(tx_idx);
-                if(transformation.name().empty())
-                {
-                    spdlog::error(
-                        "Connector `{}` has transformation with empty name at dimension {} index {}",
-                        connector.name(),
-                        dim_idx,
-                        tx_idx);
-                    return std::unexpected(parse::ParseError{
-                        parse::ParseError::Kind::INVALID_VALUE,
-                        std::format(
-                            "Connector `{}` has transformation with empty name at dimension {} index {}",
-                            connector.name(),
-                            dim_idx,
-                            tx_idx)});
-                }
+                const auto id = parse::parseUint32Decimal(slot);
+                if(!id || slot != std::to_string(*id)) return invalid("Invalid binding slot");
+                if(!pt::isValidSolidityIdentifier(name)) return invalid("Invalid binding connector name");
+            }
+            for(const auto & operation : dimension.transformations())
+            {
+                if(!pt::isValidEntityName(operation.name())) return invalid("Invalid transformation name");
+                if(std::ranges::any_of(operation.args(), [](auto arg) { return arg < 0; }))
+                    return invalid("Transformation arguments must be unsigned");
             }
         }
+        return "// SPDX-License-Identifier: GPL-3.0\n"
+               "pragma solidity >=0.8.2 <0.9.0;\n"
+               "import \"connector/ConnectorInstance.sol\";\n";
+    }
 
-        sorted_composites.reserve(static_cast<std::size_t>(connector.dimensions_size()));
-        sorted_bindings.reserve(total_bindings_count);
-        for(std::uint32_t dim_id = 0; dim_id < static_cast<std::uint32_t>(connector.dimensions_size()); ++dim_id)
+    parse::Result<pt::abi::Component> encodeConnectorDefinition(
+        const Connector & connector,
+        const std::span<const pt::ArtifactDependency> dependencies)
+    {
+        const auto validated = constructConnectorSolidityCode(connector);
+        if(!validated) return std::unexpected(validated.error());
+        using namespace pt::abi;
+        std::vector<Component> dimensions;
+        std::vector<std::uint32_t> composite_dims, binding_dims, binding_slots;
+        std::vector<std::string> composite_names, binding_names;
+        std::set<std::pair<pt::EntityKind, std::string>> required;
+        for(int dim = 0; dim < connector.dimensions_size(); ++dim)
         {
-            const Dimension & dimension = connector.dimensions(static_cast<int>(dim_id));
-            const std::string & composite_name = dimension.composite();
-            if(composite_name.empty())
+            const auto & dimension = connector.dimensions(dim);
+            std::vector<Component> operations;
+            for(const auto & operation : dimension.transformations())
             {
-                if(dimension.bindings_size() != 0)
-                {
-                    spdlog::error("Connector `{}` has bindings on scalar dimension {}", connector.name(), dim_id);
-                    return std::unexpected(parse::ParseError{
-                        parse::ParseError::Kind::INVALID_VALUE,
-                        std::format("Connector `{}` has bindings on scalar dimension {}", connector.name(), dim_id)});
-                }
+                std::vector<std::uint32_t> args(operation.args().begin(), operation.args().end());
+                operations.push_back(Component{.dynamic = true,
+                    .data = encodeTuple({stringComponent(operation.name()), uint32ArrayComponent(args)})});
+                required.emplace(pt::EntityKind::TRANSFORMATION, operation.name());
             }
-            else
+            dimensions.push_back(arrayComponent(operations));
+            if(!dimension.composite().empty())
             {
-                if(!pt::isValidSolidityIdentifier(composite_name))
-                {
-                    spdlog::error(
-                        "Connector `{}` has invalid composite connector identifier `{}` at dim {}",
-                        connector.name(),
-                        composite_name,
-                        dim_id);
-                    return std::unexpected(parse::ParseError{
-                        parse::ParseError::Kind::INVALID_VALUE,
-                        std::format(
-                            "Connector `{}` has invalid composite connector identifier `{}` at dim {}",
-                            connector.name(),
-                            composite_name,
-                            dim_id)});
-                }
-                sorted_composites.emplace_back(dim_id, composite_name);
+                composite_dims.push_back(static_cast<std::uint32_t>(dim));
+                composite_names.push_back(dimension.composite());
+                required.emplace(pt::EntityKind::CONNECTOR, dimension.composite());
             }
-
-            for(const auto & [slot, binding_name] : dimension.bindings())
+            std::map<std::uint32_t, std::string> bindings;
+            for(const auto & [slot, name] : dimension.bindings())
+                bindings.emplace(*parse::parseUint32Decimal(slot), name);
+            for(const auto & [slot, name] : bindings)
             {
-                if(binding_name.empty())
-                {
-                    spdlog::error("Connector `{}` has empty binding target at dim {} slot `{}`", connector.name(), dim_id, slot);
-                    return std::unexpected(parse::ParseError{
-                        parse::ParseError::Kind::INVALID_VALUE,
-                        std::format("Connector `{}` has empty binding target at dim {} slot `{}`", connector.name(), dim_id, slot)});
-                }
-                if(!pt::isValidSolidityIdentifier(binding_name))
-                {
-                    spdlog::error(
-                        "Connector `{}` has invalid binding target identifier `{}` at dim {} slot `{}`",
-                        connector.name(),
-                        binding_name,
-                        dim_id,
-                        slot);
-                    return std::unexpected(parse::ParseError{
-                        parse::ParseError::Kind::INVALID_VALUE,
-                        std::format(
-                            "Connector `{}` has invalid binding target identifier `{}` at dim {} slot `{}`",
-                            connector.name(),
-                            binding_name,
-                            dim_id,
-                            slot)});
-                }
-
-                const auto slot_id = parse::parseUint32Decimal(slot);
-                if(!slot_id)
-                {
-                    spdlog::error("Connector `{}` has non-numeric binding slot `{}` at dim {}", connector.name(), slot, dim_id);
-                    return std::unexpected(parse::ParseError{
-                        parse::ParseError::Kind::INVALID_VALUE,
-                        std::format("Connector `{}` has non-numeric binding slot `{}` at dim {}", connector.name(), slot, dim_id)});
-                }
-                if(slot != std::to_string(*slot_id))
-                {
-                    spdlog::error("Connector `{}` has non-canonical binding slot key `{}` at dim {}", connector.name(), slot, dim_id);
-                    return std::unexpected(parse::ParseError{
-                        parse::ParseError::Kind::INVALID_VALUE,
-                        std::format("Connector `{}` has non-canonical binding slot key `{}` at dim {}", connector.name(), slot, dim_id)});
-                }
-
-                const auto canonical_slot = std::make_pair(dim_id, *slot_id);
-                if(!canonical_binding_slots.insert(canonical_slot).second)
-                {
-                    spdlog::error("Connector `{}` has duplicate binding slot id {} at dim {}", connector.name(), *slot_id, dim_id);
-                    return std::unexpected(parse::ParseError{
-                        parse::ParseError::Kind::INVALID_VALUE,
-                        std::format("Connector `{}` has duplicate binding slot id {} at dim {}", connector.name(), *slot_id, dim_id)});
-                }
-
-                sorted_bindings.emplace_back(dim_id, *slot_id, binding_name);
+                binding_dims.push_back(static_cast<std::uint32_t>(dim));
+                binding_slots.push_back(slot);
+                binding_names.push_back(name);
+                required.emplace(pt::EntityKind::CONNECTOR, name);
             }
         }
-        std::ranges::sort(sorted_composites, [](const auto & lhs, const auto & rhs)
+        if(!connector.condition_name().empty())
+            required.emplace(pt::EntityKind::CONDITION, connector.condition_name());
+        std::map<std::pair<pt::EntityKind, std::string>, std::pair<evmc::bytes32, evmc::bytes32>> hashes;
+        for(const auto & dependency : dependencies)
         {
-            return lhs.first < rhs.first;
-        });
-        std::ranges::sort(sorted_bindings, [](const auto & lhs, const auto & rhs)
-        {
-            if(std::get<0>(lhs) != std::get<0>(rhs))
-            {
-                return std::get<0>(lhs) < std::get<0>(rhs);
-            }
-            if(std::get<1>(lhs) != std::get<1>(rhs))
-            {
-                return std::get<1>(lhs) < std::get<1>(rhs);
-            }
-            return std::get<2>(lhs) < std::get<2>(rhs);
-        });
-
-        sorted_static_ri.reserve(static_cast<std::size_t>(connector.static_ri_size()));
-        for(const auto & [position, running_instance] : connector.static_ri())
-        {
-            sorted_static_ri.emplace_back(
-                position,
-                running_instance.start_point(),
-                running_instance.transformation_shift());
+            const auto hash = evmc::from_hex<evmc::bytes32>(dependency.content_hash);
+            const auto execution = evmc::from_hex<evmc::bytes32>(dependency.execution_hash);
+            if(!hash || *hash == evmc::bytes32{} || !execution || *execution == evmc::bytes32{}
+               || !hashes.emplace(std::pair{dependency.kind, dependency.name}, std::pair{*hash, *execution}).second)
+                return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, "Invalid connector dependency"});
         }
-        std::ranges::sort(sorted_static_ri, [](const auto & lhs, const auto & rhs)
+        if(hashes.size() != required.size())
+            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, "Connector dependencies do not match its definition"});
+        std::vector<Component> dependency_values;
+        for(const auto & key : required)
         {
-            return std::get<0>(lhs) < std::get<0>(rhs);
-        });
-
-        for(int i = 0; i < connector.condition_args_size(); ++i)
-        {
-            condition_args_code += std::format(
-                "conditionArgs[{}] = int32({});\n",
-                i,
-                connector.condition_args().at(i));
+            const auto found = hashes.find(key);
+            if(found == hashes.end())
+                return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, "Connector dependency is missing"});
+            dependency_values.push_back(Component{.dynamic = true, .data = encodeTuple({
+                uintComponent(static_cast<std::uint64_t>(key.first)), stringComponent(key.second),
+                bytes32Component(found->second.first), bytes32Component(found->second.second)})});
         }
-
-        for(std::size_t i = 0; i < sorted_composites.size(); ++i)
+        std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> running_instances;
+        for(const auto & [position, ri] : connector.static_ri())
+            running_instances.emplace(position, std::pair{ri.start_point(), ri.transformation_shift()});
+        std::vector<std::uint32_t> positions, starts, shifts;
+        for(const auto & [position, ri] : running_instances)
         {
-            composite_dim_ids_code += std::format("compositeDimIds[{}] = uint32({});\n", i, sorted_composites[i].first);
-            composite_names_code += std::format(
-                "compositeNames[{}] = \"{}\";\n",
-                i,
-                _escapeSolidityStringLiteral(sorted_composites[i].second));
+            positions.push_back(position);
+            starts.push_back(ri.first);
+            shifts.push_back(ri.second);
         }
-
-        for(std::size_t i = 0; i < sorted_bindings.size(); ++i)
-        {
-            binding_dim_ids_code += std::format("bindingDimIds[{}] = uint32({});\n", i, std::get<0>(sorted_bindings[i]));
-            binding_slot_ids_code += std::format("bindingSlotIds[{}] = uint32({});\n", i, std::get<1>(sorted_bindings[i]));
-            binding_names_code += std::format(
-                "bindingNames[{}] = \"{}\";\n",
-                i,
-                _escapeSolidityStringLiteral(std::get<2>(sorted_bindings[i])));
-        }
-
-        for(std::size_t i = 0; i < sorted_static_ri.size(); ++i)
-        {
-            static_ri_positions_code += std::format(
-                "staticRiPositions[{}] = uint32({});\n",
-                i,
-                std::get<0>(sorted_static_ri[i]));
-            static_ri_start_points_code += std::format(
-                "staticRiStartPoints[{}] = uint32({});\n",
-                i,
-                std::get<1>(sorted_static_ri[i]));
-            static_ri_transform_shifts_code += std::format(
-                "staticRiTransformShifts[{}] = uint32({});\n",
-                i,
-                std::get<2>(sorted_static_ri[i]));
-        }
-
-        for(int i = 0; i < connector.dimensions_size(); ++i)
-        {
-            for(int j = 0; j < connector.dimensions(i).transformations_size(); ++j)
-            {
-                const auto & transform = connector.dimensions(i).transformations(j);
-                if(transform.args_size() == 0)
-                {
-                    transform_def_code += std::format(
-                        "getCallDef().push({}, \"{}\");\n",
-                        i,
-                        _escapeSolidityStringLiteral(transform.name()));
-                    continue;
-                }
-
-                std::string transform_args_code;
-                for(int k = 0; k < transform.args_size(); ++k)
-                {
-                    transform_args_code += std::format("uint32({})", transform.args(k));
-                    if(k + 1 != transform.args_size())
-                    {
-                        transform_args_code += ", ";
-                    }
-                }
-
-                transform_def_code += std::format(
-                    "getCallDef().push({}, \"{}\", [{}]);\n",
-                    i,
-                    _escapeSolidityStringLiteral(transform.name()),
-                    transform_args_code);
-            }
-        }
-
-
-        return std::format(
-            "//SPDX-License-Identifier: MIT\n"
-            "pragma solidity >=0.8.2 <0.9.0;\n"
-            "import \"connector/ConnectorBase.sol\";\n"
-            "contract {0} is ConnectorBase{{\n"
-            "function _compositeDimIds() internal pure returns (uint32[] memory compositeDimIds) {{"
-            "compositeDimIds = new uint32[]({1});"
-            "{2}"
-            "}}\n"
-            "function _compositeNames() internal pure returns (string[] memory compositeNames) {{"
-            "compositeNames = new string[]({1});"
-            "{3}"
-            "}}\n"
-            "function _bindingDimIds() internal pure returns (uint32[] memory bindingDimIds) {{"
-            "bindingDimIds = new uint32[]({4});"
-            "{5}"
-            "}}\n"
-            "function _bindingSlotIds() internal pure returns (uint32[] memory bindingSlotIds) {{"
-            "bindingSlotIds = new uint32[]({4});"
-            "{6}"
-            "}}\n"
-            "function _bindingNames() internal pure returns (string[] memory bindingNames) {{"
-            "bindingNames = new string[]({4});"
-            "{7}"
-            "}}\n"
-            "function _staticRiPositions() internal pure returns (uint32[] memory staticRiPositions) {{"
-            "staticRiPositions = new uint32[]({8});"
-            "{9}"
-            "}}\n"
-            "function _staticRiStartPoints() internal pure returns (uint32[] memory staticRiStartPoints) {{"
-            "staticRiStartPoints = new uint32[]({8});"
-            "{10}"
-            "}}\n"
-            "function _staticRiTransformShifts() internal pure returns (uint32[] memory staticRiTransformShifts) {{"
-            "staticRiTransformShifts = new uint32[]({8});"
-            "{11}"
-            "}}\n"
-            "function _conditionArgs() internal pure returns (int32[] memory conditionArgs) {{"
-            "conditionArgs = new int32[]({12});"
-            "{13}"
-            "}}\n"
-            "constructor(address registryAddr, bytes32 contentHash_, bytes32 metadataHash_) "
-            "ConnectorBase(registryAddr, \"{17}\", {14}, contentHash_, metadataHash_) {{\n"
-            "{15}"
-            "__ConnectorBase_finalizeInit(_compositeDimIds(), _compositeNames(), _bindingDimIds(), _bindingSlotIds(), _bindingNames(), _staticRiPositions(), _staticRiStartPoints(), _staticRiTransformShifts(), \"{16}\", _conditionArgs());\n"
-            "}}\n"
-            "}}",
-
-            connector.name(),                         // 0
-            sorted_composites.size(),                 // 1
-            std::move(composite_dim_ids_code),        // 2
-            std::move(composite_names_code),          // 3
-            sorted_bindings.size(),                   // 4
-            std::move(binding_dim_ids_code),          // 5
-            std::move(binding_slot_ids_code),         // 6
-            std::move(binding_names_code),            // 7
-            sorted_static_ri.size(),                  // 8
-            std::move(static_ri_positions_code),      // 9
-            std::move(static_ri_start_points_code),   // 10
-            std::move(static_ri_transform_shifts_code), // 11
-            connector.condition_args_size(),          // 12
-            std::move(condition_args_code),           // 13
-            connector.dimensions_size(),              // 14
-            std::move(transform_def_code),            // 15
-            escaped_condition_name,                   // 16
-            escaped_connector_name                    // 17
-        );
+        const std::vector<std::int32_t> condition_args(connector.condition_args().begin(), connector.condition_args().end());
+        return Component{.dynamic = true, .data = encodeTuple({
+            stringComponent(connector.name()), arrayComponent(dimensions),
+            uint32ArrayComponent(composite_dims), stringArrayComponent(composite_names),
+            uint32ArrayComponent(binding_dims), uint32ArrayComponent(binding_slots), stringArrayComponent(binding_names),
+            uint32ArrayComponent(positions), uint32ArrayComponent(starts), uint32ArrayComponent(shifts),
+            stringComponent(connector.condition_name()), int32ArrayComponent(condition_args), arrayComponent(dependency_values)})};
     }
 }
 

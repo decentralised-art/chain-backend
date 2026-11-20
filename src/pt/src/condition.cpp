@@ -26,7 +26,7 @@ namespace dcn
 
             function check(int32 [] calldata args) view external returns (bool)
             {
-                require(args.length == this.getArgsCount(), "wrong number of arguments");
+                if(args.length != this.getArgsCount()) revert ArgumentCountMismatch();
                 return x + args[0];
             }
         }
@@ -56,7 +56,7 @@ namespace dcn
                 + condition.name() + "\"," + std::to_string(condition.args_count()) + ", contentHash_, metadataHash_){}\n"
                 "function check(int32 [] calldata args) view external returns (bool){\n";
         generated.block_begin = generated.code.size() - 2;
-        generated.code += "require(args.length == this.getArgsCount(), \"wrong number of arguments\");\n";
+        generated.code += "if(args.length != this.getArgsCount()) revert ArgumentCountMismatch();\n";
         generated.body_begin = generated.code.size();
         generated.code += condition.sol_src() + "\n}";
         generated.block_end = generated.code.size();

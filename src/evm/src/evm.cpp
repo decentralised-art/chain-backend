@@ -1,5 +1,6 @@
 #include <exception>
 #include <limits>
+#include <sstream>
 #include <string_view>
 
 #include "evm.hpp"
@@ -110,6 +111,29 @@ namespace dcn::evm
                 return std::nullopt;
             }
             return std::vector<std::uint8_t>(bytes->begin(), bytes->end());
+        }
+
+        std::expected<CompiledContract, std::string> _readCompiledContract(
+            const std::filesystem::path & directory, const std::string & name)
+        {
+            auto creation = _readHexFile(directory / (name + ".bin"));
+            auto runtime = _readHexFile(directory / (name + ".bin-runtime"));
+            const auto text = _readFile(directory / (name + "_meta.json"));
+            if(!creation || !runtime || runtime->empty() || !text)
+                return std::unexpected(std::format("solc produced no output for '{}'", name));
+            const auto metadata = nlohmann::json::parse(*text, nullptr, false);
+            const auto sources = metadata.is_object() ? metadata.find("sources") : metadata.end();
+            if(metadata.is_discarded() || sources == metadata.end() || !sources->is_object())
+                return std::unexpected(std::format("solc metadata for '{}' lists no sources", name));
+            CompiledContract compiled{.creation_code = std::move(*creation), .runtime_code = std::move(*runtime)};
+            for(const auto & [unit, description] : sources->items())
+            {
+                const auto hash = description.is_object() ? description.find("keccak256") : description.end();
+                if(hash == description.end() || !hash->is_string())
+                    return std::unexpected(std::format("solc metadata has no hash for source '{}'", unit));
+                compiled.sources.emplace(unit, hash->get<std::string>());
+            }
+            return compiled;
         }
     }
 
@@ -295,7 +319,7 @@ namespace dcn::evm
         _rev(rev),
         _solc_path(std::move(solc_path)),
         _pt_path(std::move(pt_path)),
-        _pt_out(std::filesystem::temp_directory_path() / "dcn-pt-out"),
+        _pt_out(std::filesystem::temp_directory_path(), "dcn-pt-out-"),
         _storage(_vm, _rev)
     {
         if (!_vm)
@@ -348,9 +372,68 @@ namespace dcn::evm
         _compile_pool.join();
     }
 
+    const std::string_view ORIGIN_REGISTRY_VIEW_SOURCE = R"(// SPDX-License-Identifier: GPL-3.0
+pragma solidity >=0.8.2 <0.9.0;
+
+contract OriginRegistryView
+{
+    address private immutable _owner = msg.sender;
+    mapping(address => address) public replicaOf;
+    mapping(bytes32 => bytes32) private _answers;
+    bytes32[] private _bound;
+
+    modifier onlyOwner()
+    {
+        require(msg.sender == _owner);
+        _;
+    }
+
+    function setReplica(address chainAddress, address replica) external onlyOwner
+    {
+        replicaOf[chainAddress] = replica;
+    }
+
+    // Answers the exact call `call` with the word `answer` until unbindAll.
+    function bind(bytes calldata call, bytes32 answer) external onlyOwner
+    {
+        bytes32 key = keccak256(call);
+        _answers[key] = answer;
+        _bound.push(key);
+    }
+
+    function unbindAll() external onlyOwner
+    {
+        for(uint256 i = 0; i < _bound.length; ++i) delete _answers[_bound[i]];
+        delete _bound;
+    }
+
+    // Any other call is a lookup: the word bound to it, or zero.
+    fallback(bytes calldata call) external returns (bytes memory)
+    {
+        return abi.encode(_answers[keccak256(call)]);
+    }
+}
+)";
+
     chain::Address EVM::getRegistryAddress() const
     {
         return _registry_address;
+    }
+
+    chain::Address EVM::getGenesisAddress() const
+    {
+        return _genesis_address;
+    }
+
+    chain::Address EVM::getOriginRegistryViewAddress() const
+    {
+        return _origin_registry_view_address;
+    }
+
+    asio::awaitable<evmc::bytes32> EVM::getCodeHash(chain::Address address) noexcept
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _storage.get_code_hash(address);
     }
 
     chain::Address EVM::getRunnerAddress() const
@@ -539,65 +622,43 @@ namespace dcn::evm
                     if(std::filesystem::file_size(output_dir / file, ec) > SOLC_OUTPUT_LIMIT && !ec)
                         co_return rejected("Compiler output exceeds the local artifact size limit");
                 }
-                auto creation_code = _readHexFile(output_dir / (contract_name + ".bin"));
-                auto runtime_code = _readHexFile(output_dir / (contract_name + ".bin-runtime"));
-                const auto metadata_text = _readFile(output_dir / (contract_name + "_meta.json"));
-                if(!creation_code || !runtime_code || runtime_code->empty() || !metadata_text)
-                {
-                    co_return rejected(std::format("solc produced no output for '{}'", contract_name));
-                }
-
-                std::string ast;
+                auto compiled = _readCompiledContract(output_dir, contract_name);
+                if(!compiled) co_return rejected(compiled.error());
                 if(syntax_tree)
                 {
-                    const auto member = [](const nlohmann::json * node, const std::string & key) -> const nlohmann::json *
+                    const auto member = [](nlohmann::json * node, const std::string & key) -> nlohmann::json *
                     {
                         if(!node || !node->is_object()) return nullptr;
                         const auto it = node->find(key);
                         return it == node->end() ? nullptr : &*it;
                     };
                     const auto combined_text = _readFile(output_dir / "combined.json");
-                    const nlohmann::json combined = combined_text
+                    nlohmann::json combined = combined_text
                         ? nlohmann::json::parse(*combined_text, nullptr, false)
                         : nlohmann::json();
-                    const nlohmann::json * unit_ast = member(member(member(&combined, "sources"), unit_name), "AST");
+                    nlohmann::json * unit_ast = member(member(member(&combined, "sources"), unit_name), "AST");
                     if(!unit_ast)
                     {
                         co_return rejected(std::format("solc produced no syntax tree for '{}'", unit_name));
                     }
-                    ast = unit_ast->dump();
+                    compiled->ast = std::move(*unit_ast);
                 }
-
-                const nlohmann::json metadata = nlohmann::json::parse(*metadata_text, nullptr, false);
-                const auto sources_it = metadata.is_object() ? metadata.find("sources") : metadata.end();
-                if(metadata.is_discarded() || sources_it == metadata.end() || !sources_it->is_object())
-                {
-                    co_return rejected(std::format("solc metadata for '{}' lists no sources", contract_name));
-                }
-
-                CompiledContract compiled{
-                    .creation_code = std::move(*creation_code),
-                    .runtime_code = std::move(*runtime_code),
-                    .ast = std::move(ast)};
-                for(const auto & [unit, description] : sources_it->items())
-                {
-                    const auto hash = description.is_object() ? description.find("keccak256") : description.end();
-                    if(hash == description.end() || !hash->is_string())
-                    {
-                        co_return rejected(std::format("solc metadata has no hash for source '{}'", unit));
-                    }
-                    compiled.sources.emplace(unit, hash->get<std::string>());
-                }
-
-                if(!compiled.sources.contains(unit_name))
+                if(!compiled->sources.contains(unit_name))
                 {
                     co_return rejected(std::format(
                         "solc did not record '{}' under its stable source unit name", unit_name));
                 }
 
-                co_return compiled;
+                co_return std::move(*compiled);
             },
             asio::use_awaitable);
+    }
+
+    std::expected<CompiledContract, CompileError> EVM::connectorContract() const
+    {
+        auto compiled = _readCompiledContract(getPTOutPath() / "registry", "ConnectorInstance");
+        if(!compiled) return std::unexpected(CompileError{.kind = CompileError::Kind::FAILED, .message = compiled.error()});
+        return std::move(*compiled);
     }
 
     asio::awaitable<std::expected<chain::Address, chain::DeployError>> EVM::deploy(
@@ -844,6 +905,29 @@ namespace dcn::evm
 
             _registry_address = registry_proxy_address_res.value();
             spdlog::info("Registry proxy address: {}", evmc::hex(_registry_address));
+
+            // The local registry publishes from the start: it imports a chain entity's replica
+            // only when simulation needs one, and that never races a publication.
+            if(!co_await execute(_genesis_address, _registry_address,
+                   chain::constructSelector("openPublishing()"), DEFAULT_GAS_LIMIT, 0))
+            {
+                spdlog::error("Failed to open publishing on the local registry");
+                co_return false;
+            }
+        }
+
+        { // deploy the OriginRegistryView
+            const auto compiled = co_await compileSource(
+                "OriginRegistryView.sol", std::string(ORIGIN_REGISTRY_VIEW_SOURCE), "OriginRegistryView", out_dir / "origin-registry-view");
+            if(!compiled)
+            {
+                spdlog::error("Failed to compile the OriginRegistryView: {}", compiled.error().message);
+                co_return false;
+            }
+            std::istringstream code(evmc::hex(evmc::bytes_view{compiled->creation_code.data(), compiled->creation_code.size()}));
+            const auto view_address = co_await deploy(code, _genesis_address, {}, DEFAULT_GAS_LIMIT, 0);
+            if(!view_address) co_return false;
+            _origin_registry_view_address = *view_address;
         }
 
         { // deploy runner implementation + proxy

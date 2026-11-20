@@ -212,5 +212,5 @@ TEST_F(UnitTest, Condition_ConstructSolidityCode_LocatesTheFunctionBodyAfterTheA
     EXPECT_EQ(generated->code[generated->block_begin], '{');
     EXPECT_EQ(generated->code[generated->block_end - 1], '}');
     const std::string_view check = std::string_view(generated->code).substr(generated->block_begin, generated->body_begin - generated->block_begin);
-    EXPECT_NE(check.find("require(args.length == this.getArgsCount()"), std::string_view::npos);
+    EXPECT_NE(check.find("if(args.length != this.getArgsCount()) revert ArgumentCountMismatch();"), std::string_view::npos);
 }

@@ -7,7 +7,7 @@
 #include <vector>
 #include <sstream>
 
-#include <absl/container/flat_hash_map.h>
+#include "absl_containers.hpp"
 
 namespace dcn::http
 {

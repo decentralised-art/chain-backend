@@ -136,7 +136,7 @@ namespace dcn::pt
         const EntityKind kind,
         const std::string_view name,
         const EntitySolidity & generated,
-        const std::string_view ast_json)
+        const json & ast)
     {
         const auto refuse = [](std::string message)
         {
@@ -169,7 +169,6 @@ namespace dcn::pt
             return refuse("code outside the function body" + at(offset));
         };
 
-        const json ast = json::parse(ast_json, nullptr, false);
         const json * units = ast.is_object() && _text(ast, "nodeType") == "SourceUnit" ? _child(ast, "nodes") : nullptr;
         if(!units || !units->is_array())
         {

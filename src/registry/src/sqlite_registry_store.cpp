@@ -19,6 +19,7 @@
 #include "sqlite/exec.hpp"
 
 #include "sqlite_registry_store.hpp"
+#include "artifact.hpp"
 #include "format_hash.hpp"
 #include "hex.hpp"
 
@@ -305,10 +306,16 @@ namespace dcn::registry
                 "PRIMARY KEY(source_id, owner, name)"
                 ");") &&
             _exec("CREATE INDEX IF NOT EXISTS idx_format_members_format_name ON format_members(format_hash, name);") &&
+            _exec("CREATE INDEX IF NOT EXISTS idx_format_members_source_name ON format_members(source_id, name);") &&
             _exec("CREATE INDEX IF NOT EXISTS idx_scalar_labels_format ON scalar_labels_by_format(format_hash);") &&
             _exec("CREATE INDEX IF NOT EXISTS idx_owned_connectors_owner_name ON owned_connectors(owner, name);") &&
+            _exec("CREATE INDEX IF NOT EXISTS idx_owned_connectors_source_name ON owned_connectors(source_id, name);") &&
             _exec("CREATE INDEX IF NOT EXISTS idx_owned_transformations_owner_name ON owned_transformations(owner, name);") &&
+            _exec("CREATE INDEX IF NOT EXISTS idx_owned_transformations_source_name ON owned_transformations(source_id, name);") &&
             _exec("CREATE INDEX IF NOT EXISTS idx_owned_conditions_owner_name ON owned_conditions(owner, name);") &&
+            _exec("CREATE INDEX IF NOT EXISTS idx_owned_conditions_source_name ON owned_conditions(source_id, name);") &&
+            _exec(
+                "CREATE TABLE IF NOT EXISTS artifacts (content_hash TEXT PRIMARY KEY, bytes BLOB NOT NULL);") &&
             _exec(
                 "CREATE TABLE IF NOT EXISTS runtime_code ("
                 "code_hash TEXT PRIMARY KEY,"
@@ -320,6 +327,28 @@ namespace dcn::registry
                 "entity_address BLOB NOT NULL,"
                 "code BLOB NOT NULL,"
                 "PRIMARY KEY(source_id, entity_address)"
+                ");") &&
+            _exec(
+                "CREATE TABLE IF NOT EXISTS origin_entities ("
+                "source_id TEXT NOT NULL,"
+                "entity_address BLOB NOT NULL,"
+                "kind INTEGER NOT NULL,"
+                "name TEXT NOT NULL,"
+                "origin BLOB NOT NULL,"
+                "protocol_id TEXT NOT NULL,"
+                "protocol_version INTEGER NOT NULL,"
+                "runtime_code_hash TEXT NOT NULL,"
+                "definition TEXT NOT NULL DEFAULT '',"
+                "PRIMARY KEY(source_id, entity_address)"
+                ");") &&
+            _exec(
+                "CREATE TABLE IF NOT EXISTS dependency_pins ("
+                "source_id TEXT NOT NULL,"
+                "connector_address BLOB NOT NULL,"
+                "kind INTEGER NOT NULL,"
+                "name TEXT NOT NULL,"
+                "pinned_address BLOB NOT NULL,"
+                "PRIMARY KEY(source_id, connector_address, kind, name)"
                 ");");
 
         if(!base_schema_ok)
@@ -1017,6 +1046,44 @@ namespace dcn::registry
         }
     }
 
+    bool SQLiteRegistryStore::putArtifact(const std::string & content_hash, const std::string & bytes)
+    {
+        if(pt::artifactContentHash(bytes) != content_hash || !pt::decodeArtifactBundle(bytes)) return false;
+        try
+        {
+            storage::sqlite::Statement stmt(_db, "INSERT OR IGNORE INTO artifacts(content_hash,bytes) VALUES(?1,?2);");
+            sqlite3_bind_text(stmt.get(), 1, content_hash.c_str(), static_cast<int>(content_hash.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_blob(stmt.get(), 2, bytes.data(), toSqliteInt(bytes.size()), SQLITE_TRANSIENT);
+            return stmt.step() == SQLITE_DONE;
+        }
+        catch(const std::exception & error)
+        {
+            spdlog::error("Artifact insert failed: {}", error.what());
+            return false;
+        }
+    }
+
+    std::optional<std::string> SQLiteRegistryStore::getArtifact(const std::string & content_hash) const
+    {
+        try
+        {
+            storage::sqlite::Statement stmt(_db, "SELECT bytes FROM artifacts WHERE content_hash=?1;");
+            sqlite3_bind_text(stmt.get(), 1, content_hash.c_str(), static_cast<int>(content_hash.size()), SQLITE_TRANSIENT);
+            if(stmt.step() != SQLITE_ROW) return std::nullopt;
+            const auto * data = static_cast<const char *>(sqlite3_column_blob(stmt.get(), 0));
+            const int size = sqlite3_column_bytes(stmt.get(), 0);
+            if(!data || size <= 0) return std::nullopt;
+            std::string bytes(data, static_cast<std::size_t>(size));
+            if(pt::artifactContentHash(bytes) != content_hash || !pt::decodeArtifactBundle(bytes)) return std::nullopt;
+            return bytes;
+        }
+        catch(const std::exception & error)
+        {
+            spdlog::error("Artifact read failed: {}", error.what());
+            return std::nullopt;
+        }
+    }
+
     bool SQLiteRegistryStore::putRuntimeCode(const std::string & code_hash, const std::vector<std::uint8_t> & code)
     {
         if(code.empty() || chain::bytes32ToHex(chain::keccakBytes(code.data(), code.size())) != code_hash)
@@ -1149,6 +1216,134 @@ namespace dcn::registry
         {
             spdlog::error("SQLite creation code lookup failed for {}: {}", chain::addressToHex(entity), error.what());
             return false;
+        }
+    }
+
+    bool SQLiteRegistryStore::putOriginEntity(const std::string & source_id, const OriginEntity & entity)
+    {
+        try
+        {
+            storage::sqlite::Statement stmt(
+                _db,
+                "INSERT OR REPLACE INTO origin_entities(source_id, entity_address, kind, name, origin, "
+                "protocol_id, protocol_version, runtime_code_hash, definition) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);");
+            sqlite3_bind_text(stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
+            bindAddress(stmt.get(), 2, entity.address);
+            sqlite3_bind_int(stmt.get(), 3, static_cast<int>(entity.kind));
+            sqlite3_bind_text(stmt.get(), 4, entity.name.c_str(), static_cast<int>(entity.name.size()), SQLITE_TRANSIENT);
+            bindAddress(stmt.get(), 5, entity.origin);
+            sqlite3_bind_text(stmt.get(), 6, entity.protocol_id.c_str(), static_cast<int>(entity.protocol_id.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt.get(), 7, static_cast<sqlite3_int64>(entity.protocol_version));
+            sqlite3_bind_text(stmt.get(), 8, entity.runtime_code_hash.c_str(),
+                static_cast<int>(entity.runtime_code_hash.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt.get(), 9, entity.definition.c_str(), static_cast<int>(entity.definition.size()), SQLITE_TRANSIENT);
+            return stmt.step() == SQLITE_DONE;
+        }
+        catch(const std::exception & error)
+        {
+            spdlog::error("SQLite origin entity insert failed for {}: {}", chain::addressToHex(entity.address), error.what());
+            return false;
+        }
+    }
+
+    std::optional<OriginEntity> SQLiteRegistryStore::getOriginEntity(const std::string & source_id, const chain::Address & address) const
+    {
+        try
+        {
+            storage::sqlite::Statement stmt(
+                _db, "SELECT kind, name, origin, protocol_id, protocol_version, runtime_code_hash, definition "
+                     "FROM origin_entities WHERE source_id=?1 AND entity_address=?2;");
+            sqlite3_bind_text(stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
+            bindAddress(stmt.get(), 2, address);
+            if(stmt.step() != SQLITE_ROW) return std::nullopt;
+
+            const int kind = sqlite3_column_int(stmt.get(), 0);
+            const auto * name = reinterpret_cast<const char *>(sqlite3_column_text(stmt.get(), 1));
+            const auto origin = columnAddress(stmt.get(), 2);
+            const auto * protocol_id = reinterpret_cast<const char *>(sqlite3_column_text(stmt.get(), 3));
+            const sqlite3_int64 protocol_version = sqlite3_column_int64(stmt.get(), 4);
+            const auto * runtime_code_hash = reinterpret_cast<const char *>(sqlite3_column_text(stmt.get(), 5));
+            const auto * definition = reinterpret_cast<const char *>(sqlite3_column_text(stmt.get(), 6));
+            if(kind < 0 || kind > 2 || name == nullptr || !origin || protocol_id == nullptr || protocol_version < 0
+               || runtime_code_hash == nullptr || definition == nullptr)
+            {
+                return std::nullopt;
+            }
+            return OriginEntity{
+                .kind = static_cast<EntityKind>(kind),
+                .name = name,
+                .address = address,
+                .origin = *origin,
+                .protocol_id = protocol_id,
+                .protocol_version = static_cast<std::uint64_t>(protocol_version),
+                .runtime_code_hash = runtime_code_hash,
+                .definition = definition};
+        }
+        catch(const std::exception & error)
+        {
+            spdlog::error("SQLite origin entity read failed for {}: {}", chain::addressToHex(address), error.what());
+            return std::nullopt;
+        }
+    }
+
+    bool SQLiteRegistryStore::putDependencyPins(
+        const std::string & source_id,
+        const chain::Address & connector,
+        const std::vector<pt::DependencyPin> & pins)
+    {
+        try
+        {
+            for(const pt::DependencyPin & pin : pins)
+            {
+                storage::sqlite::Statement stmt(
+                    _db,
+                    "INSERT OR REPLACE INTO dependency_pins(source_id, connector_address, kind, name, pinned_address) "
+                    "VALUES(?1, ?2, ?3, ?4, ?5);");
+                sqlite3_bind_text(stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
+                bindAddress(stmt.get(), 2, connector);
+                sqlite3_bind_int(stmt.get(), 3, static_cast<int>(pin.kind));
+                sqlite3_bind_text(stmt.get(), 4, pin.name.c_str(), static_cast<int>(pin.name.size()), SQLITE_TRANSIENT);
+                bindAddress(stmt.get(), 5, pin.address);
+                if(stmt.step() != SQLITE_DONE) return false;
+            }
+            return true;
+        }
+        catch(const std::exception & error)
+        {
+            spdlog::error("SQLite dependency pin insert failed for {}: {}", chain::addressToHex(connector), error.what());
+            return false;
+        }
+    }
+
+    std::optional<std::vector<pt::DependencyPin>> SQLiteRegistryStore::getDependencyPins(
+        const std::string & source_id,
+        const chain::Address & connector) const
+    {
+        try
+        {
+            storage::sqlite::Statement stmt(
+                _db,
+                "SELECT kind, name, pinned_address FROM dependency_pins WHERE source_id=?1 AND connector_address=?2 "
+                "ORDER BY kind, name;");
+            sqlite3_bind_text(stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
+            bindAddress(stmt.get(), 2, connector);
+            std::vector<pt::DependencyPin> pins;
+            int rc = SQLITE_ROW;
+            while((rc = stmt.step()) == SQLITE_ROW)
+            {
+                const int kind = sqlite3_column_int(stmt.get(), 0);
+                const auto * name = reinterpret_cast<const char *>(sqlite3_column_text(stmt.get(), 1));
+                const auto address = columnAddress(stmt.get(), 2);
+                if(kind < 0 || kind > 2 || name == nullptr || !address) return std::nullopt;
+                pins.push_back(pt::DependencyPin{.kind = static_cast<EntityKind>(kind), .name = name, .address = *address});
+            }
+            if(rc != SQLITE_DONE) return std::nullopt;
+            return pins;
+        }
+        catch(const std::exception & error)
+        {
+            spdlog::error("SQLite dependency pin read failed for {}: {}", chain::addressToHex(connector), error.what());
+            return std::nullopt;
         }
     }
 

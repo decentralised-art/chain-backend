@@ -1,6 +1,7 @@
 #include "unit-tests.hpp"
 
 #include <algorithm>
+#include <filesystem>
 
 #include "artifact.hpp"
 #include "chain.hpp"
@@ -47,13 +48,44 @@ TEST(ArtifactBundle, CanonicalBytesGiveAStableContentHash)
     EXPECT_NE(pt::artifactContentHash(*other), pt::artifactContentHash(*first));
 }
 
+TEST(ArtifactBundle, DecodesOnlyBoundedCanonicalBytes)
+{
+    const auto encoded = pt::encodeArtifactBundle(makeBundle());
+    ASSERT_TRUE(encoded);
+    const auto decoded = pt::decodeArtifactBundle(*encoded);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->name, "Scale");
+    EXPECT_FALSE(pt::decodeArtifactBundle(*encoded + "\n"));
+    EXPECT_FALSE(pt::decodeArtifactBundle("{}"));
+    EXPECT_FALSE(pt::decodeArtifactBundle(std::string(pt::MAX_ARTIFACT_BYTES+1,' ')));
+}
+
+TEST(ArtifactBundle, StoreChecksHashAndRetainsBytesAcrossReopen)
+{
+    const auto encoded = pt::encodeArtifactBundle(makeBundle());
+    ASSERT_TRUE(encoded);
+    const auto hash = pt::artifactContentHash(*encoded);
+    const auto path = std::filesystem::path(DECENTRALISED_ART_TEST_BINARY_DIR) / "tests" / "artifact-retention.sqlite";
+    {
+        registry::SQLiteRegistryStore store(path.string());
+        EXPECT_FALSE(store.putArtifact(chain::bytes32ToHex(evmc::bytes32{}),*encoded));
+        EXPECT_FALSE(store.putArtifact(pt::artifactContentHash("{}"),"{}"));
+        ASSERT_TRUE(store.putArtifact(hash,*encoded));
+        EXPECT_TRUE(store.putArtifact(hash,*encoded));
+    }
+    registry::SQLiteRegistryStore reopened(path.string());
+    EXPECT_EQ(reopened.getArtifact(hash),std::optional(*encoded));
+}
+
 TEST(ArtifactBundle, CanonicalizesImportAndDependencyOrder)
 {
     auto first_bundle = makeBundle();
     first_bundle.imports = {"z.sol", "a.sol", "a.sol"};
     first_bundle.dependencies = {
-        {.kind = pt::EntityKind::TRANSFORMATION, .name = "Z", .content_hash = first_bundle.runtime_code_hash},
-        {.kind = pt::EntityKind::CONDITION, .name = "A", .content_hash = first_bundle.creation_code_hash}};
+        {.kind = pt::EntityKind::TRANSFORMATION, .name = "Z", .content_hash = first_bundle.runtime_code_hash,
+            .execution_hash = first_bundle.runtime_code_hash},
+        {.kind = pt::EntityKind::CONDITION, .name = "A", .content_hash = first_bundle.creation_code_hash,
+            .execution_hash = first_bundle.runtime_code_hash}};
     auto second_bundle = first_bundle;
     std::ranges::reverse(second_bundle.dependencies);
 

@@ -847,7 +847,8 @@ namespace dcn::registry
         EntitySource source,
         chain::Address address,
         ConnectorRecord record,
-        std::optional<evmc::bytes32> expected_format_hash)
+        std::optional<evmc::bytes32> expected_format_hash,
+        std::optional<absl::flat_hash_map<std::string, Connector>> pinned_connectors)
     {
         const Connector & connector = record.connector();
         const std::string connector_name = connector.name();
@@ -865,12 +866,12 @@ namespace dcn::registry
             co_return false;
         }
 
-        if(!validateConnectorTransformations(connector, *_store))
+        if(!pinned_connectors && !validateConnectorTransformations(connector, *_store))
         {
             co_return false;
         }
 
-        if(!validateConnectorCondition(connector, *_store))
+        if(!pinned_connectors && !validateConnectorCondition(connector, *_store))
         {
             co_return false;
         }
@@ -878,6 +879,7 @@ namespace dcn::registry
         ConnectorGraphContext graph_context{
             .pending_connector = connector,
             .store = *_store,
+            .staged_connectors = pinned_connectors ? &*pinned_connectors : nullptr,
             .connector_cache = {},
         };
 
@@ -1803,6 +1805,18 @@ namespace dcn::registry
         co_return changed;
     }
 
+    asio::awaitable<bool> Registry::putArtifact(std::string content_hash, std::string bytes)
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _store->putArtifact(content_hash, bytes);
+    }
+
+    asio::awaitable<std::optional<std::string>> Registry::getArtifact(std::string content_hash) const
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _store->getArtifact(content_hash);
+    }
+
     asio::awaitable<bool> Registry::putRuntimeCode(std::string code_hash, std::vector<std::uint8_t> code)
     {
         co_await async::ensureOnStrand(_strand);
@@ -1851,6 +1865,32 @@ namespace dcn::registry
     {
         co_await async::ensureOnStrand(_strand);
         co_return _store->hasChainCreationCode(source_id, entity);
+    }
+
+    asio::awaitable<bool> Registry::putOriginEntity(std::string source_id, OriginEntity entity)
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _store->putOriginEntity(source_id, entity);
+    }
+
+    asio::awaitable<std::optional<OriginEntity>> Registry::getOriginEntity(std::string source_id, chain::Address address) const
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _store->getOriginEntity(source_id, address);
+    }
+
+    asio::awaitable<bool> Registry::putDependencyPins(std::string source_id, chain::Address connector, std::vector<pt::DependencyPin> pins)
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _store->putDependencyPins(source_id, connector, pins);
+    }
+
+    asio::awaitable<std::optional<std::vector<pt::DependencyPin>>> Registry::getDependencyPins(
+        std::string source_id,
+        chain::Address connector) const
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _store->getDependencyPins(source_id, connector);
     }
 
     asio::awaitable<bool> Registry::hasRuntimeCode(std::string code_hash) const

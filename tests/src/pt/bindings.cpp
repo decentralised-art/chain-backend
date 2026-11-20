@@ -782,7 +782,7 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsSameCompactedSlotIdOnDifferentDimensi
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(parent)));
 }
 
-TEST_F(UnitTest, PT_Bindings_CodegenSortsBindingSlotIdsNumerically)
+TEST_F(UnitTest, PT_Bindings_DefinitionSortsBindingSlotIdsNumerically)
 {
     ConnectorRecord record = makeConnectorRecord("CODEGEN_SORT", "0xabc123");
     addDimension(record, "ROOT_CHILD", {
@@ -793,17 +793,21 @@ TEST_F(UnitTest, PT_Bindings_CodegenSortsBindingSlotIdsNumerically)
 
     auto solidity_result = constructConnectorSolidityCode(record.connector());
     ASSERT_TRUE(solidity_result.has_value());
-    const std::string & solidity = *solidity_result;
-
-    const std::size_t slot_1 = solidity.find("bindingSlotIds[0] = uint32(1);");
-    const std::size_t slot_2 = solidity.find("bindingSlotIds[1] = uint32(2);");
-    const std::size_t slot_10 = solidity.find("bindingSlotIds[2] = uint32(10);");
-
-    ASSERT_NE(slot_1, std::string::npos);
-    ASSERT_NE(slot_2, std::string::npos);
-    ASSERT_NE(slot_10, std::string::npos);
-    EXPECT_LT(slot_1, slot_2);
-    EXPECT_LT(slot_2, slot_10);
+    std::vector<pt::ArtifactDependency> dependencies;
+    for(const auto & name : {"ROOT_CHILD", "ZETA", "BETA", "ALPHA"})
+        dependencies.push_back({.kind = pt::EntityKind::CONNECTOR, .name = name,
+            .content_hash = chain::bytes32ToHex(chain::keccakString(name)),
+            .execution_hash = chain::bytes32ToHex(chain::keccakString(name))});
+    dependencies.push_back({.kind = pt::EntityKind::TRANSFORMATION, .name = kIdentityTransformationName,
+        .content_hash = chain::bytes32ToHex(chain::keccakString(kIdentityTransformationName)),
+        .execution_hash = chain::bytes32ToHex(chain::keccakString(kIdentityTransformationName))});
+    const auto definition = encodeConnectorDefinition(record.connector(), dependencies);
+    ASSERT_TRUE(definition);
+    const auto offset = chain::readWordAsSizeT(definition->data.data(), definition->data.size(), 5 * 32);
+    ASSERT_TRUE(offset);
+    const auto slots = chain::decodeAbiUint32Array(definition->data.data(), definition->data.size(), *offset);
+    ASSERT_TRUE(slots);
+    EXPECT_EQ(*slots, (std::vector<std::uint32_t>{1, 2, 10}));
 }
 
 TEST_F(UnitTest, PT_Bindings_CodegenRejectsBindingsOnScalarDimension)

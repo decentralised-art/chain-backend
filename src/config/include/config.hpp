@@ -51,6 +51,15 @@ namespace dcn::config
         bool upgrade_registry = false;
         bool upgrade_runner = false;
 
+        // Copies the entries of a registry of another PT protocol into the manifest registry after
+        // the contract actions (see publish::importRegistry). A registry deployed in the
+        // same run keeps publishing closed until open_publishing; one deployed without an
+        // import opens it at once.
+        std::string import_registry;   // the registry to import from; empty for none
+        std::int64_t import_from_block = 0;
+        std::optional<std::int64_t> import_snapshot_block = std::nullopt;
+        bool open_publishing = false;
+
         // The deployer key is accepted only from a protected file or an environment
         // secret; a command-line value would be visible in the process table.
         std::filesystem::path deployer_key_file;
@@ -60,7 +69,8 @@ namespace dcn::config
 
         bool hasDeploymentAction() const
         {
-            return deploy_registry || deploy_runner || upgrade_registry || upgrade_runner;
+            return deploy_registry || deploy_runner || upgrade_registry || upgrade_runner
+                || !import_registry.empty() || open_publishing;
         }
     };
 
@@ -70,6 +80,7 @@ namespace dcn::config
         std::filesystem::path logs_path;
         std::filesystem::path resources_path;
         std::filesystem::path storage_path;
+        std::string artifact_source_url;
 
         bool verbose;
 

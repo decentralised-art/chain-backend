@@ -11,9 +11,6 @@ namespace dcn
         constexpr std::uint32_t MAX_PARTICLES_COUNT = 65536;
         constexpr int MAX_DYNAMIC_RUNNING_INSTANCES = 4096;
 
-        // Runner.gen's revert reason for a connector the given registry does not hold.
-        constexpr std::string_view RUNNER_UNKNOWN_CONNECTOR = "cannot find connector";
-
         http::Response makeResponse()
         {
             http::Response response;
@@ -61,14 +58,15 @@ namespace dcn
         {
             if(const auto pt_error = parse::decodeBytes<pt::PTExecuteError>(revert_data))
             {
-                return failure(http::Code::BadRequest, std::format("Execution rejected: {}", pt_error->kind));
+                if(pt_error->kind == pt::PTExecuteError::Kind::CONNECTOR_MISSING)
+                {
+                    return failure(http::Code::NotFound, "Connector not found");
+                }
+                return failure(http::Code::BadRequest, std::format("Execution rejected: {}",
+                    pt_error->message.empty() ? std::format("{}", pt_error->kind) : pt_error->message));
             }
 
             const auto reason = chain::decodeRevertReason(revert_data);
-            if(reason == RUNNER_UNKNOWN_CONNECTOR)
-            {
-                return failure(http::Code::NotFound, "Connector not found");
-            }
             return failure(http::Code::BadRequest, std::format(
                 "Execution rejected: {}", reason.value_or(chain::bytesToHex(revert_data))));
         }

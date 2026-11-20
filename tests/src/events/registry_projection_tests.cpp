@@ -28,6 +28,23 @@ namespace dcn::tests
 
 namespace
 {
+    class ArtifactReplica final : public rpc::IHttpClient
+    {
+    public:
+        std::string bytes;
+        rpc::Endpoint source{.tls=false,.host="replica.invalid",.port="80",.target="/"};
+        asio::awaitable<std::expected<rpc::HttpResponse,rpc::RpcError>> request(
+            std::string_view method,std::string target,std::string body,std::string_view) override
+        {
+            EXPECT_EQ(method,"GET");
+            EXPECT_TRUE(target.starts_with("/artifact/0x"));
+            EXPECT_TRUE(body.empty());
+            co_return rpc::HttpResponse{.status=bytes.empty() ? 404 : 200,.body=bytes};
+        }
+        const rpc::Endpoint & endpoint() const override { return source; }
+        void cancel() override {}
+    };
+
     template<class AwaitableT>
     auto runAw(asio::io_context & io, AwaitableT aw)
     {
@@ -37,11 +54,13 @@ namespace
         return future.get();
     }
 
-    // A transformation publication of `name` by 0x42, its publish call, and the address the
-    // test registry deploys it to.
+    // A transformation a test registry of an origin protocol published for 0x42 under `name`
+    // with nonce 0, its publish call, and the address the registry deployed it to.
     struct ChainPublication
     {
         pt::Publication publication;
+        chain::Address owner = makeAddressFromByte(0x42);
+        std::string runtime_code_hash;
         std::vector<std::uint8_t> creation_code;
         chain::Address entity{};
         std::vector<std::uint8_t> call;
@@ -57,16 +76,75 @@ namespace
         out.creation_code = {0x60, 0x80, 0x60, 0x40, 0x52, code_byte};
         out.publication.kind = pt::EntityKind::TRANSFORMATION;
         out.publication.name = name;
-        out.publication.owner = makeAddressFromByte(0x42);
         out.publication.content_hash = content_hash;
         out.publication.metadata_hash = fake_eth::bytes32OfFill(0xC1);
-        out.publication.creation_code_hash = chain::keccakBytes(out.creation_code);
-        out.publication.runtime_code_hash = runtime_code_hash;
+        out.runtime_code_hash = chain::bytes32ToHex(runtime_code_hash);
         out.entity = pt::predictEntityAddress(
-            evmc::from_hex<chain::Address>(fake_eth::REGISTRY_ADDRESS).value(), out.publication, out.creation_code);
-        out.call = pt::encodePublishTransformationCall(out.creation_code, out.publication, {});
+            evmc::from_hex<chain::Address>(fake_eth::REGISTRY_ADDRESS).value(), out.publication, out.owner, out.creation_code);
+        out.call = fake_eth::encodeOriginPublishTransformationCall(out.creation_code, name, out.owner, content_hash, 0);
         return out;
     }
+}
+
+TEST(RegistryProjection, CompactPublicationRecoversFromReplicaAndRetriesUnavailableOrTamperedArtifacts)
+{
+    using namespace dcn::tests::fake_eth;
+    const auto paths=makeTempEventsPaths("compact_artifact_recovery");
+    asio::io_context io;
+    evm::EVM compiler(io,EVMC_SHANGHAI,DECENTRALISED_ART_TEST_SOLC_PATH,DECENTRALISED_ART_TEST_PT_PATH);
+    io.run();
+    TransformationRecord record;
+    record.set_owner(chain::addressToHex(makeAddressFromByte(0x42)));
+    record.mutable_transformation()->set_name("ReplicaTransform");
+    record.mutable_transformation()->set_sol_src("return x + 1;");
+    const auto prepared=runAw(io,loader::prepareTransformationPublication(compiler,record,paths.root));
+    ASSERT_TRUE(prepared);
+    const auto publication=prepared->publication;
+    const auto registry_address=*evmc::from_hex<chain::Address>(REGISTRY_ADDRESS);
+    const auto entity=pt::predictEntityAddress(registry_address,publication,prepared->owner,prepared->creation_code);
+    auto node=std::make_shared<FakeNode>();
+    node->code=chain::bytesToHex(prepared->runtime_code);
+    node->code_created_at[chain::addressToHex(entity)]=100;
+    const std::string source_id=std::format("eip155:{}:{}",CHAIN_ID,REGISTRY_ADDRESS);
+    events::RawChainLog raw=makeDecodedEvent(100,0,1,0xAA,0xBB,events::EventType::TRANSFORMATION_ADDED).raw;
+    raw.source_id=source_id;
+    raw.address=REGISTRY_ADDRESS;
+    // The event alone proves the creation code rebuilt from the artifact: no transaction is read.
+    raw.topics={pt::eventTopic(pt::ENTITY_PUBLISHED_SIGNATURE),wordOfAddress(chain::addressToHex(prepared->owner)),
+        std::nullopt,std::nullopt};
+    raw.data_hex=chain::bytesToHex(pt::abi::encodeTuple({pt::abi::uintComponent(1),pt::abi::stringComponent(publication.name),
+        pt::abi::addressComponent(entity),pt::abi::bytes32Component(publication.content_hash),
+        pt::abi::bytes32Component(publication.metadata_hash),pt::abi::bytes32Component(chain::keccakBytes(prepared->runtime_code)),
+        pt::abi::bytes32Component(publication.salt)}));
+    events::PTEventDecoder decoder;
+    const auto decoded=decoder.decode(raw);
+    ASSERT_TRUE(decoded);
+    events::SQLiteHotStore store(paths.hot_db);
+    const auto block=makeBlockInfo(100,raw.block_hash,hexBytes(0x91,32),1'700'000'500,1'700'000'501'000);
+    ASSERT_TRUE(awaitIngestBatchForSource(io,store,source_id,{*decoded},{block},101,1'700'000'501'100));
+    ASSERT_TRUE(awaitApplyFinalityForSource(io,store,source_id,200,100,100,1'700'000'502'000));
+    auto replica=std::make_shared<ArtifactReplica>();
+    const auto db=(paths.root/"registry.sqlite").string();
+    {
+        registry::Registry recovered(io,db);
+        registry::RegistryProjector projector(store,recovered,asio::make_strand(io),{},makeClient(node),replica,&compiler);
+        EXPECT_EQ(runAw(io,projector.projectBatch(10,1'700'000'503'000)),0u);
+        EXPECT_FALSE(runAw(io,recovered.hasTransformation(record.transformation().name())));
+        replica->bytes=prepared->artifact_bytes+" ";
+        EXPECT_EQ(runAw(io,projector.projectBatch(10,1'700'000'504'000)),0u);
+        EXPECT_FALSE(runAw(io,recovered.getArtifact(prepared->content_hash)));
+        replica->bytes=prepared->artifact_bytes;
+        EXPECT_EQ(runAw(io,projector.projectBatch(10,1'700'000'505'000)),1u);
+        const auto restored=runAw(io,recovered.getTransformationRecordHandle(record.transformation().name()));
+        ASSERT_TRUE(restored);
+        EXPECT_EQ((**restored).transformation().name(),record.transformation().name());
+        EXPECT_EQ(chain::normalizeHex((**restored).owner()),chain::normalizeHex(record.owner()));
+        EXPECT_TRUE((**restored).transformation().sol_src().empty());
+        EXPECT_EQ(runAw(io,recovered.getArtifact(prepared->content_hash)),std::optional(prepared->artifact_bytes));
+        ASSERT_TRUE(runAw(io,recovered.removeEntityVersion(pt::EntityKind::TRANSFORMATION,source_id,record.transformation().name())));
+    }
+    registry::Registry reopened(io,db);
+    EXPECT_EQ(runAw(io,reopened.getArtifact(prepared->content_hash)),std::optional(prepared->artifact_bytes));
 }
 
 // ---------------------------------------------------------------------------
@@ -277,10 +355,12 @@ TEST(RegistryProjection, ChainConnector_BackfillsMissingDependenciesFromRegistry
     const std::string source_id = std::format("eip155:{}:{}", CHAIN_ID, REGISTRY_ADDRESS);
 
     auto node = std::make_shared<FakeNode>();
+    node->contains_entity=true;
+    node->entity_content_hash=wordOfFill(0xAA);
     node->call_override = [](const json & request) -> std::string
     {
         const std::string data = request.at("params").at(0).value("data", "");
-        if(data.starts_with(selectorOf("getEntityMetadataHash(uint8,string)"))) return rpcResult(request, wordOfFill(0xBB));
+        if(data.starts_with(selectorOf("metadataHash()"))) return rpcResult(request, wordOfFill(0xBB));
         if(data.starts_with(selectorOf("getArgsCount()"))) return rpcResult(request, wordOfUint(2));
         return {};
     };
@@ -426,17 +506,16 @@ TEST(RegistryProjection, ChainTransformation_StoresTheCreationCodeItsTransaction
     const std::vector<std::uint8_t> runtime_code{0x60, 0x00, 0x60, 0x00};
     const std::vector<std::uint8_t> creation_code{0x60, 0x80, 0x60, 0x40, 0x52};
 
+    const chain::Address owner = makeAddressFromByte(0x42);
     pt::Publication publication;
     publication.kind = pt::EntityKind::TRANSFORMATION;
     publication.name = "published_tf";
-    publication.owner = makeAddressFromByte(0x42);
     publication.content_hash = bytes32OfFill(0xC0);
     publication.metadata_hash = bytes32OfFill(0xC1);
-    publication.creation_code_hash = chain::keccakBytes(creation_code);
-    publication.runtime_code_hash = chain::keccakBytes(runtime_code);
     const chain::Address entity = pt::predictEntityAddress(
-        *evmc::from_hex<chain::Address>(REGISTRY_ADDRESS), publication, creation_code);
-    const std::vector<std::uint8_t> publish_call = pt::encodePublishTransformationCall(creation_code, publication, {});
+        *evmc::from_hex<chain::Address>(REGISTRY_ADDRESS), publication, owner, creation_code);
+    const std::vector<std::uint8_t> publish_call =
+        encodeOriginPublishTransformationCall(creation_code, publication.name, owner, publication.content_hash, 0);
 
     // A relay call carrying the publish call as a bytes argument.
     std::vector<std::uint8_t> relay_call = chain::constructSelector("execute(address,bytes)");
@@ -458,12 +537,12 @@ TEST(RegistryProjection, ChainTransformation_StoresTheCreationCodeItsTransaction
         event.raw.source_id = source_id;
         event.raw.address = REGISTRY_ADDRESS;
         event.raw.data_hex = encodeSimpleAddedEventDataV2(
-            makeAddressFromByte(0x41), publication.name, entity, publication.owner, 0);
+            makeAddressFromByte(0x41), publication.name, entity, owner, 0);
         event.name = publication.name;
         event.owner = hexAddress(0x42);
         event.entity_address = chain::addressToHex(entity);
         event.content_hash = chain::bytes32ToHex(publication.content_hash);
-        event.runtime_code_hash = chain::bytes32ToHex(publication.runtime_code_hash);
+        event.runtime_code_hash = chain::bytes32ToHex(chain::keccakBytes(runtime_code));
         if(input) node->addTransaction(event.raw.tx_hash, event.raw.block_hash, *input);
 
         const auto paths = makeTempEventsPaths(label);
@@ -917,12 +996,12 @@ TEST(RegistryProjection, ChainTransformations_ReadTheirSharedPublicationTransact
         event.raw.source_id = source_id;
         event.raw.address = REGISTRY_ADDRESS;
         event.raw.data_hex = encodeSimpleAddedEventDataV2(
-            makeAddressFromByte(0x41), published.publication.name, published.entity, published.publication.owner, 0);
+            makeAddressFromByte(0x41), published.publication.name, published.entity, published.owner, 0);
         event.name = published.publication.name;
         event.owner = hexAddress(0x42);
         event.entity_address = chain::addressToHex(published.entity);
         event.content_hash = chain::bytes32ToHex(published.publication.content_hash);
-        event.runtime_code_hash = chain::bytes32ToHex(published.publication.runtime_code_hash);
+        event.runtime_code_hash = published.runtime_code_hash;
         events_in_tx.push_back(std::move(event));
     }
     std::vector<std::uint8_t> multicall = chain::constructSelector("multicall(bytes,bytes,bytes)");
@@ -1012,10 +1091,12 @@ TEST(RegistryProjection, ChainConnector_RetriesABackfilledCreationCodeAfterATran
     const ChainPublication early = makeChainPublication("early_tf", 0x01, bytes32OfFill(0xAA), bytes32OfFill(0xDD));
     auto node = std::make_shared<FakeNode>();
     node->entity_address = wordOfAddress(chain::addressToHex(early.entity));
+    node->contains_entity=true;
+    node->entity_content_hash=wordOfFill(0xAA);
     node->call_override = [](const json & request) -> std::string
     {
         const std::string data = request.at("params").at(0).value("data", "");
-        if(data.starts_with(selectorOf("getEntityMetadataHash(uint8,string)"))) return rpcResult(request, wordOfFill(0xBB));
+        if(data.starts_with(selectorOf("metadataHash()"))) return rpcResult(request, wordOfFill(0xBB));
         if(data.starts_with(selectorOf("getArgsCount()"))) return rpcResult(request, wordOfUint(2));
         return {};
     };
@@ -1027,7 +1108,9 @@ TEST(RegistryProjection, ChainConnector_RetriesABackfilledCreationCodeAfterATran
         {"topics", json::array({pt::eventTopic(pt::TRANSFORMATION_ADDED_SIGNATURE)})},
         {"data", encodeSimpleAddedEventDataV2(makeAddressFromByte(0x41), "early_tf", early.entity, makeAddressFromByte(0x42), 0)},
         {"transactionHash", hexBytes(0x07, 32)},
-        {"blockHash", hexBytes(0x50, 32)}}});
+        {"blockHash", hexBytes(0x50, 32)},
+        {"blockNumber", chain::toHexQuantity(50)},
+        {"logIndex", "0x0"}}});
     node->addTransaction(hexBytes(0x07, 32), hexBytes(0x50, 32), early.call);
 
     // The publication search reads code by block number; those reads fail while the

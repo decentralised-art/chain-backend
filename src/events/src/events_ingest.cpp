@@ -70,6 +70,47 @@ namespace dcn::events
         const std::string topic0 = chain::normalizeHex(topics_hex.front());
         const EventState state = log.removed ? EventState::REMOVED : EventState::OBSERVED;
 
+        const bool published = topic0 == pt::eventTopic(pt::ENTITY_PUBLISHED_SIGNATURE);
+        const bool imported = topic0 == pt::eventTopic(pt::ENTITY_IMPORTED_SIGNATURE);
+        if(published || imported || topic0 == pt::eventTopic(pt::ENTITY_CLEARED_SIGNATURE))
+        {
+            // EntityPublished: owner indexed; kind, name, entity, content, metadata, runtime, salt.
+            // EntityImported: kind, name, entity, owner, origin.
+            // EntityCleared: kind, name, entity, caller, owner.
+            const auto data = evmc::from_hex(log.data_hex);
+            if(!data || topics_hex.size() != (published ? 2u : 1u) || data->size() < (published ? 224u : 160u)) return std::nullopt;
+            const auto kind_id = chain::readUint32Word(data->data(),data->size(),0);
+            const auto name_offset = chain::readWordAsSizeT(data->data(),data->size(),32);
+            const auto entity = chain::readAddressWord(data->data(),data->size(),64);
+            if(!kind_id || *kind_id > 2 || !name_offset || !entity || *entity == chain::Address{}) return std::nullopt;
+            const auto name = chain::decodeAbiString(data->data(),data->size(),*name_offset);
+            if(!name || !pt::isValidEntityName(*name)) return std::nullopt;
+            const auto owner_bytes = published ? evmc::from_hex(topics_hex[1]) : std::optional<evmc::bytes>{};
+            if(published && (!owner_bytes || owner_bytes->size()!=32)) return std::nullopt;
+            const auto owner = published ? chain::readAddressWord(owner_bytes->data(),32,0)
+                : chain::readAddressWord(data->data(),data->size(),imported ? 96 : 128);
+            // A publication's sender is its owner, and an import records no sender of its own.
+            const auto caller = published || imported ? owner : chain::readAddressWord(data->data(),data->size(),96);
+            if(!caller || !owner) return std::nullopt;
+            const auto kind = static_cast<pt::EntityKind>(*kind_id);
+            const EventType type = published || imported
+                ? (kind==pt::EntityKind::CONNECTOR ? EventType::CONNECTOR_ADDED : kind==pt::EntityKind::TRANSFORMATION ? EventType::TRANSFORMATION_ADDED : EventType::CONDITION_ADDED)
+                : (kind==pt::EntityKind::CONNECTOR ? EventType::CONNECTOR_REMOVED : kind==pt::EntityKind::TRANSFORMATION ? EventType::TRANSFORMATION_REMOVED : EventType::CONDITION_REMOVED);
+            DecodedEvent decoded{.raw=log,.event_type=type,.state=state,.name=*name,
+                .caller=chain::addressToHex(*caller),.owner=chain::addressToHex(*owner),.entity_address=chain::addressToHex(*entity)};
+            decoded.entity_kind=kind;
+            if(published)
+            {
+                const auto content=readBytes32(*data,96), metadata=readBytes32(*data,128), runtime=readBytes32(*data,160);
+                if(!content || !metadata || !runtime) return std::nullopt;
+                decoded.content_hash=chain::bytes32ToHex(*content);
+                decoded.metadata_hash=chain::bytes32ToHex(*metadata);
+                decoded.runtime_code_hash=chain::bytes32ToHex(*runtime);
+            }
+            decoded.decoded_json=parse::dumpJsonLossy(json{{"name",decoded.name},{"owner",decoded.owner},{"content_hash",decoded.content_hash}});
+            return decoded;
+        }
+
         if(topic0 == _connector_removed_topic || topic0 == _transformation_removed_topic ||
            topic0 == _condition_removed_topic)
         {

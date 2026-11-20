@@ -222,6 +222,24 @@ namespace dcn
         co_return response;
     }
 
+    asio::awaitable<http::Response> GET_artifact(
+        const http::Request &, std::vector<server::RouteArg> args,
+        server::QueryArgsList, registry::Registry & registry)
+    {
+        if(args.size() != 1)
+            co_return failure(http::Code::BadRequest, "Expected a content hash");
+        const auto parsed = parse::parseRouteArgAs<std::string>(args[0]);
+        if(!parsed) co_return failure(http::Code::BadRequest, "Invalid content hash");
+        const auto & hash = *parsed;
+        if(!evmc::from_hex<evmc::bytes32>(hash))
+            co_return failure(http::Code::BadRequest, "Invalid content hash");
+        const auto bytes = co_await registry.getArtifact(chain::normalizeHex(hash));
+        if(!bytes) co_return failure(http::Code::NotFound, "Artifact not available");
+        auto response = makeResponse();
+        response.setCode(http::Code::OK).setBodyWithContentLength(*bytes);
+        co_return response;
+    }
+
     asio::awaitable<http::Response> POST_publishPrepare(
         const http::Request & request,
         std::vector<server::RouteArg> args,
@@ -229,7 +247,8 @@ namespace dcn
         auth::AuthManager & auth_manager,
         evm::EVM & evm,
         const publish::Publisher * publisher,
-        const config::Config & config)
+        const config::Config & config,
+        registry::Registry & registry)
     {
         auto target = co_await beginPublication(request, args, auth_manager, publisher);
         if(!target) co_return std::move(target.error());
@@ -246,6 +265,10 @@ namespace dcn
 
         auto prepared = co_await rebuild(*target, evm, *publisher, config.storage_path);
         if(!prepared) co_return std::move(prepared.error());
+
+        if(!co_await registry.putArtifact(
+            chain::bytes32ToHex(prepared->publication.content_hash), prepared->artifact_bytes))
+            co_return failure(http::Code::ServiceUnavailable, "Artifact could not be retained");
 
         const std::string kind_name(pt::entityKindName(target->kind));
 
@@ -267,8 +290,8 @@ namespace dcn
 
         const auto transaction = co_await publisher->prepare(publish::PublicationRequest{
             .publication = std::move(prepared->publication),
+            .owner = prepared->owner,
             .creation_code = std::move(prepared->creation_code),
-            .registration = std::move(prepared->registration),
             .dependencies = std::move(prepared->dependencies)},
             relay);
         if(!transaction) co_return publishFailure(transaction.error());
@@ -287,8 +310,7 @@ namespace dcn
             }},
             {"address", transaction->entity_address},
             {"content_hash", transaction->content_hash},
-            {"publication_nonce", transaction->publication_nonce},
-            {"deadline", transaction->deadline}
+            {"salt", transaction->salt}
         };
         if(transaction->signing)
         {

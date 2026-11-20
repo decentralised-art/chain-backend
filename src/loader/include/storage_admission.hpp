@@ -65,7 +65,7 @@ namespace dcn::loader
         // `client` is the key of whoever asked (see server::clientKey), paced like the owner;
         // empty when no client asked. Refusals are STORAGE_BUSY, STORAGE_RATE_LIMITED (both
         // with `retry_after`), INVALID_INPUT, DEFINITION_TOO_LARGE, STORAGE_OWNER_QUOTA and
-        // STORAGE_LIMIT.
+        // STORAGE_LIMIT; UNKNOWN when `root` cannot be inspected.
         std::expected<std::unique_ptr<Lease>, pt::PTDeployError> acquire(
             const std::filesystem::path & root, const std::string & owner, const std::string & client,
             std::uintmax_t definition_bytes,

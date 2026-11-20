@@ -310,14 +310,33 @@ With `--chain-rpc`, the projector also stores, before the entity itself:
 - the runtime code of every chain transformation and condition (`eth_getCode`
   at the event's block, in `runtime_code` by its hash), which `GET` serves;
 - the creation code every chain entity was deployed from (in
-  `chain_creation_code` by source and entity address). It is found in the
-  calldata of the event's transaction: the transaction's own publish call, or
-  the inner call a relay (a multisig, a smart account, a multicall) embeds
-  verbatim. A call counts only when the CREATE2 address its publication fields
-  and creation code yield, deployed by the event's registry, is the entity's
-  address; that binds the code byte for byte to the deployed one, so a decoy
-  call that never executed cannot supply it. A relay that builds the call on
-  chain leaves none to find.
+  `chain_creation_code` by source and entity address). For an `EntityPublished`
+  entity it is rebuilt from the entity's artifact and counts only when the
+  CREATE2 address it yields with the event's owner and salt, deployed by the
+  event's registry, is the entity's address; that binds the code byte for byte
+  to the deployed one, and no transaction is read, so a publication sent
+  through any relay is covered. For an entity another protocol announced it is
+  found in the calldata of its publication transaction, as that protocol encodes
+  its publish calls: the transaction's own publish call, or the inner call a
+  relay (a multisig, a smart account, a multicall) embeds verbatim, proven by
+  its CREATE2 address the same way. A relay that builds the call on chain leaves
+  none to find.
+
+An `EntityImported` row registers an entity a registry of another PT protocol
+deployed (`origin`). That registry's `protocolId()` and `protocolVersion()` select
+its entry in `pt::originProtocols()`, which says how its entities are read: the
+logs it announces publications with, how its publish calls carry creation code,
+its name lookups, and where its connectors keep the transformations their
+constructor resolved. A registry of a protocol not listed there cannot be
+imported from. The projector recovers the entity from the origin registry: its
+publication log, its creation and runtime code and, for a connector, its
+definition and the dependencies it pinned in its constructor (`getComposite`,
+`getBindingComposite`, `getCondition`, and its transformations array). Every
+pinned entity is recovered the same way, whatever its name resolves to today,
+and the connector's format is computed from the pinned definitions. They are
+kept in `origin_entities` and `dependency_pins`, so simulation replays the
+connector against exactly the entities it calls on chain. An import the local
+EVM makes for its own replicas records nothing.
 
 The code a batch needs is read up front, at most 8 transactions at a time, so a
 batch costs a few round trips rather than one per entity. Each transaction is

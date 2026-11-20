@@ -3,16 +3,18 @@
 #include <cstdint>
 #include <map>
 #include <ranges>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include <absl/hash/hash.h>
+#include "absl_containers.hpp"
 
 #include "connector.pb.h"
 
 #include "parser.hpp"
 #include "chain.hpp"
+#include "artifact.hpp"
 
 namespace dcn
 {
@@ -74,6 +76,8 @@ namespace dcn
     }
 
     parse::Result<std::string> constructConnectorSolidityCode(const Connector & connector);
+    parse::Result<pt::abi::Component> encodeConnectorDefinition(
+        const Connector & connector, std::span<const pt::ArtifactDependency> dependencies);
 }
 
 namespace dcn::pt

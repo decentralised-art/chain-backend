@@ -281,31 +281,15 @@ namespace
         }
     }
 
-    std::vector<std::uint8_t> makeSingleStringCallInput(
-        const std::string_view signature,
-        const std::string & value)
-    {
-        std::vector<std::uint8_t> input_data;
-        const auto selector = chain::constructSelector(std::string(signature));
-        input_data.insert(input_data.end(), selector.begin(), selector.end());
-
-        std::vector<std::uint8_t> offset(32, 0);
-        offset[31] = 0x20;
-        input_data.insert(input_data.end(), offset.begin(), offset.end());
-
-        const auto encoded_value = evm::encodeAsArg(value);
-        input_data.insert(input_data.end(), encoded_value.begin(), encoded_value.end());
-
-        return input_data;
-    }
-
     std::optional<bool> containsRegistryEntry(
         asio::io_context & io_context,
         evm::EVM & evm_instance,
-        const std::string_view signature,
+        const pt::EntityKind kind,
         const std::string & name)
     {
-        auto input_data = makeSingleStringCallInput(signature, name);
+        auto input_data=chain::constructSelector("resolve(uint8,string)");
+        const auto key=pt::abi::encodeTuple({pt::abi::uintComponent(static_cast<unsigned>(kind)),pt::abi::stringComponent(name)});
+        input_data.insert(input_data.end(),key.begin(),key.end());
         runAwaitable(io_context, evm_instance.setGas(evm_instance.getRegistryAddress(), evm::DEFAULT_GAS_LIMIT));
 
         const auto exec_result = runAwaitable(
@@ -328,7 +312,7 @@ namespace
             return std::nullopt;
         }
 
-        return output.back() != 0;
+        return chain::readAddressWord(output).value_or(chain::Address{}) != chain::Address{};
     }
 
     std::optional<bool> containsConnector(
@@ -336,7 +320,7 @@ namespace
         evm::EVM & evm_instance,
         const std::string & name)
     {
-        return containsRegistryEntry(io_context, evm_instance, "containsConnector(string)", name);
+        return containsRegistryEntry(io_context, evm_instance, pt::EntityKind::CONNECTOR, name);
     }
 
     std::optional<bool> containsTransformation(
@@ -344,7 +328,7 @@ namespace
         evm::EVM & evm_instance,
         const std::string & name)
     {
-        return containsRegistryEntry(io_context, evm_instance, "containsTransformation(string)", name);
+        return containsRegistryEntry(io_context, evm_instance, pt::EntityKind::TRANSFORMATION, name);
     }
 
     std::optional<bool> containsCondition(
@@ -352,7 +336,7 @@ namespace
         evm::EVM & evm_instance,
         const std::string & name)
     {
-        return containsRegistryEntry(io_context, evm_instance, "containsCondition(string)", name);
+        return containsRegistryEntry(io_context, evm_instance, pt::EntityKind::CONDITION, name);
     }
 
     http::Request makeExecuteRequest(const std::string & connector_name)
@@ -1401,10 +1385,7 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
         publisher_evm, publisher_registry, transformation_record, publisher_storage)).has_value());
     const auto transformation_publication = runAwaitable(io_context, loader::prepareTransformationPublication(
         publisher_evm, transformation_record, publisher_storage));
-    const auto connector_publication = runAwaitable(io_context, loader::prepareConnectorPublication(
-        publisher_evm, connector_record, publisher_storage, makeAddressFromByte(0xAB)));
     ASSERT_TRUE(transformation_publication.has_value());
-    ASSERT_TRUE(connector_publication.has_value());
 
     // What another publisher put on chain: a transformation keeping its bias in a state
     // variable its constructor initializes, which only creation code can reproduce.
@@ -1423,11 +1404,22 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
     ASSERT_TRUE(biased.has_value()) << biased.error().message;
     loader::PreparedPublication biased_publication = *transformation_publication;
     biased_publication.creation_code = biased->creation_code;
+    biased_publication.runtime_code = biased->runtime_code;
     const auto & content_hash = biased_publication.publication.content_hash;
     const auto & metadata_hash = biased_publication.publication.metadata_hash;
     biased_publication.creation_code.insert(biased_publication.creation_code.end(), content_hash.bytes, content_hash.bytes + 32);
     biased_publication.creation_code.insert(biased_publication.creation_code.end(), metadata_hash.bytes, metadata_hash.bytes + 32);
-    biased_publication.publication.runtime_code_hash = chain::keccakBytes(biased->runtime_code);
+    const auto publisher_owner = *evmc::from_hex<chain::Address>(owner_hex);
+    auto clear = chain::constructSelector("clear(uint8,string)");
+    const auto clear_args = pt::abi::encodeTuple({pt::abi::uintComponent(1), pt::abi::stringComponent("BiasedTx")});
+    clear.insert(clear.end(), clear_args.begin(), clear_args.end());
+    ASSERT_TRUE(runAwaitable(io_context, publisher_evm.execute(publisher_owner, publisher_evm.getRegistryAddress(),
+        clear, evm::DEFAULT_GAS_LIMIT, 0)));
+    ASSERT_TRUE(runAwaitable(io_context, publisher_evm.execute(publisher_owner, publisher_evm.getRegistryAddress(),
+        pt::encodePublishCall(biased_publication.creation_code, biased_publication.publication), evm::DEFAULT_GAS_LIMIT, 0)));
+    const auto connector_publication = runAwaitable(io_context, loader::prepareConnectorPublication(
+        publisher_evm, connector_record, publisher_storage, makeAddressFromByte(0xAB)));
+    ASSERT_TRUE(connector_publication.has_value());
 
     config::Config cfg;
     const auto simulate = [&](registry::Registry & registry, evm::EVM & evm, const std::filesystem::path & storage)
@@ -1455,7 +1447,8 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
             .registry_address = "0x00000000000000000000000000000000000000ab",
             .content_hash = chain::bytes32ToHex(prepared.publication.content_hash),
             .metadata_hash = chain::bytes32ToHex(prepared.publication.metadata_hash),
-            .runtime_code_hash = chain::bytes32ToHex(prepared.publication.runtime_code_hash),
+            .runtime_code_hash = chain::bytes32ToHex(
+                chain::keccakBytes(prepared.runtime_code.data(), prepared.runtime_code.size())),
             .block_hash = "0x" + std::string(64, 'c'),
             .log_index = log_index};
     };
@@ -1472,7 +1465,7 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
     // Without creation code an entity's constructor state cannot be reproduced.
     const auto incomplete = simulate(chain_registry, chain_evm, chain_storage);
     EXPECT_EQ(incomplete.getCode(), http::Code::ServiceUnavailable);
-    EXPECT_NE(incomplete.getBody().find("transformation 'BiasedTx' was read from registry state"), std::string::npos)
+    EXPECT_NE(incomplete.getBody().find("transformation 'BiasedTx': its creation code could not be rebuilt and proven"), std::string::npos)
         << incomplete.getBody();
 
     const std::string source_id = chainSource(*connector_publication, 3).source_id;
@@ -1480,6 +1473,11 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
         source_id, transformation_address, biased_publication.creation_code)));
     ASSERT_TRUE(runAwaitable(io_context, chain_registry.putChainCreationCode(
         source_id, connector_address, connector_publication->creation_code)));
+    const auto missing_artifact = simulate(chain_registry, chain_evm, chain_storage);
+    EXPECT_EQ(missing_artifact.getCode(), http::Code::ServiceUnavailable);
+    EXPECT_NE(missing_artifact.getBody().find("connector artifact"), std::string::npos);
+    ASSERT_TRUE(runAwaitable(io_context, chain_registry.putArtifact(
+        connector_publication->content_hash, connector_publication->artifact_bytes)));
     const auto from_chain = simulate(chain_registry, chain_evm, chain_storage);
     ASSERT_EQ(from_chain.getCode(), http::Code::OK) << from_chain.getBody();
     EXPECT_EQ(from_chain.getBody(), local.getBody());

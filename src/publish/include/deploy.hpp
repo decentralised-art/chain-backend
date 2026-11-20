@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include <asio.hpp>
 
@@ -55,5 +57,51 @@ namespace dcn::publish
         PtContract contract,
         const std::filesystem::path & impl_bin,
         DeploymentManifest manifest,
+        DeployConfig config = {});
+
+    /// Opens publish on the manifest's registry (RegistryBase.openPublishing). One-way; the
+    /// signer must own the deployment.
+    asio::awaitable<std::expected<void, std::string>> openPublishing(
+        const rpc::EthClient & client,
+        const Signer & signer,
+        const DeploymentManifest & manifest,
+        DeployConfig config = {});
+
+    struct RegistryImportConfig
+    {
+        chain::Address origin{};                       // the registry to import from
+        std::int64_t from_block = 0;                   // first block scanned for its Added events
+        std::optional<std::int64_t> snapshot_block{};  // the finalized head when unset
+        std::int64_t log_batch_blocks = 10'000;
+        std::size_t batch_size = 100;                  // entities per importEntities transaction
+    };
+
+    struct RegistryImportReport
+    {
+        std::int64_t snapshot_block = 0;
+        std::size_t imported = 0;
+        // Names the manifest's registry already maps to the same entity.
+        std::size_t already_registered = 0;
+        // One line per entity left out, with the reason.
+        std::vector<std::string> excluded{};
+    };
+
+    /// Copies into the manifest's registry (RegistryBase.importEntities) every entry the
+    /// registry `import.origin` of another PT protocol holds at the snapshot block, under the
+    /// same kind, name, address and owner. The origin registry's protocolId() and
+    /// protocolVersion() select how it is read (pt::originProtocols); an origin registry of
+    /// any other protocol is refused. Candidates are the names it announced from
+    /// `import.from_block` on; each is kept only when the origin registry still maps it at the
+    /// snapshot. An entity is left out when it cannot be replayed exactly: its creation code
+    /// cannot be recovered from its publication transaction and proven by its CREATE2 address,
+    /// or, for a connector, one of the entities it pinned in its constructor cannot be,
+    /// transitively. A name the manifest's registry already maps to the same entity is
+    /// skipped, so the action can run again from a later snapshot before publishing opens.
+    /// The signer must own the deployment.
+    asio::awaitable<std::expected<RegistryImportReport, std::string>> importRegistry(
+        const rpc::EthClient & client,
+        const Signer & signer,
+        const DeploymentManifest & manifest,
+        RegistryImportConfig import,
         DeployConfig config = {});
 }

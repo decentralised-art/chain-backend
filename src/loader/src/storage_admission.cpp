@@ -176,6 +176,12 @@ namespace dcn::loader
             _global_refusal = std::move(reason);
             return std::unexpected(pt::PTDeployError{.kind = Kind::STORAGE_LIMIT});
         };
+        // Storage the server cannot inspect is its own fault, not exhausted capacity.
+        const auto fail = [](const std::string_view reason)
+        {
+            spdlog::error("Local entity creation failed: {}", reason);
+            return std::unexpected(pt::PTDeployError{.kind = Kind::UNKNOWN});
+        };
         try
         {
             if(definition_bytes > MAX_LOCAL_DEFINITION_BYTES)
@@ -213,7 +219,7 @@ namespace dcn::loader
 
             if(inventory_root != _root || !_scanned_at || now >= *_scanned_at + limits.rescan)
             {
-                if(const auto scanned = _scan(inventory_root); !scanned) return refuse_all(scanned.error());
+                if(const auto scanned = _scan(inventory_root); !scanned) return fail(scanned.error());
                 _scanned_at = now;
             }
 
@@ -248,7 +254,7 @@ namespace dcn::loader
         }
         catch(const std::exception & error)
         {
-            return refuse_all(std::format("Cannot inspect local storage: {}", error.what()));
+            return fail(std::format("Cannot inspect local storage: {}", error.what()));
         }
     }
 }

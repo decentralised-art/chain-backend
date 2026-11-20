@@ -7,7 +7,7 @@
 
 namespace dcn::utils
 {
-    TemporaryDirectory::TemporaryDirectory(const std::filesystem::path & parent)
+    TemporaryDirectory::TemporaryDirectory(const std::filesystem::path & parent, const std::string_view prefix)
     {
         const auto root = std::filesystem::absolute(parent);
         std::filesystem::create_directories(root);
@@ -15,7 +15,7 @@ namespace dcn::utils
         for(int attempt = 0; attempt < 16; ++attempt)
         {
             // Short, because tools write nested outputs under it and Windows paths stop at 260 characters.
-            const auto candidate = root / std::format("{:08x}", static_cast<std::uint32_t>(random()));
+            const auto candidate = root / std::format("{}{:08x}", prefix, static_cast<std::uint32_t>(random()));
             if(std::filesystem::create_directory(candidate))
             {
                 _path = candidate;

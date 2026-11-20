@@ -10,7 +10,7 @@ namespace dcn::pt
 {
     namespace
     {
-        constexpr int ARTIFACT_SCHEMA_VERSION = 1;
+        constexpr int ARTIFACT_SCHEMA_VERSION = 2;
 
         bool validHash(const std::string & value)
         {
@@ -66,7 +66,7 @@ namespace dcn::pt
 
                 for(const auto & dependency : value.at("dependencies"))
                 {
-                    if(!dependency.is_object() || dependency.size() != 3)
+                    if(!dependency.is_object() || dependency.size() != 4)
                     {
                         return std::unexpected("artifact dependency structure is invalid");
                     }
@@ -75,7 +75,8 @@ namespace dcn::pt
                     bundle.dependencies.push_back(ArtifactDependency{
                         .kind = *dependency_kind,
                         .name = dependency.at("name").get<std::string>(),
-                        .content_hash = dependency.at("content_hash").get<std::string>()});
+                        .content_hash = dependency.at("content_hash").get<std::string>(),
+                        .execution_hash = dependency.at("execution_hash").get<std::string>()});
                 }
 
                 if(!isValidEntityName(bundle.name) || bundle.generated_solidity.empty() || !validHash(bundle.pt_revision)
@@ -96,7 +97,8 @@ namespace dcn::pt
                 }
                 if(std::ranges::any_of(bundle.dependencies, [](const ArtifactDependency & dependency)
                 {
-                    return !isValidEntityName(dependency.name) || !validHash(dependency.content_hash);
+                    return !isValidEntityName(dependency.name) || !validHash(dependency.content_hash)
+                        || !validHash(dependency.execution_hash);
                 }))
                 {
                     return std::unexpected("artifact dependency is invalid");
@@ -141,6 +143,7 @@ namespace dcn::pt
         {
             dependencies.push_back({
                 {"content_hash", dependency.content_hash},
+                {"execution_hash", dependency.execution_hash},
                 {"entity_type", std::string(entityKindName(dependency.kind))},
                 {"name", dependency.name}});
         }
@@ -178,6 +181,62 @@ namespace dcn::pt
         {
             return std::unexpected(std::string("artifact is not valid UTF-8 JSON: ") + error.what());
         }
+    }
+
+    std::expected<ArtifactBundle, std::string> decodeArtifactBundle(const std::string & bytes)
+    {
+        if(bytes.empty() || bytes.size() > MAX_ARTIFACT_BYTES) return std::unexpected("invalid artifact size");
+        const auto value = nlohmann::json::parse(bytes, nullptr, false);
+        if(value.is_discarded()) return std::unexpected("invalid artifact JSON");
+        auto bundle = parseBundleJson(value);
+        if(!bundle) return std::unexpected(bundle.error());
+        const auto canonical = encodeArtifactBundle(*bundle);
+        if(!canonical || *canonical != bytes) return std::unexpected("artifact is not canonical");
+        return bundle;
+    }
+
+    std::vector<std::string> artifactImports(const std::string_view source)
+    {
+        constexpr std::string_view keyword = "import";
+        constexpr std::string_view whitespace = " \t\n\v\f\r";
+        constexpr std::string_view quotes = "\"'";
+        constexpr auto npos = std::string_view::npos;
+
+        std::vector<std::string> imports;
+        for(std::size_t pos = source.find(keyword); pos != npos; pos = source.find(keyword, pos))
+        {
+            pos += keyword.size();
+            const std::size_t open = source.find_first_not_of(whitespace, pos);
+            if(open == pos || open == npos || quotes.find(source[open]) == npos) continue;
+
+            const std::size_t close = source.find_first_of(quotes, open + 1);
+            if(close == npos || close == open + 1) continue;
+
+            const std::size_t semicolon = source.find_first_not_of(whitespace, close + 1);
+            if(semicolon == npos || source[semicolon] != ';') continue;
+
+            imports.emplace_back(source.substr(open + 1, close - open - 1));
+            pos = semicolon + 1;
+        }
+        std::ranges::sort(imports);
+        imports.erase(std::ranges::unique(imports).begin(), imports.end());
+        return imports;
+    }
+
+    std::string artifactSourcesRevision(
+        const std::map<std::string, std::string> & sources,
+        const std::string & own_unit)
+    {
+        std::string preimage;
+        for(const auto & [unit, content_hash] : sources)
+        {
+            if(unit == own_unit) continue;
+            preimage += unit;
+            preimage.push_back('\0');
+            preimage += content_hash;
+            preimage.push_back('\0');
+        }
+        return chain::bytes32ToHex(chain::keccakString(preimage));
     }
 
     std::string artifactContentHash(const std::string & bytes)

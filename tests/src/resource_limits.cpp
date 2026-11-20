@@ -53,6 +53,26 @@ TEST(ResourceLimits, StreamReconnectsImmediatelyAfterRelease)
     }
 }
 
+// In a parent other users share, the directory is a direct child under an unpredictable name,
+// never inside a fixed subdirectory that someone else could have created first.
+TEST(ResourceLimits, TemporaryDirectoryIsAPrefixedChildRemovedWithIt)
+{
+    utils::TemporaryDirectory parent(std::filesystem::temp_directory_path());
+    const std::string_view prefix = "dcn-probe-";
+    std::filesystem::path path;
+    {
+        utils::TemporaryDirectory directory(parent.path(), prefix);
+        path = directory.path();
+        EXPECT_TRUE(std::filesystem::is_directory(path));
+        EXPECT_EQ(path.parent_path(), parent.path());
+        EXPECT_TRUE(path.filename().string().starts_with(prefix)) << path.string();
+        EXPECT_EQ(path.filename().string().size(), prefix.size() + 8) << path.string();
+        utils::TemporaryDirectory sibling(parent.path(), prefix);
+        EXPECT_NE(sibling.path(), path);
+    }
+    EXPECT_FALSE(std::filesystem::exists(path));
+}
+
 TEST(ResourceLimits, StorageSerializesWritersAndReleasesFailedAdmission)
 {
     utils::TemporaryDirectory root(std::filesystem::temp_directory_path());
@@ -83,6 +103,12 @@ TEST(ResourceLimits, StorageSerializesWritersAndReleasesFailedAdmission)
     EXPECT_EQ(refusal(admission.acquire(root.path(), owner, "", 100, now)), Kind::STORAGE_RATE_LIMITED);
     admission.limits.free_bytes = std::numeric_limits<std::uintmax_t>::max();
     EXPECT_EQ(refusal(admit(owner, 100)), Kind::STORAGE_LIMIT);
+    // Storage the server cannot inspect is its own fault, answered 500, not exhausted capacity.
+    admission.limits.free_bytes = 0;
+    const auto uninspectable = admission.acquire(root.path() / "missing", owner, "", 100, now += 2s);
+    ASSERT_FALSE(uninspectable);
+    EXPECT_EQ(uninspectable.error().kind, Kind::UNKNOWN);
+    EXPECT_TRUE(admit(owner, 100));
 }
 
 // An owner waits after its creation at least as long as it held the slot, so back-to-back

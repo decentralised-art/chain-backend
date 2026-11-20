@@ -7,6 +7,8 @@
 #include <string>
 #include <string_view>
 
+#include <nlohmann/json.hpp>
+
 #include "entity.hpp"
 #include "error.hpp"
 
@@ -41,7 +43,7 @@ namespace dcn::pt
     /// checkEntityBodyText.
     std::optional<std::string> checkEntityInput(std::uint32_t args_count, std::string_view body);
 
-    /// Checks solc's compact AST of `generated` against the template it was generated from:
+    /// Checks solc's compact syntax tree of `generated` against the template it was generated from:
     /// the template's pragma, import and contract, the contract's template bases and only its
     /// constructor and designated function, whose body block spans exactly the template's
     /// braces. The user-written body is then the only user code, inside a view function.
@@ -54,5 +56,5 @@ namespace dcn::pt
         EntityKind kind,
         std::string_view name,
         const EntitySolidity & generated,
-        std::string_view ast_json);
+        const nlohmann::json & ast);
 }

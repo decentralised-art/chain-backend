@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-#include <absl/container/flat_hash_set.h>
+#include "absl_containers.hpp"
 #include <spdlog/spdlog.h>
 #include <secp256k1.h>
 #include <secp256k1_recovery.h>

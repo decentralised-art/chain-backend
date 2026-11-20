@@ -6,6 +6,7 @@
 #include "logging.hpp"
 #include "storage_admission.hpp"
 #include <array>
+#include <cstdlib>
 #include <exception>
 #include <sstream>
 #include <string_view>
@@ -183,6 +184,15 @@ static void _configureLogger(const std::filesystem::path& logs_path, const unsig
     // never write or rotate the same file, while a restart appends to its own.
     spdlog::set_default_logger(dcn::utils::createLogger(logs_path / std::format("DCNServer-{}.log", port), verbose));
     spdlog::flush_every(std::chrono::seconds(3));
+
+    // A process ended through std::terminate still writes the lines that led up to it; the
+    // previous handler then reports the cause and aborts as before.
+    static std::terminate_handler previous_terminate = nullptr;
+    previous_terminate = std::set_terminate([] {
+        spdlog::default_logger_raw()->flush();
+        if(previous_terminate) previous_terminate();
+        std::abort();
+    });
 }
 
 static std::vector<int> _configureShutdownSignals()
@@ -509,6 +519,31 @@ static asio::awaitable<std::expected<void, std::string>> _runDeploymentActions(
             publish.manifest_path.string(), action.upgrade ? "upgrading" : "deploying", label);
         manifest = std::move(*updated);
     }
+
+    const bool importing = !publish.import_registry.empty();
+    if(importing)
+    {
+        const auto origin = evmc::from_hex<dcn::chain::Address>(publish.import_registry);
+        if(!origin) co_return std::unexpected(std::format("'{}' is not a registry address", publish.import_registry));
+        const auto report = co_await dcn::publish::importRegistry(client, **signer, manifest, dcn::publish::RegistryImportConfig{
+            .origin = *origin,
+            .from_block = publish.import_from_block,
+            .snapshot_block = publish.import_snapshot_block,
+            .log_batch_blocks = static_cast<std::int64_t>(cfg.chain_ingestion.block_batch_size)}, limits);
+        if(!report) co_return std::unexpected(std::format("importing {} failed: {}", publish.import_registry, report.error()));
+        for(const std::string & excluded : report->excluded) spdlog::warn("Not imported: {}", excluded);
+        spdlog::info("Imported {} entities of {} at block {} ({} already registered, {} left out); "
+            "publishing opens with --publish-open-publishing",
+            report->imported, publish.import_registry, report->snapshot_block, report->already_registered, report->excluded.size());
+    }
+
+    // A registry deployed without an import publishes at once; with one, publishing opens
+    // only when the operator asks for it after the last import pass.
+    if(publish.open_publishing || (publish.deploy_registry && !importing))
+    {
+        const auto opened = co_await dcn::publish::openPublishing(client, **signer, manifest, limits);
+        if(!opened) co_return std::unexpected(opened.error());
+    }
     co_return std::expected<void, std::string>{};
 }
 
@@ -658,6 +693,7 @@ int main(int argc, char* argv[])
     arg_parser.addArg<bool>("--chain-local-source", "Use in-process EVM as chain event source (no RPC)");
     arg_parser.addArg<unsigned int>("--execute-max-gas", "Gas cap of the runner eth_call POST /execute makes for chain connectors");
     arg_parser.addArg<std::string>("--execute-block-tag", "Block POST /execute reads chain state at: safe (default), finalized or latest");
+    arg_parser.addArg<std::string>("--artifact-source", "Base URL of an independent PT artifact replica");
     arg_parser.addArg<std::filesystem::path>("--registry-db", "SQLite path for registry storage");
     arg_parser.addArg<unsigned int>("--registry-wal-sync-ms", "Interval in milliseconds for periodic SQLite WAL passive checkpoints");
     arg_parser.addArg<std::filesystem::path>("--events-db", "SQLite path for events hot storage");
@@ -679,6 +715,10 @@ int main(int argc, char* argv[])
     arg_parser.addArg<bool>("--publish-upgrade", "Upgrade the manifest registry and runner proxies to new implementations with the deployer key and rewrite the manifest before starting");
     arg_parser.addArg<bool>("--publish-upgrade-registry", "Upgrade the manifest registry proxy to a new implementation with the deployer key and rewrite the manifest before starting");
     arg_parser.addArg<bool>("--publish-upgrade-runner", "Upgrade the manifest runner proxy to a new implementation with the deployer key and rewrite the manifest before starting");
+    arg_parser.addArg<std::string>("--publish-import-registry", "Address of a registry of another PT protocol whose entries are copied into the manifest registry with the deployer key before starting; a registry deployed in the same run keeps publishing closed");
+    arg_parser.addArg<unsigned int>("--publish-import-from-block", "First block scanned for the imported registry's publication announcements (default 0)");
+    arg_parser.addArg<unsigned int>("--publish-import-snapshot-block", "Block whose imported registry state is copied (default: the finalized head)");
+    arg_parser.addArg<bool>("--publish-open-publishing", "Open publishing on the manifest registry with the deployer key before starting");
     arg_parser.addArg<std::filesystem::path>("--deployer-key-file", "File holding the deployer private key in hex");
     arg_parser.addArg<std::string>("--deployer-key-env", "Environment variable holding the deployer private key (unset by default)");
     arg_parser.addArg<unsigned int>("--deployer-max-gas", "Maximum gas the deployer signs for one transaction");
@@ -843,6 +883,7 @@ int main(int argc, char* argv[])
 
     cfg.execute.max_gas = arg_parser.getArg<unsigned int>("--execute-max-gas").value_or(100'000'000);
     cfg.execute.block_tag = arg_parser.getArg<std::string>("--execute-block-tag").value_or(std::string(dcn::rpc::BLOCK_TAG_SAFE));
+    cfg.artifact_source_url = arg_parser.getArg<std::string>("--artifact-source").value_or("");
     if(cfg.execute.block_tag != dcn::rpc::BLOCK_TAG_SAFE
        && cfg.execute.block_tag != dcn::rpc::BLOCK_TAG_FINALIZED
        && cfg.execute.block_tag != dcn::rpc::BLOCK_TAG_LATEST)
@@ -866,6 +907,13 @@ int main(int argc, char* argv[])
         spdlog::error("A contract cannot be both deployed and upgraded in one run");
         return 1;
     }
+    cfg.publish.import_registry = arg_parser.getArg<std::string>("--publish-import-registry").value_or("");
+    cfg.publish.import_from_block = arg_parser.getArg<unsigned int>("--publish-import-from-block").value_or(0);
+    if(const auto snapshot = arg_parser.getArg<unsigned int>("--publish-import-snapshot-block"))
+    {
+        cfg.publish.import_snapshot_block = *snapshot;
+    }
+    cfg.publish.open_publishing = arg_parser.getArg<bool>("--publish-open-publishing").value_or(false);
     cfg.publish.deployer_key_file = arg_parser.getArg<std::filesystem::path>("--deployer-key-file").value_or("");
     cfg.publish.deployer_key_env = arg_parser.getArg<std::string>("--deployer-key-env").value_or(cfg.publish.deployer_key_env);
     cfg.publish.deployer_max_gas = arg_parser.getArg<unsigned int>("--deployer-max-gas").value_or(12'000'000);
@@ -1239,7 +1287,8 @@ int main(int argc, char* argv[])
     // rather than a 404 that looks like a wrong URL.
     server.addRoute({dcn::http::Method::OPTIONS, "/publish/<string>/prepare"}, dcn::OPTIONS_publish);
     server.addRoute({dcn::http::Method::POST, "/publish/<string>/prepare"},
-        dcn::POST_publishPrepare, std::ref(auth_manager), std::ref(evm), publisher_ptr, std::cref(cfg));
+        dcn::POST_publishPrepare, std::ref(auth_manager), std::ref(evm), publisher_ptr, std::cref(cfg), std::ref(registry));
+    server.addRoute({dcn::http::Method::GET, "/artifact/<string>"}, dcn::GET_artifact, std::ref(registry));
     server.addRoute({dcn::http::Method::OPTIONS, "/publish/<string>/send"}, dcn::OPTIONS_publish);
     server.addRoute({dcn::http::Method::POST, "/publish/<string>/send"},
         dcn::POST_publishSend, std::ref(auth_manager), publisher_ptr);
@@ -1267,12 +1316,20 @@ int main(int argc, char* argv[])
     };
     events_runtime.addProjector(std::make_unique<dcn::feed::FeedProjector>(
         events_runtime.projectionStore(), feed_runtime.feed(), events_runtime.writeStrand(), projector_retry));
+    std::shared_ptr<dcn::rpc::IHttpClient> artifact_client;
+    if(!cfg.artifact_source_url.empty())
+    {
+        const auto endpoint = dcn::rpc::parseEndpoint(cfg.artifact_source_url);
+        if(!endpoint) { spdlog::error("Invalid artifact source URL"); return 1; }
+        artifact_client = dcn::rpc::makeHttpClient(io_context, *endpoint,
+            {.max_response_bytes = dcn::pt::MAX_ARTIFACT_BYTES});
+    }
     events_runtime.addProjector(std::make_unique<dcn::registry::RegistryProjector>(
         events_runtime.projectionStore(),
         registry,
         events_runtime.writeStrand(),
         projector_retry,
-        chain_access ? chain_access->client : nullptr));
+        chain_access ? chain_access->client : nullptr, artifact_client, &evm));
 
     events_runtime.start();
     feed_runtime.start();

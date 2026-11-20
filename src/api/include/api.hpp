@@ -537,7 +537,12 @@ namespace dcn
         auth::AuthManager & auth_manager,
         evm::EVM & evm,
         const publish::Publisher * publisher,
-        const config::Config & config);
+        const config::Config & config,
+        registry::Registry & registry);
+
+    asio::awaitable<http::Response> GET_artifact(
+        const http::Request & request, std::vector<server::RouteArg> args,
+        server::QueryArgsList query_args, registry::Registry & registry);
 
     /**
      * @brief Handles POST /publish/<kind>/send: broadcasts a publication the owner signed offline.

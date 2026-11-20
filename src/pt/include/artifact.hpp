@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -19,11 +21,12 @@ namespace dcn::pt
         EntityKind kind = EntityKind::CONNECTOR;
         std::string name;
         std::string content_hash;
+        // Connector definition plus evaluator identity, or primitive runtime code hash.
+        std::string execution_hash;
     };
 
     /// The canonical description of an entity this server publishes. Its keccak256 is the
-    /// publication's content hash, the commitment the PT protocol requires; the bundle
-    /// itself is never stored or served.
+    /// publication's content hash. Exact canonical bytes are retained for retrieval.
     struct ArtifactBundle
     {
         EntityKind kind = EntityKind::CONNECTOR;
@@ -47,5 +50,8 @@ namespace dcn::pt
 
     /// Canonical bytes of a valid bundle; an error for an invalid or oversized one.
     std::expected<std::string, std::string> encodeArtifactBundle(const ArtifactBundle & bundle);
+    std::expected<ArtifactBundle, std::string> decodeArtifactBundle(const std::string & bytes);
     std::string artifactContentHash(const std::string & bytes);
+    std::string artifactSourcesRevision(const std::map<std::string,std::string> & sources, const std::string & own_unit);
+    std::vector<std::string> artifactImports(std::string_view source);
 }

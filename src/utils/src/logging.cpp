@@ -18,7 +18,8 @@ namespace dcn::utils
         auto logger = std::make_shared<spdlog::logger>("server", output);
         logger->set_pattern("[%Y-%m-%d %H:%M:%S] [%l] %v");
         logger->set_level(verbose ? spdlog::level::debug : spdlog::level::info);
-        logger->flush_on(spdlog::level::err);
+        // Info and below reach the file within the caller's flush interval; warnings at once.
+        logger->flush_on(spdlog::level::warn);
         return logger;
     }
 }

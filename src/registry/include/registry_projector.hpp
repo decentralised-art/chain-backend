@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -16,6 +17,8 @@
 #include "sqlite_hot_store.hpp"
 #include "registry.hpp"
 #include "eth_client.hpp"
+#include "http_transport.hpp"
+namespace dcn::evm { class EVM; }
 
 namespace dcn::registry
 {
@@ -57,11 +60,19 @@ namespace dcn::registry
      * registry already holds that code; a read failure retries the row.
      *
      * Creation code: with a chain client, the creation code every chain entity was deployed
-     * from is read from the publish call in its event's transaction (the transaction's own
-     * calldata, or the inner call a relay embeds) and stored by source and entity address,
-     * so simulation can run its constructor. A transaction that cannot be read retries the
-     * row; one whose calldata carries no publish call stores none. A back-filled dependency's
-     * publication is located on chain; when it cannot be, it is kept without creation code.
+     * from is stored by source and entity address, so simulation can run its constructor.
+     * An EntityPublished entity's creation code is rebuilt from its artifact and proven by
+     * its CREATE2 address with the event's sender and salt; no transaction is read. An
+     * entity another protocol announced has it read from the publish call in its publication
+     * transaction (the transaction's own calldata, or the inner call a relay embeds), as that
+     * protocol encodes it (pt::OriginProtocol), and proven the same way; a transaction that
+     * cannot be read retries the row, and one whose calldata carries no publish call stores none.
+     *
+     * Imports: an EntityImported row registers an entity a registry of another protocol
+     * deployed. That registry's protocol (pt::originProtocols) tells how its code, its
+     * definition and, for a connector, the dependencies it pinned in its constructor are
+     * recovered from it, every pinned entity included, so simulation replays it against
+     * exactly the entities it calls on chain.
      *
      * The code a batch needs is fetched up front with bounded concurrency, so a batch costs
      * a few round trips rather than one per entity, while rows still materialize in order.
@@ -74,7 +85,9 @@ namespace dcn::registry
                 Registry & registry,
                 const asio::strand<asio::io_context::executor_type> & write_strand,
                 events::ProjectorRetryConfig retry = {},
-                std::shared_ptr<const rpc::EthClient> chain = nullptr);
+                std::shared_ptr<const rpc::EthClient> chain = nullptr,
+                std::shared_ptr<rpc::IHttpClient> artifacts = nullptr,
+                evm::EVM * compiler = nullptr);
 
             std::string_view id() const override;
 
@@ -88,6 +101,32 @@ namespace dcn::registry
             //                 later passes and dead-letters it after
             //                 _retry.max_attempts consecutive failures.
             asio::awaitable<bool> _materializeOne(const events::ChangeRecord & row);
+            asio::awaitable<bool> _hydratePublication(const events::ChangeRecord & row, unsigned depth = 0);
+            // Materializes an EntityImported row: identifies the protocol of the registry the
+            // entity came from, records the entity (_recordOriginEntity), then stores its registry
+            // version under the import's name and owner. A local import is the simulation's
+            // replica of a chain entity and records nothing.
+            asio::awaitable<bool> _materializeImport(const events::ChangeRecord & row);
+            // Records the entity at `entity`, deployed by the registry `origin` of `protocol`,
+            // unless it is recorded: its runtime code; the creation code its publication
+            // transaction carried, proven by its CREATE2 address (recorded without it when the
+            // transaction carries none); and for a connector its definition and pins, each
+            // pinned entity recorded first. False on a failure worth retrying.
+            asio::awaitable<bool> _recordOriginEntity(
+                const std::string & source_id,
+                const pt::OriginProtocol & protocol,
+                const chain::Address & origin,
+                EntityKind kind,
+                const std::string & name,
+                const chain::Address & entity,
+                std::int64_t block,
+                unsigned depth = 0);
+            // The definitions, by name, of the connectors the origin connector at `connector`
+            // pinned, directly or through a pinned composite. nullopt when they cannot be read,
+            // or when two of them share a name.
+            asio::awaitable<std::optional<absl::flat_hash_map<std::string, Connector>>> _pinnedConnectors(
+                const std::string & source_id,
+                const chain::Address & connector);
 
             // Retries dead-lettered rows (throttled by _retry.sweep_interval_ms)
             // and clears their bit on success. Returns the number of rows resolved.
@@ -126,6 +165,8 @@ namespace dcn::registry
                 std::string tx_hash{};
                 std::string runtime_code_hash{};   // empty when the runtime code is not needed
                 bool creation_code = false;
+                // The protocol whose publish calls carry the creation code.
+                const pt::OriginProtocol * protocol = nullptr;
             };
 
             // What reads could not complete, by code hash and by entity address.
@@ -169,6 +210,8 @@ namespace dcn::registry
             // ponytail: one client serves every chain source; key it by source_id when a
             // second RPC source is added.
             std::shared_ptr<const rpc::EthClient> _chain;
+            std::shared_ptr<rpc::IHttpClient> _artifacts;
+            evm::EVM * _compiler;
             std::int64_t _cursor{0};
 
             // Consecutive-failure tracking for the row currently at the cursor head.
@@ -179,5 +222,7 @@ namespace dcn::registry
 
             // What the current batch's prefetch could not read.
             ChainCodeMisses _misses;
+            // The protocol of every origin registry an import named, by its address.
+            std::map<std::string, const pt::OriginProtocol *> _origin_protocols;
     };
 }

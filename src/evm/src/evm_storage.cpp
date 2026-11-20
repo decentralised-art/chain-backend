@@ -407,6 +407,15 @@ namespace dcn::evm
                 new_address = derive_create2_address(actual_sender, patched_msg.create2_salt, init_code);
             }
 
+            // As on chain (EIP-684), an address that already holds code cannot be created again.
+            // ponytail: only code is checked; a codeless account with a nonce or storage is
+            // created over, which no local deployment produces.
+            if (get_code_size(new_address) != 0)
+            {
+                spdlog::debug(std::format("call: create from {} collides with the code at {}", actual_sender, new_address));
+                return evmc::Result{EVMC_FAILURE};
+            }
+
             add_account(new_address);
             set_balance(new_address, DEFAULT_GAS_LIMIT);
 

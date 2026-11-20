@@ -7,8 +7,7 @@
 #include <string>
 #include <vector>
 
-#include <absl/container/flat_hash_map.h>
-#include <absl/container/flat_hash_set.h>
+#include "absl_containers.hpp"
 #include <spdlog/spdlog.h>
 
 #include "async.hpp"
@@ -59,11 +58,16 @@ namespace dcn::registry
             // never carried.
             asio::awaitable<bool> addConnector(chain::Address address, ConnectorRecord connector,
                 std::optional<evmc::bytes32> expected_format_hash = std::nullopt);
+            // `pinned_connectors` is given for a connector imported from another protocol: by name, the
+            // definitions of the connectors it pinned, directly or through a pinned composite.
+            // Its graph resolves through them instead of the current versions of those names,
+            // and its transformations and condition, proven by its pins, need no current version.
             asio::awaitable<bool> addConnectorVersion(
                 EntitySource source,
                 chain::Address address,
                 ConnectorRecord connector,
-                std::optional<evmc::bytes32> expected_format_hash = std::nullopt);
+                std::optional<evmc::bytes32> expected_format_hash = std::nullopt,
+                std::optional<absl::flat_hash_map<std::string, Connector>> pinned_connectors = std::nullopt);
             asio::awaitable<bool> addConnectorsBatch(
                 std::vector<std::pair<chain::Address, ConnectorRecord>> connectors,
                 bool all_or_nothing = true);
@@ -131,6 +135,8 @@ namespace dcn::registry
 
             // Runtime code never changes under its hash, so reads are served from memory once
             // the code has been read or stored.
+            asio::awaitable<bool> putArtifact(std::string content_hash, std::string bytes);
+            asio::awaitable<std::optional<std::string>> getArtifact(std::string content_hash) const;
             asio::awaitable<bool> putRuntimeCode(std::string code_hash, std::vector<std::uint8_t> code);
             asio::awaitable<std::optional<std::vector<std::uint8_t>>> getRuntimeCode(std::string code_hash) const;
             asio::awaitable<bool> hasRuntimeCode(std::string code_hash) const;
@@ -140,6 +146,13 @@ namespace dcn::registry
             asio::awaitable<std::optional<std::vector<std::uint8_t>>> getChainCreationCode(
                 std::string source_id, chain::Address entity) const;
             asio::awaitable<bool> hasChainCreationCode(std::string source_id, chain::Address entity) const;
+
+            // Entities of other protocols by chain address (see OriginEntity), and the pins of
+            // their connectors.
+            asio::awaitable<bool> putOriginEntity(std::string source_id, OriginEntity entity);
+            asio::awaitable<std::optional<OriginEntity>> getOriginEntity(std::string source_id, chain::Address address) const;
+            asio::awaitable<bool> putDependencyPins(std::string source_id, chain::Address connector, std::vector<pt::DependencyPin> pins);
+            asio::awaitable<std::optional<std::vector<pt::DependencyPin>>> getDependencyPins(std::string source_id, chain::Address connector) const;
 
             asio::awaitable<bool> addConditionsBatch(
                 std::vector<std::pair<chain::Address, ConditionRecord>> conditions,

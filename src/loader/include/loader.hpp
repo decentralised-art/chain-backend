@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <fstream>
+#include <optional>
+#include <string>
 
 #include "native.h"
 #include <asio.hpp>
@@ -26,16 +28,17 @@ namespace dcn::loader
 
     /// A compiled entity bound to one publication: the creation code the registry factory
     /// deploys with CREATE2, and the bundle bytes whose hash is the publication's content
-    /// hash. The bundle is only hashed, never stored.
+    /// hash. Canonical bundle bytes are retained before publication.
     struct PreparedPublication
     {
         pt::Publication publication{};
+        // The account that sends the publication and becomes the entity's owner.
+        chain::Address owner{};
         std::vector<std::uint8_t> creation_code{};
-        // Code the entity runs once deployed; its hash is publication.runtime_code_hash.
+        // Code the entity runs once deployed.
         std::vector<std::uint8_t> runtime_code{};
         std::string artifact_bytes{};
         std::string content_hash{};   // publication.content_hash as hex
-        std::optional<pt::ConnectorRegistration> registration{};   // connectors only
         std::vector<pt::ArtifactDependency> dependencies{};         // connectors only
     };
 
@@ -69,31 +72,28 @@ namespace dcn::loader
         const std::filesystem::path & storage_path,
         const chain::Address & target_registry);
 
-    /// Deploys the entity on the local EVM. With `persist_json` it is a creation: admitted by
-    /// localStorageAdmission() for its owner and `client` (who asked, see server::clientKey;
-    /// empty for none), and its definition is saved. Without it, the entity is rebuilt from a
-    /// definition already stored.
+    /// Deploys the entity on the local EVM. With `creation_client` it is a creation: admitted
+    /// by localStorageAdmission() for its owner and that client (who asked, see
+    /// server::clientKey; empty when no client did), and its definition is saved. With
+    /// nullopt, the entity is rebuilt from a definition already stored.
     asio::awaitable<std::expected<chain::Address, pt::PTDeployError>> deployConnector(
         evm::EVM & evm,
         registry::Registry & registry,
         ConnectorRecord connector,
         const std::filesystem::path & storage_path,
-        bool persist_json = true,
-        std::string client = {});
+        std::optional<std::string> creation_client = std::string{});
     asio::awaitable<std::expected<chain::Address, pt::PTDeployError>> deployTransformation(
         evm::EVM & evm,
         registry::Registry & registry,
         TransformationRecord transformation,
         const std::filesystem::path & storage_path,
-        bool persist_json = true,
-        std::string client = {});
+        std::optional<std::string> creation_client = std::string{});
     asio::awaitable<std::expected<chain::Address, pt::PTDeployError>> deployCondition(
         evm::EVM & evm,
         registry::Registry & registry,
         ConditionRecord condition,
         const std::filesystem::path & storage_path,
-        bool persist_json = true,
-        std::string client = {});
+        std::optional<std::string> creation_client = std::string{});
 
     asio::awaitable<bool> importJsonStorageToDatabase(
         evm::EVM & evm,

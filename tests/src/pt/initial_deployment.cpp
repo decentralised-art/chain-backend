@@ -210,9 +210,11 @@ namespace
                 evm::DEFAULT_GAS_LIMIT,
                 0));
             snapshot.registry_rejected_zero_owner = !registry_zero_owner &&
-                registry_zero_owner.error().kind == chain::ExecuteError::Kind::TRANSACTION_REVERTED;
+                registry_zero_owner.error().kind == chain::ExecuteError::Kind::TRANSACTION_REVERTED &&
+                registry_zero_owner.error().result_bytes == chain::constructSelector("ZeroOwner()");
             snapshot.runner_rejected_zero_owner = !runner_zero_owner &&
-                runner_zero_owner.error().kind == chain::ExecuteError::Kind::TRANSACTION_REVERTED;
+                runner_zero_owner.error().kind == chain::ExecuteError::Kind::TRANSACTION_REVERTED &&
+                runner_zero_owner.error().result_bytes == chain::constructSelector("ZeroOwner()");
             snapshot.success = true;
         }
         catch(const std::exception & e)
@@ -265,7 +267,7 @@ TEST_F(UnitTest, PT_InitialDeployment_ExposesMatchingProtocolIdentity)
     EXPECT_EQ(snapshot.registry_protocol_id, snapshot.runner_protocol_id);
 
     evmc::bytes32 expected_id{};
-    constexpr std::string_view protocol_name = "hypermusic.pt";
+    constexpr std::string_view protocol_name = "decentralised.art.pt";
     crypto::Keccak256::getHash(
         reinterpret_cast<const std::uint8_t*>(protocol_name.data()),
         protocol_name.size(),
@@ -274,7 +276,7 @@ TEST_F(UnitTest, PT_InitialDeployment_ExposesMatchingProtocolIdentity)
         snapshot.registry_protocol_id.begin(),
         snapshot.registry_protocol_id.end(),
         expected_id.bytes));
-    EXPECT_EQ(snapshot.registry_protocol_version, 1u);
+    EXPECT_EQ(snapshot.registry_protocol_version, 3u);
     EXPECT_EQ(snapshot.registry_protocol_version, snapshot.runner_protocol_version);
     EXPECT_FALSE(snapshot.runner_exposes_registry);
 }
@@ -309,6 +311,10 @@ TEST_F(UnitTest, PT_InitialDeployment_RemovesItsOutputOnlyAfterTheRunningCompila
         asio::io_context io_context;
         evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solc, ptPath());
         pt_out_path = evm_instance.getPTOutPath();
+        // Directly in the shared temp directory, under a name no other user can have taken.
+        EXPECT_TRUE(std::filesystem::equivalent(pt_out_path.parent_path(), std::filesystem::temp_directory_path()))
+            << pt_out_path.string();
+        EXPECT_TRUE(pt_out_path.filename().string().starts_with("dcn-pt-out-")) << pt_out_path.string();
 
         std::thread io_thread([&io_context]() { io_context.run(); });
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);

@@ -100,6 +100,8 @@ namespace dcn::registry
                 const chain::Address & old_owner,
                 const chain::Address & new_owner) override;
 
+            bool putArtifact(const std::string & content_hash, const std::string & bytes) override;
+            std::optional<std::string> getArtifact(const std::string & content_hash) const override;
             bool putRuntimeCode(const std::string & code_hash, const std::vector<std::uint8_t> & code) override;
             std::optional<std::vector<std::uint8_t>> getRuntimeCode(const std::string & code_hash) const override;
             bool hasRuntimeCode(const std::string & code_hash) const override;
@@ -112,6 +114,16 @@ namespace dcn::registry
                 const std::string & source_id,
                 const chain::Address & entity) const override;
             bool hasChainCreationCode(const std::string & source_id, const chain::Address & entity) const override;
+
+            bool putOriginEntity(const std::string & source_id, const OriginEntity & entity) override;
+            std::optional<OriginEntity> getOriginEntity(const std::string & source_id, const chain::Address & address) const override;
+            bool putDependencyPins(
+                const std::string & source_id,
+                const chain::Address & connector,
+                const std::vector<pt::DependencyPin> & pins) override;
+            std::optional<std::vector<pt::DependencyPin>> getDependencyPins(
+                const std::string & source_id,
+                const chain::Address & connector) const override;
 
             bool updateLocalVersionHashes(EntityKind kind, const std::string & name, const EntitySource & source) override;
 
