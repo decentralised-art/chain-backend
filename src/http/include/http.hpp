@@ -202,7 +202,7 @@ template <>
 struct std::formatter<dcn::http::Response> : std::formatter<std::string> {
   auto format(const dcn::http::Response & res, format_context& ctx) const {
     return formatter<string>::format(
-      std::format("{} {}\n{}\r\n{}", res.getVersion(), res.getCode(), res.getHeaders(), res.getBody()), ctx);
+      std::format("{} {}\r\n{}\r\n{}", res.getVersion(), res.getCode(), res.getHeaders(), res.getBody()), ctx);
   }
 };
 

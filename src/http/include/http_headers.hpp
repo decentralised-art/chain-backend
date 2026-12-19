@@ -105,7 +105,7 @@ struct std::formatter<dcn::http::HeadersList> : std::formatter<std::string> {
     std::string headers_str = "";
     for(const auto& [header, header_value] : headers_list)
     {
-        headers_str += std::format("{}: {}\n", header, header_value);
+        headers_str += std::format("{}: {}\r\n", header, header_value);
     }
     return formatter<string>::format(headers_str, ctx);
   }

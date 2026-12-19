@@ -2,6 +2,18 @@
 
 using namespace dcn;
 
+TEST(HttpResponse, UsesCRLFForStatusAndHeadersAndPreservesBody)
+{
+    http::Response response;
+    response.setCode(http::Code::OK)
+            .setVersion("HTTP/1.1")
+            .setHeader(http::Header::Connection, "close")
+            .setBodyWithContentLength("a\nb");
+
+    EXPECT_EQ(std::format("{}", response),
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\na\nb");
+}
+
 TEST(ServerLimits, RefusesOversizedHeadersBeforeTheyComplete)
 {
     EXPECT_FALSE(server::requestSizeRejection(512, false, 0, 1024).has_value());
