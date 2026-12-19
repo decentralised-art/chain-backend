@@ -11,6 +11,33 @@ C++ chain API for decentralised.art.
 ## Module docs
 
 - [Events Pipeline](src/events/README.md)
+- [Local EVM Contracts API](submodule/api-spec/apis/chain/contracts/README.md) with a [pinned OpenAPI definition](submodule/api-spec/apis/chain/contracts/openapi.yaml)
+
+### Local EVM companion
+
+In `contracts/`, use Node.js 22.13+ and `npm ci --ignore-scripts`. Run `npm test` for the
+loopback suite. To try the temporary Hardhat chain and in-memory API, run
+`export DCN_CONTRACTS_API_KEY="$(openssl rand -hex 32)"` and `npm run test:stack`.
+The development chain has ID 31337 on port 18545. The service listens at
+`http://127.0.0.1:18787/chain/contracts`. Requests require the `X-DCN-Contracts-Key` header.
+Stop with Ctrl+C. Use only disposable development identities.
+
+For a separate local EIP-1559 node, set a dedicated key, `DCN_CONTRACTS_RPC` to an HTTP
+loopback URL and `DCN_CONTRACTS_CHAIN_ID` to the expected integer. Start the service with
+`npm start`. Set `DCN_CONTRACTS_DIR` to a separate private SQLite directory per chain
+and genesis (default `data/`). Use a fresh directory after resetting a development node.
+Optional settings are `DCN_CONTRACTS_PORT` (18787), `DCN_CONTRACTS_CONFIRMATIONS` (0)
+and `DCN_CONTRACTS_POLL_MS` (5000). To forward other `/chain/` routes, set
+`DCN_PT_LOCAL_URL` to the bare HTTP loopback origin of a separate local PT process.
+Each service uses its own chain configuration and authentication.
+
+Use one trusted local workspace per instance. The sender signs the transaction bytes.
+Names, ABI and dependency rules are operator metadata. Check each role's cursor for
+backfill progress or errors. A failed watch can retain its last known values. Historical
+getters require historical state on the node. If the starting block becomes orphaned,
+reconcile the original deployment and reindex in a fresh directory. The compiler runs
+with bounded input, output, JS heap and execution time in a separate Node process.
+Keep the service on loopback and use trusted sources. It has no tenant isolation.
 
 ## Dependencies
 
