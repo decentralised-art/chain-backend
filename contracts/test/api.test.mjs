@@ -343,6 +343,7 @@ test('follow backfills an outside deployment, never claims ownership and rejects
   assert.deepEqual(status.roles, [
     {
       role: 'source',
+      version: 1,
       from_block,
       indexed_through: 2,
       failed: false,

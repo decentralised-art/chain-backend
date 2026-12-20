@@ -1,6 +1,6 @@
 # Local contract declarations
 
-A project administrator can record a versioned description for any EVM address, including a factory deployment. Run this CLI inside `contracts/` with Node 22.13 or later. It reads JSON from standard input and writes a dedicated SQLite file. It never contacts a node, fetches a link, signs a message or publishes data. The HTTP catalogue and ABI resolver do not consume these records.
+A project administrator can record a versioned description for any EVM address, including a factory deployment. Run this CLI inside `contracts/` with Node 22.13 or later. It reads JSON from standard input and writes a dedicated SQLite file. It never contacts a node, fetches a link, signs a message or publishes data. The optional HTTP creation search reads public descriptions when configured with `DCN_METADATA_DB`. The ABI resolver does not trust declarations.
 
 Use a private directory outside the repository. The CLI creates the file with mode `0600` and binds it to one project and chain. Anyone who can read the file can read retained source material. Keep the directory, backups and command output private. The database is unencrypted.
 
@@ -47,4 +47,19 @@ Only with the author's consent, use `metadata put --retain-private < private-dec
 
 The input limit is 2 MiB. Private fields appear only in `get --address ADDRESS --show-private`. Leave secrets out of public fields such as description and version. Retained revisions remain in the file after later updates. The declaration digest covers the normalized JSON in field order and provides no signature or tamper resistance.
 
-Run `node --test test/metadata.test.mjs` to exercise the CLI with temporary files.
+## Reproduce an indexed deployment offline
+
+Use a complete local index snapshot and a retained revision. Supply the actual transaction hash and compiler target explicitly. Select a revision with `--revision` or omit it to use the latest.
+
+```sh
+metadata verify --address "$ADDRESS" --tx-hash "$TX_HASH" --revision 1 \
+  --entry Voice.sol --contract Voice --evidence "$SNAPSHOT"
+```
+
+The verifier runs the bundled compiler in its local child process. For Standard JSON, retain Solidity source content and the same compiler version and settings used for deployment. It accepts `optimizer.enabled`, `optimizer.runs`, `viaIR`, `evmVersion` and `libraries`. Output selection is generated locally. Omitted values use the DCN compiler defaults. With separate source strings, supply these same Solidity settings and a single library mapping. No URLs or imports are fetched. Unsupported compiler versions or settings fail verification.
+
+The read-only check binds the project, chain, address, block number, block hash and transaction hash to a successful top-level CREATE in a block with complete execution evidence. It compares compiled creation bytes plus ABI-encoded constructor arguments with the transaction input. It checks the full returned runtime digest, matches all bytes outside compiler-reported immutable slots, and requires repeated slots for each immutable to agree. Immutable values come from the trace. The verifier does not independently execute the constructor.
+
+A successful `deployment_reproduced` report includes the revision, transaction, artifact and code digests and any comparison with a local catalogue ABI. It leaves the original operator declaration intact. The verifier cannot establish snapshot authenticity, chain finality, authorship, library behavior, proxy implementation state or inner factory inputs unavailable in the index.
+
+Run `node --test test/metadata.test.mjs test/reproduce.test.mjs` to exercise the CLI with temporary files.

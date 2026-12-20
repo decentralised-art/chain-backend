@@ -56,7 +56,7 @@ function harness(t) {
         return this.events.filter(
           (e) =>
             Number(e.blockNumber) >= Number(filter.fromBlock) &&
-            Number(e.blockNumber) <= Number(filter.toBlock),
+            Number(e.blockNumber) <= Number(filter.toBlock)
         );
       }
       assert.equal(method, 'eth_call');
@@ -119,11 +119,11 @@ test('static dependencies are historical, bidirectional, cycle safe and chain sc
   assert.deepEqual(timeline(g, { at_block: 5 }), [[5, B, 'declared']]);
   assert.deepEqual(
     g.query(C, { direction: 'in', depth: 2 }).edges.map((e) => e.from),
-    [B, A],
+    [B, A]
   );
   assert.deepEqual(
     g.query(A, { depth: 8 }).edges.map((e) => e.to),
-    [B, C, A],
+    [B, C, A]
   );
   assert.equal(g.query(A, { depth: 8 }).truncated, false);
   assert.deepEqual(state.newGraph(2).query(A).edges, []);
@@ -137,7 +137,9 @@ test('static dependencies are historical, bidirectional, cycle safe and chain sc
     assert.throws(() => g.query(A, bad), { status: 400 });
   }
   await g.sync(5);
-  assert.equal(state.rpcCount, 0);
+  assert.equal(state.rpcCount, 1);
+  assert.deepEqual(g.anchor(), { number: 5, hash: hash(5) });
+  assert.equal((await g.snapshot(A, { strict: true }, 5)).edges.length, 1);
 });
 
 test('reverse fan-out has a bounded and explicitly truncated response', (t) => {
@@ -158,7 +160,13 @@ test('event replay includes constructor, ordered same-block changes, zero target
   state.emit(7, C, 2);
   state.emit(9, ZeroAddress);
   const status = await g.sync(8);
-  assert.deepEqual(status, { chain_id: 1, tip: 8, tracked: 1, failed: 0 });
+  assert.deepEqual(status, {
+    chain_id: 1,
+    tip: 8,
+    anchor: { number: 8, hash: hash(8) },
+    tracked: 1,
+    failed: 0,
+  });
   assert.equal(g.query(A).edges[0].tx_hash, hash(703));
   assert.deepEqual(timeline(g, { history: true }), [
     [5, B, 'event'],

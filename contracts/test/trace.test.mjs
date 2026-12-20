@@ -176,11 +176,13 @@ test('stack words, failed creation, CALLCODE and nested storage retain distinct 
     { depth: 1, op: 'CALLCODE', stack: ['0', '0', '0', '0', '0', '0x1234', '9'] },
     { depth: 2, op: 'SLOAD', stack: ['4'] },
     { depth: 2, op: 'STOP', stack: ['0'] },
-    { depth: 1, op: 'CREATE', stack: ['1', '0', '0', '0'] },
+    // The top stack word is the successful CALLCODE result before CREATE.
+    { depth: 1, op: 'CREATE', stack: ['1', '0', '0', '1'] },
     { depth: 2, op: 'SSTORE', stack: ['1', '4'] },
     { depth: 2, op: 'REVERT', stack: ['0', '0'] },
     { depth: 1, op: 'STOP', stack: ['0'] },
   ]);
+  assert.equal(result.frames[1].success, true);
   assert.equal(result.frames[1].to, toBeHex(0x1234, 20));
   assert.equal(result.frames[1].context, target);
   assert.equal(result.frames[2].to, null);
@@ -216,4 +218,15 @@ test('incomplete and excessive traces fail explicitly without partial results', 
     () => decode([...Array(4096).fill({ ...call, stack: ['0', '0', '0', '0', '1', '1'] }), stop]),
     { status: 422, code: 'trace_limit' },
   );
+});
+
+test('nested failed prefixes and missing parent continuation are rejected independently', () => {
+  const decode = (structLogs) => decodeTrace({ failed: false, structLogs }, { from: sender, to: target });
+  const call = { depth: 1, pc: 10, op: 'STATICCALL', stack: ['0', '0', '0', '0', '1234', '9'] };
+  const failed = { depth: 1, pc: 11, op: 'STOP', stack: ['0'] };
+  const read = { depth: 2, pc: 0, op: 'SLOAD', stack: ['0'] };
+  const reverted = { depth: 2, pc: 1, op: 'REVERT', stack: ['0', '0'] };
+  assert.throws(() => decode([call, read, failed]), { code: 'invalid_trace' });
+  assert.throws(() => decode([call, read, reverted, { ...failed, pc: 12 }]), { code: 'invalid_trace' });
+  assert.equal(decode([call, read, reverted, failed]).accesses[0].reverted, true);
 });

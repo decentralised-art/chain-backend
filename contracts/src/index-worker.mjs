@@ -23,7 +23,7 @@ export function indexWorker({
 }) {
   check(
     typeof dbPath === 'string' && dbPath.length > 0 && dbPath !== ':memory:',
-    'A shared SQLite file is required',
+    'A shared SQLite file is required'
   );
   const data = {
     kind: 'evm-history',
@@ -51,7 +51,7 @@ export function indexWorker({
         const job = active;
         active = undefined;
         try {
-          onStats?.(stats);
+          onStats?.({ ...stats, queue_wait_ms: job.wait });
         } catch {
           /* Telemetry cannot invalidate committed blocks. */
         }
@@ -72,11 +72,20 @@ export function indexWorker({
       });
     }
     active = pending;
+    active.wait = Math.max(0, Date.now() - active.enqueued);
     pending = undefined;
     thread.postMessage(active.body);
   }
 
   return {
+    queue() {
+      return {
+        index_active: Number(!!active),
+        index_waiting: Number(!!pending),
+        index_wait_ms: pending ? Math.max(0, Date.now() - pending.enqueued) : 0,
+        oldest_job_ms: Math.max(0, Date.now() - (active?.enqueued ?? pending?.enqueued ?? Date.now())),
+      };
+    },
     async advance(body) {
       if (stopping) throw closed();
       if (pending) throw problem(429, 'index_busy', 'Index worker queue is full');
@@ -85,7 +94,7 @@ export function indexWorker({
       if (body.max_blocks !== undefined) integer(body.max_blocks, 'max_blocks', 1, 128);
       check(body.retry_heavy === undefined || typeof body.retry_heavy === 'boolean', 'Invalid retry_heavy');
       return new Promise((resolve, reject) => {
-        pending = { body: { ...body }, resolve, reject };
+        pending = { body: { ...body }, resolve, reject, enqueued: Date.now() };
         try {
           pump();
         } catch {
@@ -119,32 +128,46 @@ function run({ rpcURL, dbPath, chainId, genesisHash, confirmations, indexFrom, r
   if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') db.exec('PRAGMA journal_mode=WAL');
   const initialized =
     db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='evm_history_progress'").get() &&
-    db.prepare('SELECT 1 FROM evm_history_progress WHERE chain_id=?').get(chainId);
+    db.prepare('SELECT 1 FROM evm_history_progress WHERE chain_id=?').get(chainId) &&
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='evm_history_evidence'").get() &&
+    db
+      .prepare('SELECT 1 FROM evm_history_evidence WHERE chain_id=? AND profile=?')
+      .get(chainId, referenceURL ? 2 : 1) &&
+    db
+      .prepare('PRAGMA table_info(evm_history_gaps)')
+      .all()
+      .some((column) => column.name === 'first_seen');
 
   let stats;
-  function observed(url) {
+  const counters = () => ({ calls: 0, bytes: 0, errors: 0, ms: 0 });
+  function observed(url, source) {
     const send = rpcFor(url);
     return async (method, params) => {
       const job = stats;
-      ++job.calls;
+      const add = (counter, value = 1) => {
+        job[counter] += value;
+        job[source][counter] += value;
+      };
+      add('calls');
       const start = performance.now();
       try {
         return await send(method, params, (size) => {
-          job.bytes += size;
+          add('bytes', size);
         });
       } catch (error) {
-        ++job.errors;
+        add('errors');
         throw error;
       } finally {
-        job.ms += Math.ceil(performance.now() - start);
+        add('ms', Math.ceil(performance.now() - start));
       }
     };
   }
-  const rpc = observed(rpcURL);
-  const reference = referenceURL ? observed(referenceURL) : undefined;
+  const rpc = observed(rpcURL, 'primary');
+  const reference = referenceURL ? observed(referenceURL, 'control') : undefined;
   const service = {
     db,
     rpc,
+    reference,
     chainId,
     genesisHash,
     profileEnabled: true,
@@ -167,7 +190,7 @@ function run({ rpcURL, dbPath, chainId, genesisHash, confirmations, indexFrom, r
       parentPort.close();
       return;
     }
-    stats = { calls: 0, bytes: 0, errors: 0, ms: 0 };
+    stats = { ...counters(), primary: counters(), control: counters() };
     try {
       const result = await history.advance(body);
       parentPort.postMessage({ result, stats });

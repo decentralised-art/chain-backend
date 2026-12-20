@@ -11,7 +11,7 @@ function signature(value) {
     typeof value === 'string' &&
       value.length <= 512 &&
       /^[a-zA-Z_$][a-zA-Z_0-9$]*\([a-zA-Z_0-9(),\[\]]*\)$/.test(value),
-    'Invalid function signature',
+    'Invalid function signature'
   );
   try {
     if (FunctionFragment.from(value).format('sighash') === value) return value;
@@ -53,7 +53,11 @@ function methodFilter(db, method, types) {
   return { name, inputs };
 }
 
-export async function searchCatalogue(svc, query, history) {
+export async function searchCatalogue(svc, query, history, withAnchor = false) {
+  const validated = async (page) => {
+    const anchor = await svc.assertCatalogue();
+    return withAnchor ? { ...page, catalogue_anchor: anchor } : page;
+  };
   const { q = '', limit = 25, offset = 0, q_method, q_abi, q_status, q_used } = query;
   check(typeof q === 'string' && q.length <= 128, 'Invalid q');
   integer(limit, 'limit', 1, 100);
@@ -61,7 +65,7 @@ export async function searchCatalogue(svc, query, history) {
   check([undefined, 'compiled', 'declared'].includes(q_status), 'Invalid q_status');
   check([undefined, true, false, 'true', 'false'].includes(q_used), 'Invalid q_used');
   if ([q_method, q_abi, q_status, q_used].every((x) => x === undefined))
-    return svc.list({ q, limit, offset });
+    return validated(svc.list({ q, limit, offset }));
 
   const { db, chainId } = svc;
   const args = [chainId, q, q];
@@ -107,7 +111,7 @@ export async function searchCatalogue(svc, query, history) {
       status.from_block,
       status.from_block,
       status.tip,
-      Number(q_used === true || q_used === 'true'),
+      Number(q_used === true || q_used === 'true')
     );
   }
 
@@ -121,11 +125,11 @@ export async function searchCatalogue(svc, query, history) {
         `
   ), page AS (SELECT * FROM matching ORDER BY block_number DESC,address LIMIT ? OFFSET ?)
   SELECT n.total,page.* FROM (SELECT count(*) total FROM matching) n LEFT JOIN page ON 1
-  ORDER BY page.block_number DESC,page.address`,
+  ORDER BY page.block_number DESC,page.address`
     )
     .all(...args, limit, offset);
-  return {
+  return validated({
     total: rows[0].total,
     items: rows[0].address === null ? [] : rows.map(({ total, ...item }) => item),
-  };
+  });
 }

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { toQuantity } from 'ethers';
 import { problem } from './input.mjs';
 
@@ -25,15 +26,27 @@ export function localURL(raw, label) {
   return url;
 }
 
-export async function boundedBody(stream, maxBytes, status) {
+// The budget is scoped to one transport request, including any metering wrapper.
+// It never changes debug_traceCall or other callers sharing the same provider.
+const traceBudget = new AsyncLocalStorage();
+export function traceTransaction(rpc, params, { heavy, parallel }) {
+  const maxMiB = heavy ? 64 : parallel ? 8 : 32;
+  return traceBudget.run(maxMiB, () => rpc('debug_traceTransaction', params));
+}
+
+export async function boundedBody(stream, maxBytes, status, onBytes) {
   const list = [];
   let size = 0;
-  for await (const chunk of stream) {
-    size += chunk.length;
-    if (size > maxBytes) throw problem(status, 'too_large', 'Body exceeds byte limit');
-    list.push(chunk);
+  try {
+    for await (const chunk of stream) {
+      size += chunk.length;
+      if (size > maxBytes) throw problem(status, 'too_large', 'Body exceeds byte limit');
+      list.push(chunk);
+    }
+    return Buffer.concat(list, size).toString('utf8');
+  } finally {
+    onBytes?.(size);
   }
-  return Buffer.concat(list).toString('utf8');
 }
 
 export function rpcFor(raw) {
@@ -41,11 +54,17 @@ export function rpcFor(raw) {
   let seq = 0;
   return async (method, params = [], onBytes) => {
     const id = ++seq;
+    const maxMiB =
+      method === 'debug_traceTransaction'
+        ? traceBudget.getStore() ?? 32
+        : method === 'debug_traceCall'
+        ? 32
+        : 4;
     try {
       const response = await fetch(url, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(maxMiB > 32 ? 45000 : 15000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
       });
@@ -53,9 +72,7 @@ export function rpcFor(raw) {
         await response.body?.cancel();
         throw problem(502, 'rpc_http', 'Node returned HTTP ' + response.status);
       }
-      const maxMiB = method === 'debug_traceTransaction' || method === 'debug_traceCall' ? 32 : 4;
-      const raw = await boundedBody(response.body, maxMiB * 1024 * 1024, 502);
-      onBytes?.(Buffer.byteLength(raw));
+      const raw = await boundedBody(response.body, maxMiB * 1024 * 1024, 502, onBytes);
       const json = JSON.parse(raw);
       if (json.id !== id || json.jsonrpc !== '2.0') throw Error();
       if (json.error) {

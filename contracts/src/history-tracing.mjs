@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { getCreateAddress, ZeroAddress, isHexString } from 'ethers';
 import { check, fields, integer, problem } from './input.mjs';
-import { header, number, pinned, quantity } from './rpc.mjs';
+import { header, number, pinned, quantity, traceTransaction } from './rpc.mjs';
 import { decodeTrace } from './trace.mjs';
 
 const options = Object.freeze({ disableMemory: true, disableStorage: true });
@@ -46,10 +48,14 @@ async function validateEmpty(rpc, block, tx, trace, simulation) {
   const target = BigInt(tx.to);
   if (target >= 1n && target <= 10n) return;
   requireEvidence(!trace.failed && output(trace) === '0x', 'Missing contract steps');
+  await requireInertCode(rpc, block, tx.to, simulation);
+}
+
+async function requireInertCode(rpc, block, target, simulation) {
   const before = block.number > 0 ? { number: block.number - 1, hash: block.parent } : block;
   // Hardhat also elides STOP at PC 0. No other instruction is reachable.
   for (const point of simulation ? [block] : [before, block]) {
-    const code = await pinned(rpc, 'eth_getCode', [tx.to], point);
+    const code = await pinned(rpc, 'eth_getCode', [target], point);
     requireEvidence(
       isHexString(code, true) && (code === '0x' || code.startsWith('0x00')),
       'Empty trace at an address with code',
@@ -103,13 +109,117 @@ function validateSteps(logs, expected) {
   }
 }
 
-async function verifiedTrace(rpc, block, tx, trace, { simulation = false, heavy = false, fees } = {}) {
+export async function verifiedTrace(rpc, block, tx, trace, { simulation = false, heavy = false, fees } = {}) {
   requireEvidence(Array.isArray(trace?.structLogs), 'Missing trace steps');
   if (trace.structLogs.length > (heavy ? RECOVERY_ROWS : MAX_TRACE_ROWS))
     throw problem(422, 'trace_limit', 'Trace exceeds the step budget');
   if (!trace.structLogs.length) await validateEmpty(rpc, block, tx, trace, simulation);
   else validateSteps(trace.structLogs, fees);
-  return decodeTrace(trace, tx);
+  const tree = decodeTrace(trace, tx);
+  const checked = new Set(),
+    created = new Set();
+  for (const f of tree.frames) {
+    const creation = f.op === 'CREATE' || f.op === 'CREATE2';
+    if (creation && f.to) created.add(f.to);
+    if (!f.path.length || f.entered) continue;
+    if (creation) {
+      // The stack proves an empty init program. Otherwise the memory-free
+      // profile cannot distinguish an omitted creation from an inert one.
+      const size = trace.structLogs[f.step].stack.at(-3);
+      requireEvidence(typeof size === 'string' && /^(?:0x)?0{1,64}$/i.test(size), 'Missing creation steps');
+      continue;
+    }
+    const target = BigInt(f.to);
+    if (target >= 1n && target <= 10n) continue;
+    requireEvidence(!created.has(f.to), 'Unverifiable call into a newly created account');
+    if (checked.has(f.to)) continue;
+    if (checked.size >= 128) throw problem(422, 'trace_limit', 'Too many distinct empty frame targets');
+    await requireInertCode(rpc, block, f.to, simulation);
+    checked.add(f.to);
+  }
+  return tree;
+}
+
+// Compare the entire control flow without retaining two large opcode logs.
+function stepDigest(logs) {
+  const digest = createHash('sha256');
+  let chunk = '';
+  for (const { depth, pc, op } of logs) {
+    chunk += JSON.stringify([depth, pc, op]);
+    if (chunk.length >= 16384) {
+      digest.update(chunk);
+      chunk = '';
+    }
+  }
+  return digest.update(chunk).digest('hex');
+}
+
+// Keep at most one full opcode log per execution in memory. Compare the
+// decoded evidence, independent of JSON formatting or RPC stack word padding.
+export async function traceEvidence(
+  rpc,
+  reference,
+  block,
+  tx,
+  { call, heavy = false, parallel = false, fees } = {},
+) {
+  async function project(provider) {
+    const trace = call
+      ? await provider('debug_traceCall', [call, quantity(block.number), options])
+      : await traceTransaction(provider, [tx.txHash, options], { heavy, parallel });
+    requireEvidence(Number.isSafeInteger(trace?.gas) && trace.gas >= 0, 'Missing execution gas');
+    if (!call) requireEvidence(trace.gas === Number(tx.gas), 'Trace gas differs from receipt');
+    const tree = await verifiedTrace(provider, block, tx, trace, { simulation: Boolean(call), heavy, fees });
+    return {
+      tree,
+      raw: output(trace),
+      success: !trace.failed,
+      gas: trace.gas,
+      steps: trace.structLogs.length,
+      path: reference ? stepDigest(trace.structLogs) : undefined,
+    };
+  }
+  if (!reference) return { ...(await project(rpc)), evidence_source: 'primary' };
+  try {
+    const primary = await project(rpc);
+    if (!call) {
+      // Transaction tracing selects by hash. Verify the control provider is
+      // executing this inclusion and agrees about its execution context.
+      const receipt = await reference('eth_getTransactionReceipt', [tx.txHash]);
+      requireEvidence(
+        receipt &&
+          isHexString(receipt.blockHash, 32) &&
+          receipt.blockHash.toLowerCase() === block.hash &&
+          isHexString(receipt.transactionHash, 32) &&
+          receipt.transactionHash.toLowerCase() === tx.txHash &&
+          number(receipt.blockNumber) === block.number &&
+          (tx.txIndex === undefined || number(receipt.transactionIndex) === tx.txIndex) &&
+          number(receipt.status) === Number(tx.success) &&
+          number(receipt.gasUsed) === primary.gas &&
+          isHexString(receipt.from, 20) &&
+          receipt.from.toLowerCase() === tx.from.toLowerCase() &&
+          (receipt.to === null
+            ? tx.to === null
+            : isHexString(receipt.to, 20) && receipt.to.toLowerCase() === tx.to?.toLowerCase()) &&
+          (!tx.contractAddress ||
+            (isHexString(receipt.contractAddress, 20) &&
+              receipt.contractAddress.toLowerCase() === tx.contractAddress.toLowerCase())),
+        'Control receipt disagrees with primary execution',
+      );
+    }
+    const control = await project(reference);
+    requireEvidence(isDeepStrictEqual(primary, control), 'Execution traces disagree');
+    if (call)
+      requireEvidence(
+        (await header(reference, block.number)).hash === block.hash,
+        'Control call block changed',
+      );
+    return { ...primary, evidence_source: 'compared' };
+  } catch (error) {
+    if (['invalid_trace', 'bad_rpc_data'].includes(error?.code))
+      throw problem(502, 'incomplete_evidence', 'Could not verify both traces');
+    throw error;
+  }
 }
 
 async function prepared(svc, body) {
@@ -135,6 +245,14 @@ async function prepared(svc, body) {
   const current = number(await pinned(svc.rpc, 'eth_getTransactionCount', [t.from], block));
   if (current !== t.nonce)
     throw problem(409, 'nonce_context', 'Proposal nonce differs from the selected state');
+  const balance = await pinned(svc.rpc, 'eth_getBalance', [t.from], block);
+  requireEvidence(
+    typeof balance === 'string' && /^0x[0-9a-f]{1,64}$/i.test(balance),
+    'Missing sender balance',
+  );
+  const maxCost = BigInt(t.value) + BigInt(t.gas_limit) * cap;
+  if (BigInt(balance) < maxCost)
+    throw problem(409, 'insufficient_funds', 'Sender cannot cover value and the maximum fee at this block');
   // Hardhat computes a zero BASEFEE for eth_call. Supply the actual effective
   // GASPRICE for this snapshot and verify fee-sensitive opcodes on the trace.
   const price = cap < base + tip ? cap : base + tip;
@@ -161,6 +279,8 @@ async function prepared(svc, body) {
     assumptions: {
       sender: t.from,
       value: t.value,
+      balance: BigInt(balance).toString(),
+      max_total_cost: maxCost.toString(),
       nonce: t.nonce,
       gas_limit: t.gas_limit,
       max_fee_per_gas: t.max_fee_per_gas,
@@ -177,17 +297,13 @@ export async function simulate(svc, body) {
   const ctx = body.intent_id !== undefined ? await prepared(svc, body) : await svc.callContext(body);
   const { tx, block } = ctx;
   tx.from ??= ZeroAddress;
-  const trace = await svc.rpc('debug_traceCall', [tx, quantity(block.number), options]);
-  const tree = await verifiedTrace(svc.rpc, block, { ...tx, contractAddress: ctx.predicted }, trace, {
-    simulation: true,
-    fees: ctx.fees,
-  });
-  const success = !trace.failed;
-  requireEvidence(
-    typeof trace.returnValue === 'string' && Number.isSafeInteger(trace.gas) && trace.gas >= 0,
-    'Missing execution output',
+  const { tree, success, raw, gas, evidence_source } = await traceEvidence(
+    svc.rpc,
+    svc.reference,
+    block,
+    { ...tx, contractAddress: ctx.predicted },
+    { call: tx, fees: ctx.fees },
   );
-  const raw = output(trace);
   if (success) {
     const expected = await pinned(svc.rpc, 'eth_call', [tx], block);
     requireEvidence(
@@ -202,7 +318,8 @@ export async function simulate(svc, body) {
     to: tx.to ?? null,
     simulated: true,
     success,
-    gas_used: String(trace.gas),
+    evidence_source,
+    gas_used: String(gas),
     ...tree,
     mode: ctx.intent_id ? 'prepared' : 'exploratory',
     ...(ctx.intent_id ? { intent_id: ctx.intent_id, predicted_address: ctx.predicted } : {}),
@@ -221,8 +338,8 @@ export function diagnostic(e) {
   const category = ['trace_limit', 'block_limit', 'too_large'].includes(error)
     ? 'limit'
     : ['invalid_trace', 'incomplete_evidence', 'bad_rpc_data'].includes(error)
-      ? 'evidence'
-      : 'temporary';
+    ? 'evidence'
+    : 'temporary';
   return { error, category };
 }
 
@@ -264,6 +381,7 @@ async function transaction(rpc, block, tx, i) {
     requireEvidence(isHexString(receipt.contractAddress, 20), 'Missing creation address');
   return {
     txHash,
+    txIndex: i,
     success,
     from: receipt.from,
     to: receipt.to,
@@ -298,18 +416,16 @@ async function captureReceipts(rpc, block, raw) {
   return txs;
 }
 
-async function captureTraces(rpc, block, heavy) {
+async function captureTraces(rpc, block, heavy, reference) {
   let size = 0;
-  // Fetch one full opcode trace at a time to bound memory.
-  for (const tx of block.txs) {
-    const trace = await rpc('debug_traceTransaction', [tx.txHash, options]);
-    requireEvidence(
-      Number.isSafeInteger(trace?.gas) && trace.gas === Number(tx.gas),
-      'Trace gas differs from receipt',
-    );
-    const { frames, accesses } = await verifiedTrace(rpc, block, tx, trace, { heavy });
-    tx.rawOutput = output(trace);
+  async function capture(tx, parallel) {
+    const {
+      tree: { frames, accesses },
+      raw,
+    } = await traceEvidence(rpc, reference, block, tx, { heavy, parallel });
+    tx.rawOutput = raw;
     size += tx.data.length + tx.rawOutput.length;
+    if (size > MAX_BLOCK_BYTES) throw problem(422, 'block_limit', 'Block exceeds decoded observation budget');
     for (const [kind, items] of [
       ['call', frames],
       ['access', accesses],
@@ -323,11 +439,27 @@ async function captureTraces(rpc, block, heavy) {
       }
     }
   }
+
+  // Small executions share the normal 32 MiB transport budget. Heavy repair
+  // is always serial. Complete each batch before discarding a failed block.
+  for (let i = 0; i < block.txs.length; ) {
+    let count = 0;
+    while (!heavy && count < 4 && Number(block.txs[i + count]?.gas) <= 35000) ++count;
+    if (count < 2) {
+      await capture(block.txs[i++], false);
+      continue;
+    }
+    const batch = block.txs.slice(i, i + count);
+    const results = await Promise.allSettled(batch.map((tx) => capture(tx, true)));
+    const failure = results.find((r) => r.status === 'rejected');
+    if (failure) throw failure.reason;
+    i += count;
+  }
 }
 
 // Never store a mixed block. Headers can be known while receipts are missing;
 // complete receipt sets survive even when the trace layer is still unavailable.
-export async function captureBlock(rpc, height, parent, expectedHash, heavy = false) {
+export async function captureBlock(rpc, height, parent, expectedHash, heavy = false, reference) {
   let raw, failure;
   try {
     raw = await rpc('eth_getBlockByNumber', [quantity(height), true]);
@@ -354,7 +486,21 @@ export async function captureBlock(rpc, height, parent, expectedHash, heavy = fa
     try {
       block.txs = await captureReceipts(rpc, block, raw);
       block.receipts = true;
-      await captureTraces(rpc, block, heavy);
+      await captureTraces(rpc, block, heavy, reference);
+      if (reference) {
+        const second = await reference('eth_getBlockByNumber', [quantity(height), false]);
+        requireEvidence(
+          second &&
+            second.hash === block.hash &&
+            number(second.number) === height &&
+            Array.isArray(second.transactions) &&
+            second.transactions.length === block.txs.length &&
+            second.transactions.every(
+              (hash, i) => isHexString(hash, 32) && hash.toLowerCase() === block.txs[i].txHash,
+            ),
+          'Control block or transaction list disagrees',
+        );
+      }
     } catch (e) {
       if (e.code === 'reorg') throw e;
       block.failure = diagnostic(e);

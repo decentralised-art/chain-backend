@@ -15,6 +15,17 @@ const ACCOUNT = new Set([
 ]);
 const NORMAL_EXIT = new Set(['RETURN', 'STOP', 'SELFDESTRUCT']);
 
+function validExit(log, success) {
+  if (success) return NORMAL_EXIT.has(log.op) && !log.error;
+  // A failure flag by itself is not evidence that the final opcode was seen.
+  return (
+    (log.op === 'REVERT' && log.stack.length >= 2) ||
+    log.op === 'INVALID' ||
+    (typeof log.error === 'string' && log.error.length > 0) ||
+    (Number.isSafeInteger(log.gasCost) && Number.isSafeInteger(log.gas) && log.gasCost > log.gas)
+  );
+}
+
 function valid(condition, reason) {
   if (!condition) throw problem(422, 'invalid_trace', reason);
 }
@@ -119,7 +130,9 @@ export function decodeTrace(trace, { from, to, contractAddress, success } = {}) 
       // new depth is entered. Its attempted child stays unsuccessful.
       const finished = active.pop().frame;
       resolveChild(finished, stack);
-      valid(!finished.success || NORMAL_EXIT.has(logs[step - 1].op), 'Missing child exit');
+      valid(validExit(logs[step - 1], finished.success), 'Missing child exit');
+      const caller = logs[finished.step];
+      if (caller.pc !== undefined) valid(logs[step].pc === caller.pc + 1, 'Missing caller continuation');
     } else {
       valid(depth === active.length, 'Unexpected frame depth change');
       if (pending) resolveChild(pending.frame, stack);
@@ -155,6 +168,6 @@ export function decodeTrace(trace, { from, to, contractAddress, success } = {}) 
     }
   }
   valid(active.length === 1, 'Trace ends in a nested frame');
-  valid(!logs.length || trace.failed || NORMAL_EXIT.has(logs.at(-1).op), 'Missing root exit');
+  valid(!logs.length || validExit(logs.at(-1), !trace.failed), 'Missing root exit');
   return finish(nodes, accesses, sender);
 }

@@ -1,7 +1,9 @@
 import http from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
+import { recoverySnapshot, attachRecovery, reconcileRestore } from './recovery.mjs';
 import { searchCatalogue } from './catalogue.mjs';
-import { accessPolicy, telemetry, checkProfile, readiness, relayAllowed } from './operations.mjs';
-import { projectOptions } from './projects.mjs';
+import { accessPolicy, queueStats, telemetry, checkProfile, readiness, relayAllowed } from './operations.mjs';
+import { projectOptions, reserveWallets, pinInventory } from './projects.mjs';
 import { acquireWriter } from './storage.mjs';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
@@ -49,7 +51,9 @@ async function get(svc, history, path, params, ops) {
   check(Object.keys(q).length === params.size, 'Duplicate query parameter');
   if (path === '/metrics' || path === '/ready') {
     fields(q, []);
-    return path === '/metrics' ? ops.metrics.snapshot() : ops.ready();
+    return path === '/metrics'
+      ? { ...ops.metrics.snapshot(), queue: { ...queueStats(svc), ...ops.busy() } }
+      : ops.ready();
   }
   if (path === '/health') {
     fields(q, []);
@@ -66,9 +70,22 @@ async function get(svc, history, path, params, ops) {
     return history.execution(q.tx_hash, { receipt_only: q.receipt_only === 'true' });
   }
   if (path === '/creations') {
-    fields(q, ['chain_id', 'address', 'creator', 'selector', 'strict', 'cursor', 'limit']);
+    fields(q, [
+      'chain_id',
+      'address',
+      'creator',
+      'selector',
+      'selector_scope',
+      'used',
+      'strict',
+      'cursor',
+      'limit',
+    ]);
     check([undefined, 'true', 'false'].includes(q.strict), 'Invalid strict flag');
-    return history.creations({
+    check([undefined, 'true', 'false'].includes(q.used), 'Invalid used flag');
+    const page = await history.creations({
+      selector_scope: q.selector_scope,
+      used: q.used === undefined ? undefined : q.used === 'true',
       address: q.address,
       creator: q.creator,
       selector: q.selector,
@@ -76,6 +93,12 @@ async function get(svc, history, path, params, ops) {
       strict: q.strict === 'true',
       limit: numeric(q.limit, 'limit'),
     });
+    for (const entry of page.items) {
+      entry.source = 'execution_index';
+      const metadata = ops.description?.get(entry.address, entry.block_number, entry.block_hash);
+      if (metadata) entry.metadata = { source: 'operator_declared', ...metadata };
+    }
+    return page;
   }
   const observed = path.match(/^\/observations\/([^/]+)$/);
   if (observed) {
@@ -108,7 +131,7 @@ async function get(svc, history, path, params, ops) {
   }
   if (path === '/deployments') {
     fields(q, ['chain_id', 'q', 'limit', 'offset', 'q_method', 'q_abi', 'q_status', 'q_used']);
-    return searchCatalogue(
+    const page = await searchCatalogue(
       svc,
       {
         q: q.q,
@@ -119,18 +142,22 @@ async function get(svc, history, path, params, ops) {
         q_status: q.q_status,
         q_used: q.q_used,
       },
-      history
+      history,
+      true
     );
+    return page;
   }
   const route = path.match(/^\/(deployments|dependencies)\/([^/]+)$/);
   if (!route) throw problem(404, 'not_found', 'Unknown route');
   if (route[1] === 'deployments') {
     fields(q, ['chain_id']);
-    return svc.deployment(route[2]);
+    const catalogue_anchor = await svc.assertCatalogue();
+    return { ...svc.deployment(route[2]), catalogue_anchor };
   }
   fields(q, ['chain_id', 'direction', 'at_block', 'history', 'depth', 'limit', 'cursor', 'strict']);
   check([undefined, 'true', 'false'].includes(q.strict), 'Invalid strict flag');
   check([undefined, 'true', 'false'].includes(q.history), 'Invalid history flag');
+  await ops.graphInit;
   return svc.graph.snapshot(
     route[2],
     {
@@ -157,6 +184,7 @@ function toPT(req, res, pt) {
     'proxy-authorization',
     'proxy-connection',
     'x-dcn-contracts-key',
+    'x-dcn-project',
     'upgrade',
     'keep-alive',
     'transfer-encoding',
@@ -206,7 +234,20 @@ export async function serverFor({
   stopFile,
   compiler = chainId === 31337 ? 'local' : 'off',
   compilerImage,
+  journalDir,
+  recoveryAck,
+  recoveryReadOnly = false,
+  ptSenders = [],
+  metadataPath,
 }) {
+  if (recoveryReadOnly) {
+    if (relay !== false) throw Error('Read-only recovery requires disabled relay');
+    compiler = 'off';
+    interval = 0;
+    ptURL = undefined;
+    metadataPath = undefined;
+    allowedSenders = [];
+  }
   if (
     !['off', 'local', 'container'].includes(compiler) ||
     (compiler === 'container' && !/^sha256:[0-9a-f]{64}$/.test(compilerImage))
@@ -222,6 +263,7 @@ export async function serverFor({
       throw Error('Control node requires a distinct RPC');
     reference = rpcFor(referenceURL);
   }
+  if (reference) reference = metrics.control(reference);
   const pt = ptURL ? localURL(ptURL, 'PT URL') : null;
   if (pt && pt.pathname !== '/') throw Error('PT URL requires a bare loopback origin');
   const genesisHash = profile?.genesis ?? (chainId === 31337 ? (await header(rpc, 0)).hash : undefined);
@@ -229,9 +271,43 @@ export async function serverFor({
     throw Error('A pinned profile and dedicated EVM sender are required');
   if (compiler === 'local' && chainId !== 31337)
     throw Error('Host compilation is restricted to local development');
-  const release = acquireWriter(dbPath);
-  let history, svc, worker;
+  if (compiler === 'container')
+    for (const version of compilers)
+      await compile(
+        {
+          compiler: version,
+          sources: { 'Probe.sol': 'pragma solidity ^0.8.0; contract Probe{}' },
+          entry: 'Probe.sol',
+          contract: 'Probe',
+        },
+        { image: compilerImage }
+      );
+  const releases = [];
+  const release = () => {
+    while (releases.length) releases.pop()();
+  };
+  let history, svc, worker, description;
   try {
+    if (recoveryReadOnly) {
+      const copy = recoverySnapshot({ dbPath, project, chainId, genesisHash, relay });
+      dbPath = copy.dbPath;
+      releases.push(copy.release);
+    } else {
+      releases.push(acquireWriter(dbPath));
+      if (pt || !journalDir) releases.push(reserveWallets(chainId, ptSenders));
+    }
+    if (metadataPath) {
+      const db = new DatabaseSync(metadataPath, { readOnly: true });
+      releases.push(() => db.close());
+      db.exec('PRAGMA trusted_schema=OFF');
+      check(
+        db.prepare('SELECT 1 FROM metadata_scope WHERE project=? AND chain_id=?').get(project, chainId),
+        'Wrong metadata scope'
+      );
+      description = db.prepare(
+        "SELECT revision,version,digest,json_extract(detail,'$.description') description FROM declarations WHERE address=? AND block_number=? AND block_hash=? ORDER BY revision DESC LIMIT 1"
+      );
+    }
     svc = new Contracts({
       rpc,
       reference,
@@ -249,12 +325,19 @@ export async function serverFor({
     svc.db.prepare('INSERT OR IGNORE INTO evm_project VALUES(1,?,?)').run(project, chainId);
     const owner = svc.db.prepare('SELECT * FROM evm_project').get();
     if (owner.project !== project || owner.chain !== chainId) throw Error('Project or chain mismatch');
+    svc.project = project;
+    if (!recoveryReadOnly) releases.push(attachRecovery(svc, dbPath, project, journalDir));
     svc.profileEnabled = (await checkProfile(svc, profile)).analysis;
     await svc.verifyChain();
     history = new ExecutionIndex(svc, indexFrom);
     if (svc.profileEnabled) await history.status();
-    await svc.sync();
-    if (svc.profileEnabled && rpcURL && dbPath !== ':memory:') {
+    if (recoveryReadOnly) {
+      svc.recoveryBlocked = true;
+      svc.db.exec('PRAGMA query_only=ON');
+    } else if (!interval || svc.recoveryBlocked) await svc.sync();
+    if (!recoveryReadOnly)
+      await reconcileRestore(svc, history, project, allowedSenders ?? [], ptSenders, recoveryAck);
+    if (!recoveryReadOnly && svc.profileEnabled && rpcURL && dbPath !== ':memory:') {
       if (reference && !referenceURL)
         throw Error('Use an independent control RPC URL with a durable index worker');
       const { indexWorker } = await import('./index-worker.mjs');
@@ -278,23 +361,42 @@ export async function serverFor({
   let active = 0,
     compiling = false,
     running,
+    graphJob,
     closed = false;
   const ops = {
     metrics,
+    description,
+    busy: () => ({
+      ...worker?.queue(),
+      active,
+      compiling,
+      ledger_running: !!running,
+      graph_running: !!graphJob,
+      history_running: !!scanning,
+    }),
     ready: () =>
       readiness(svc, history, profile, {
         metrics,
         compile: compiler !== 'off',
         relay: relayAllowed(relay, stopFile),
         maxLag,
-      }),
+      }).then((report) => ({ ...report, queue: { ...report.queue, ...ops.busy() } })),
   };
   async function route(req, res) {
     if (closed) throw problem(503, 'stopping', 'Service stopping');
     if (!prefix.test(req.url)) return toPT(req, res, pt);
     const url = new URL(req.url, 'http://127.0.0.1');
     const path = url.pathname.replace(prefix, '');
-    const grant = authorize(req, path, active);
+    let grant;
+    try {
+      grant = authorize(req, path, active);
+      if (req.headers['x-dcn-project'] !== undefined && req.headers['x-dcn-project'] !== project)
+        throw problem(403, 'project_mismatch', 'Project does not match local inventory');
+    } catch (error) {
+      return metrics.request(res, 'denied', 0, () => {
+        throw error;
+      });
+    }
     const endpoint = path.split('/')[1];
     const label =
       postRoutes.has('/' + endpoint) ||
@@ -325,6 +427,8 @@ export async function serverFor({
       }
     }
     if (req.method !== 'POST') throw problem(405, 'bad_method', 'Unsupported method');
+    if (recoveryReadOnly && !['/status', '/call', '/discover', '/simulate'].includes(path))
+      throw problem(503, 'recovery_read_only', 'Read-only snapshot. Writes are unavailable.');
     if (!postRoutes.has(path)) throw problem(404, 'not_found', 'Unknown route');
     check(!url.search, 'Unexpected query parameters');
     if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? ''))
@@ -346,8 +450,23 @@ export async function serverFor({
         check(typeof body.idempotency_key === 'string', 'idempotency_key required');
       if ((path === '/prepare' || path === '/send') && !relayAllowed(relay, stopFile))
         throw problem(503, 'relay_disabled', 'Submission temporarily disabled');
-      if (path === '/watch') {
-        fields(body, ['chain_id', 'address', 'role', 'action', 'expected_hash', 'from_block']);
+      if (path === '/status' && body.preflight !== undefined) {
+        const { preflight, ...query } = body;
+        check(preflight === true, 'preflight must be true');
+        if (!relayAllowed(relay, stopFile)) throw problem(503, 'relay_disabled', 'Relay disabled');
+        result = await svc.preflight(query);
+      } else if (path === '/watch') {
+        fields(body, [
+          'chain_id',
+          'address',
+          'role',
+          'action',
+          'expected_hash',
+          'expected_version',
+          'abi',
+          'dependency',
+          'from_block',
+        ]);
         svc.assertChain(body.chain_id);
         result = await svc.graph.change(body, await svc.tip());
       } else if (path === '/compile') {
@@ -355,7 +474,12 @@ export async function serverFor({
         if (compiling) throw problem(429, 'compiler_busy', 'Compiler busy');
         compiling = true;
         try {
-          result = await compile(body, compiler === 'container' ? { image: compilerImage } : {});
+          const controller = new AbortController();
+          res.once('close', () => controller.abort());
+          result = await compile(body, {
+            signal: controller.signal,
+            ...(compiler === 'container' ? { image: compilerImage } : {}),
+          });
           svc.rememberCompilation(result);
         } finally {
           compiling = false;
@@ -395,12 +519,21 @@ export async function serverFor({
     if (closed) return;
     if (!running)
       running = metrics
-        .job('ledger_graph', () => svc.sync())
+        .job('ledger', () => svc.syncLedger())
         .catch(() => {
           console.warn('Contracts watcher could not read the configured chain');
         })
         .finally(() => {
           running = undefined;
+        });
+    if (!graphJob)
+      graphJob = metrics
+        .job('graph', async () => svc.graph.sync(await svc.tip()))
+        .catch(() => {
+          console.warn('Graph synchronization failed');
+        })
+        .finally(() => {
+          graphJob = undefined;
         });
     if (svc.profileEnabled && !scanning)
       scanning = metrics
@@ -414,7 +547,10 @@ export async function serverFor({
   }
   const timer = interval ? setInterval(tick, interval) : undefined;
   timer?.unref();
-  if (timer) tick();
+  if (timer) {
+    tick();
+    ops.graphInit = graphJob;
+  }
   return {
     server,
     svc,
@@ -422,11 +558,13 @@ export async function serverFor({
     async close() {
       closed = true;
       clearInterval(timer);
-      await new Promise((resolve) => server.close(resolve));
-      await Promise.all([running, scanning]);
+      const stopped = new Promise((resolve) => server.close(resolve));
+      const drained = worker?.close();
+      await stopped;
+      await Promise.all([running, graphJob, scanning]);
       while (active) await new Promise((resolve) => setTimeout(resolve, 10));
       try {
-        await worker?.close();
+        await drained;
       } finally {
         svc.close();
         release();
@@ -451,8 +589,14 @@ async function start(env) {
     throw Error(
       'A control RPC, pinned trace profile, project inventory and confirmation depth are required for non-development chains'
     );
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (![undefined, '1'].includes(env.DCN_RECOVERY_READ_ONLY))
+    throw Error('Use DCN_RECOVERY_READ_ONLY=1 or unset');
+  const recoveryReadOnly = env.DCN_RECOVERY_READ_ONLY === '1';
+  if (!recoveryReadOnly) mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!recoveryReadOnly && opts.assignment)
+    pinInventory(resolve(env.DCN_CONTRACTS_DIR || 'data'), chainId, opts.assignment);
   const app = await serverFor({
+    recoveryReadOnly,
     key,
     rpc,
     chainId,
@@ -466,6 +610,10 @@ async function start(env) {
     project: opts.project,
     credentials: opts.credentials,
     allowedSenders: opts.allowedSenders,
+    ptSenders: opts.ptSenders,
+    journalDir: env.DCN_JOURNAL_DIR ?? resolve(root, 'journal'),
+    metadataPath: env.DCN_METADATA_DB,
+    recoveryAck: env.DCN_RESTORE_ACK ? JSON.parse(env.DCN_RESTORE_ACK) : undefined,
     profile: env.DCN_TRACE_PROFILE ? JSON.parse(env.DCN_TRACE_PROFILE) : undefined,
     relay: env.DCN_RELAY === 'enabled' || (chainId === 31337 && env.DCN_RELAY === undefined),
     stopFile: env.DCN_RELAY_FILE,

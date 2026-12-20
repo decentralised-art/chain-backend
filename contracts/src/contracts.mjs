@@ -15,6 +15,7 @@ import {
   uint,
 } from './input.mjs';
 import { header, number, pinned, quantity } from './rpc.mjs';
+import { reserveWallets } from './projects.mjs';
 import { checkReference } from './reference.mjs';
 import { Journal, fingerprint, proposalOf, requestKey } from './journal.mjs';
 import { versionAt } from './discover.mjs';
@@ -121,7 +122,7 @@ function signedTransaction(raw) {
 
 export class Contracts {
   #ledger = Promise.resolve();
-  #verifiedCatalogue = false;
+  #release;
   #sending = new Map();
   #confirming = new Map();
   #journal;
@@ -152,10 +153,17 @@ export class Contracts {
     this.db = new DatabaseSync(dbPath);
     this.db.exec(schema);
     this.#journal = new Journal(this.db, chainId);
-    this.graph = new DependencyGraph(this.db, chainId, rpc);
+    this.graph = new DependencyGraph(this.db, chainId, rpc, { reference });
+    try {
+      this.#release = reserveWallets(chainId, allowedSenders ?? []);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   close() {
+    this.#release?.();
     this.db.close();
   }
 
@@ -359,7 +367,20 @@ export class Contracts {
     return original;
   }
 
+  #checkRecovery() {
+    if (this.recoveryBlocked)
+      throw problem(503, 'recovery_blocked', 'Reconcile restored wallets before issuing or relaying intents');
+  }
+
+  async #checkFunds(tx, replacement) {
+    const balance = await this.rpc('eth_getBalance', [tx.from, replacement ? 'latest' : 'pending']);
+    if (!/^0x[0-9a-f]{1,64}$/i.test(balance)) throw problem(502, 'bad_rpc_data', 'Invalid account balance');
+    if (BigInt(balance) < BigInt(tx.value) + BigInt(tx.gas_limit) * BigInt(tx.max_fee_per_gas))
+      throw problem(409, 'insufficient_funds', 'Balance does not cover value and maximum transaction fee');
+  }
+
   async prepare(b) {
+    this.#checkRecovery();
     const common = ['idempotency_key', 'replace_id', 'kind', 'chain_id', 'from', 'abi', 'args', 'value'];
     const creation = b.kind === 'deploy';
     check(creation || b.kind === 'write', 'kind should be deploy or write');
@@ -478,6 +499,8 @@ export class Contracts {
         2n * BigInt(base.baseFeePerGas) + priority
       ).toString();
     }
+    await this.#checkFunds(transaction, replaces);
+    this.#checkRecovery();
     const id = hexlify(randomBytes(32));
     let expires_at, replay;
     // The intent is the lease. A write transaction protects the first available
@@ -502,12 +525,13 @@ export class Contracts {
       } else {
         const unresolved = this.db
           .prepare(
-            `SELECT 1 FROM evm_intents i JOIN evm_outcomes o USING(id)
+            `SELECT 1 FROM evm_intents i LEFT JOIN evm_outcomes o USING(id)
         WHERE i.chain_id=? AND json_extract(i.payload,'$.transaction.from')=?
-        AND json_extract(i.payload,'$.transaction.nonce')>=? AND i.expires_at<=?
-        AND o.state IN ('unknown','pending','included','orphaned') LIMIT 1`
+        AND json_extract(i.payload,'$.transaction.nonce')>=?
+        AND i.tx_hash IS NOT NULL
+        AND (o.state IS NULL OR o.state IN ('unknown','pending','included','orphaned')) LIMIT 1`
           )
-          .get(this.chainId, from, transaction.nonce, timestamp);
+          .get(this.chainId, from, transaction.nonce);
         if (unresolved)
           throw problem(
             409,
@@ -537,6 +561,37 @@ export class Contracts {
       if (key) this.#journal.remember(key, digest, id);
     });
     return proposalOf(replay ? this.intent(replay) : { id, expires_at, transaction });
+  }
+
+  async preflight(b) {
+    this.#checkRecovery();
+    const before = this.status(b);
+    const intent = this.intent(before.id);
+    const tx = intent.transaction;
+    this.#checkSender(tx.from);
+    if (!['prepared', 'unknown'].includes(before.status))
+      throw problem(
+        409,
+        'proposal_inactive',
+        'Only a current preparation or an uncertain transaction can be checked'
+      );
+    await this.verifyChain();
+    const pending = number(await this.rpc('eth_getTransactionCount', [tx.from, 'pending']));
+    if (pending < tx.nonce) throw problem(409, 'nonce_gap', 'Resolve earlier nonces before signing');
+    if (intent.replaces) await this.#pendingAncestor(intent.replaces);
+    else if (pending > tx.nonce) throw problem(409, 'nonce_used', 'Nonce consumed. Reconcile this wallet.');
+    if (before.status === 'unknown' && (await this.rpc('eth_getTransactionByHash', [before.tx_hash])))
+      throw problem(409, 'submission_recorded', 'Transaction known. Confirm it before retrying.');
+    await this.#checkFunds(tx, intent.replaces);
+    this.#checkRecovery();
+    const current = this.status(b);
+    if (
+      current.status !== before.status ||
+      current.tx_hash !== before.tx_hash ||
+      current.attempts !== before.attempts
+    )
+      throw problem(409, 'proposal_changed', 'Proposal changed during preflight');
+    return { ...current, preflight: true };
   }
 
   status(b) {
@@ -569,52 +624,86 @@ export class Contracts {
   }
 
   async send(b) {
-    fields(b, ['id', 'raw_tx']);
+    this.#checkRecovery();
+    fields(b, ['id', 'raw_tx', 'retry_unknown']);
+    const retry = b.retry_unknown === undefined ? undefined : integer(b.retry_unknown, 'retry_unknown', 1);
     const intent = this.intent(b.id);
     const raw = bytes(b.raw_tx, MAX_BYTES + 4096, 'raw_tx');
     const tx = signedTransaction(raw);
     sameTransaction(intent.transaction, tx);
     this.#checkSender(intent.transaction.from);
+    if (intent.tx_hash && intent.tx_hash !== tx.hash)
+      throw problem(409, 'intent_conflict', 'Different transaction bound');
     const current = this.#sending.get(intent.id);
     if (current) {
       if (tx.hash !== current.hash)
         throw problem(409, 'intent_conflict', 'Different relay already in progress');
       return current.task;
     }
-    const task = this.#relay(intent, raw, tx).finally(() => this.#sending.delete(intent.id));
+    const task = this.#relay(intent, raw, tx, retry).finally(() => this.#sending.delete(intent.id));
     this.#sending.set(intent.id, { hash: tx.hash, task });
     return task;
   }
 
-  async #relay(intent, raw, tx) {
+  async #relay(intent, raw, tx, retry) {
     await this.verifyChain();
     const result = { status: 'pending', tx_hash: tx.hash, id: intent.id };
     const pending = number(await this.rpc('eth_getTransactionCount', [intent.transaction.from, 'pending']));
-    if (intent.tx_hash || pending > tx.nonce) {
-      if (await this.rpc('eth_getTransactionByHash', [tx.hash])) {
+    if (intent.tx_hash || pending > tx.nonce || retry !== undefined) {
+      const known = await this.rpc('eth_getTransactionByHash', [tx.hash]);
+      if (known) {
+        if (lower(known.hash) !== tx.hash) throw problem(502, 'bad_rpc_data', 'Unexpected transaction');
+        sameTransaction(intent.transaction, rpcTransaction(known));
+        if (known.blockHash && this.#journal.outcome(intent.id)?.status !== 'pending') {
+          const seen = await this.confirm({ id: intent.id, tx_hash: tx.hash });
+          return { ...result, status: seen.status };
+        }
         this.#write(() => {
           this.bind(intent.id, tx.hash);
-          if (!this.#journal.outcome(intent.id)) this.#journal.store(intent.id, 'pending', null, true);
+          const outcome = this.#journal.outcome(intent.id);
+          if (!outcome || ['prepared', 'unknown', 'orphaned'].includes(outcome.status))
+            this.#journal.store(intent.id, 'pending', null, true);
+          else result.status = outcome.status;
         });
         return result;
       }
     }
-    if (intent.expires_at <= now()) throw problem(409, 'expired', 'Prepare again or confirm by hash');
+    if (retry !== undefined) {
+      const state = this.#journal.status(intent);
+      if (intent.tx_hash !== tx.hash || state.status !== 'unknown' || state.attempts !== retry)
+        throw problem(409, 'retry_conflict', 'Retry requires the exact latest unknown attempt');
+      // A stale transaction lookup cannot authorize replay over an included receipt.
+      const observed = await this.confirm({ id: intent.id, tx_hash: tx.hash });
+      if (observed.status !== 'unknown') return { ...result, status: observed.status };
+    } else if (intent.expires_at <= now()) throw problem(409, 'expired', 'Prepare again or confirm by hash');
     if (pending < tx.nonce) throw problem(409, 'nonce_gap', 'Submit earlier nonces first, then retry');
     if (intent.replaces) await this.#pendingAncestor(intent.replaces);
     else if (pending > tx.nonce) throw problem(409, 'nonce_used', 'The nonce was consumed. Prepare again');
+    await this.#checkFunds(intent.transaction, intent.replaces);
+    this.#checkRecovery();
+    let ordinal;
     this.#write(() => {
       this.bind(intent.id, tx.hash);
-      this.#journal.claim(intent.id, tx.hash);
+      ordinal = this.#journal.claim(intent.id, tx.hash, retry);
     });
     try {
       const sent = await this.rpc('eth_sendRawTransaction', [raw]);
       if (lower(sent) !== tx.hash)
         throw problem(502, 'wrong_hash', 'Node returned the wrong transaction hash');
     } catch (err) {
+      // Only a structured validation rejection is definitive. Transport
+      // errors and earlier ambiguous attempts must keep the nonce reserved.
+      if (
+        (err.code === 'rpc_rejected' || Number.isInteger(err.code)) &&
+        /insufficient funds|doesn.t have enough funds/i.test(err.message)
+      ) {
+        this.#write(() => this.#journal.rejected(intent.id, ordinal, retry));
+        throw problem(409, 'insufficient_funds', 'Node rejected the transaction for insufficient funds');
+      }
       if (!/already known|known transaction:/i.test(err.message)) throw err;
     }
-    this.#write(() => this.#journal.accepted(intent.id));
+    this.#write(() => this.#journal.accepted(intent.id, ordinal));
+    result.status = this.#journal.outcome(intent.id).status;
     return result;
   }
 
@@ -635,53 +724,77 @@ export class Contracts {
     if (match) this.#journal.store(match.id, 'orphaned', null, true);
   }
 
-  async #reconcile(tip) {
-    const latest = this.db
-      .prepare(
-        'SELECT block_number,block_hash FROM evm_anchors WHERE chain_id=? ORDER BY block_number DESC LIMIT 1'
-      )
-      .get(this.chainId);
-    // Reject a lagging head report before it can erase a newer catalogue.
+  // The confirmation depth can shrink without changing a single block.
+  // Local snapshots are the only profile where an explicit height rewind
+  // is a supported chain operation, and even there the block must be gone.
+  async #rewound(height, tip) {
+    if (height <= tip) return false;
+    const latest = await header(this.rpc, 'latest');
     if (
-      latest &&
-      latest.block_number > tip &&
-      (this.chainId !== 31337 || (await header(this.rpc, 'latest')).number > tip + this.confirmations)
+      this.chainId === 31337 &&
+      !this.reference &&
+      latest.number < height &&
+      latest.number <= tip + this.confirmations
     )
-      throw problem(503, 'inconsistent_tip', 'Provider is behind a confirmed catalogue anchor');
+      return true;
+    throw problem(503, 'inconsistent_tip', 'RPC is behind a confirmed receipt. Refresh before continuing');
+  }
 
-    // A just-confirmed deployment on a new branch does not prove that
-    // earlier stored receipts are ancestors. Recheck our previous anchor too.
-    const last = this.#verifiedCatalogue;
-    const replaced = async (row) =>
-      row.block_number > tip || (await header(this.rpc, row.block_number)).hash !== row.block_hash;
+  async #canonicalBlock(height) {
+    const block = await header(this.rpc, height);
+    if (this.reference && (await header(this.reference, height)).hash !== block.hash)
+      throw problem(503, 'provider_disagreement', 'Nodes disagree about the receipt block');
+    return block;
+  }
+
+  async assertCatalogue(tip) {
+    const point = this.#journal.checkpoint();
+    if (point.number === null) return null;
+    const confirmed = tip ?? (await this.tip());
     if (
-      latest &&
-      (!last || (await replaced(latest)) || (last.block_hash !== latest.block_hash && (await replaced(last))))
-    ) {
-      const rows = this.db
-        .prepare(
-          `
-        SELECT c.address,i.tx_hash,a.block_number,a.block_hash FROM evm_anchors a
-        JOIN evm_intents i USING(id) LEFT JOIN evm_contracts c ON c.tx_hash=i.tx_hash
-        WHERE a.chain_id=? ORDER BY a.block_number DESC
-      `
-        )
-        .all(this.chainId);
-      const stale = [];
-      let block;
-      for (const row of rows) {
-        if (row.block_number <= tip) {
-          if (block?.number !== row.block_number) block = await header(this.rpc, row.block_number);
-          if (block.hash === row.block_hash) continue;
-        }
-        stale.push(row);
-      }
-      this.#write(() => {
-        for (const row of stale) this.#orphan(row);
-      });
-    }
-    this.#verifiedCatalogue = latest;
+      point.verified !== point.revision ||
+      point.number > confirmed ||
+      (await this.#canonicalBlock(point.number)).hash !== point.hash ||
+      this.#journal.checkpoint().revision !== point.revision
+    )
+      throw problem(503, 'catalogue_stale', 'Catalogue needs canonical reconciliation');
+    return { number: point.number, hash: point.hash };
+  }
 
+  async #verifyAnchors(tip) {
+    const point = this.#journal.checkpoint();
+    if (point.number === null) return;
+    const rewind = await this.#rewound(point.number, tip);
+    const head = await this.#canonicalBlock(Math.min(tip, point.number));
+    if (!rewind && point.verified === point.revision && head.hash === point.hash) return;
+
+    // Unverified imports, concurrent confirmations and branch changes need
+    // a scan. Check each distinct height once with bounded concurrency.
+    const rows = this.db
+      .prepare(
+        `SELECT c.address,i.tx_hash,a.block_number,a.block_hash
+      FROM evm_anchors a JOIN evm_intents i USING(id) LEFT JOIN evm_contracts c ON c.tx_hash=i.tx_hash
+      WHERE a.chain_id=? ORDER BY a.block_number DESC`
+      )
+      .all(this.chainId);
+    const heights = [...new Set(rows.map((r) => r.block_number))].filter((n) => n < head.number);
+    const canonical = new Map([[head.number, head.hash]]);
+    for (let i = 0; i < heights.length; i += 8) {
+      const blocks = await Promise.all(heights.slice(i, i + 8).map((n) => this.#canonicalBlock(n)));
+      for (const block of blocks) canonical.set(block.number, block.hash);
+    }
+    if ((await this.#canonicalBlock(head.number)).hash !== head.hash)
+      throw problem(409, 'reorg', 'Chain changed during catalogue reconciliation');
+    this.#write(() => {
+      if (this.#journal.checkpoint().revision !== point.revision)
+        throw problem(503, 'catalogue_stale', 'Catalogue changed during reconciliation');
+      for (const row of rows) if (canonical.get(row.block_number) !== row.block_hash) this.#orphan(row);
+      this.#journal.certify();
+    });
+  }
+
+  async #reconcile(tip) {
+    await this.#verifyAnchors(tip);
     // Includes stamped relay attempts, interrupted enrichment, submitted
     // external transactions, old schema rows and reorgs. Never re-sign here.
     for (const job of this.#journal.due()) {
@@ -693,6 +806,8 @@ export class Contracts {
         console.warn('EVM receipt reconciliation deferred', err.code);
       }
     }
+    const point = this.#journal.checkpoint();
+    if (point.verified !== point.revision) await this.#verifyAnchors(tip);
   }
 
   async confirm(b) {
@@ -733,7 +848,7 @@ export class Contracts {
     const found = block?.transactions?.find((t) => lower(t.from) === from && number(t.nonce) === nonce);
     if (!found || !isHexString(found.hash, 32) || lower(found.hash) === txHash) return false;
     if (
-      (await header(this.rpc, low)).hash !== lower(block.hash) ||
+      (await this.#canonicalBlock(low)).hash !== lower(block.hash) ||
       lower(found.blockHash) !== lower(block.hash)
     )
       throw problem(409, 'reorg', 'Replacement block changed');
@@ -762,10 +877,14 @@ export class Contracts {
     else if (old?.status === 'orphaned') result.status = 'orphaned';
     // Do not bind a caller-supplied hash without checking the signed payload.
     if (!tx && !intent.tx_hash) return result;
-    if (old?.confirmation?.block_hash && ['mined', 'reverted'].includes(old.status)) {
+    if (old?.confirmation?.block_hash && ['mined', 'reverted', 'included'].includes(old.status)) {
       const { block_number, block_hash, contract_address } = old.confirmation;
-      if (block_number > tip || (await header(this.rpc, block_number)).hash === block_hash)
-        throw problem(503, 'incomplete_receipt', 'Previously confirmed receipt is temporarily unavailable');
+      const height = old.status === 'included' ? (await header(this.rpc, 'latest')).number : tip;
+      if (
+        !(await this.#rewound(block_number, height)) &&
+        (await this.#canonicalBlock(block_number)).hash === block_hash
+      )
+        throw problem(503, 'incomplete_receipt', 'Previously observed receipt is temporarily unavailable');
       if (result.status === 'unknown') result.status = 'orphaned';
       this.#write(() => this.#orphan({ tx_hash: txHash, block_hash, address: contract_address }));
     }
@@ -774,10 +893,7 @@ export class Contracts {
       this.#journal.store(intent.id, result.status, result, result.status !== 'replaced');
       // A replacement may itself be orphaned. Its block is evidence for
       // the status only, and is never attributed to the old receipt.
-      if (replacement)
-        this.db
-          .prepare('INSERT OR REPLACE INTO evm_anchors VALUES(?,?,?,?)')
-          .run(intent.id, this.chainId, replacement.number, replacement.hash);
+      if (replacement) this.#journal.anchor(intent.id, replacement);
     });
     return result;
   }
@@ -785,7 +901,7 @@ export class Contracts {
   async #record(intent, txHash, tip) {
     const receipt = await this.rpc('eth_getTransactionReceipt', [txHash]);
     if (!receipt) return this.#missing(intent, txHash, tip);
-    const block = await header(this.rpc, number(receipt.blockNumber));
+    const block = await this.#canonicalBlock(number(receipt.blockNumber));
     if (block.hash !== lower(receipt.blockHash) || lower(receipt.transactionHash) !== txHash)
       throw problem(409, 'reorg', 'Receipt does not match the canonical block');
     const submitted = await this.rpc('eth_getTransactionByHash', [txHash]);
@@ -821,13 +937,15 @@ export class Contracts {
     // Commit the chain outcome first. A failed enrichment is separately
     // retryable, and must never turn a valid receipt into a failed transaction.
     const previous = this.#journal.outcome(intent.id)?.confirmation;
-    if (
-      previous?.block_hash === block.hash &&
-      result.status === 'included' &&
-      ['mined', 'reverted'].includes(previous.status) &&
-      (await header(this.rpc, 'latest')).number > tip + this.confirmations
-    )
-      throw problem(503, 'inconsistent_tip', 'RPC block number is behind its own latest header');
+    if (previous?.block_hash && ['mined', 'reverted'].includes(previous.status)) {
+      const rewind = await this.#rewound(previous.block_number, tip);
+      if (
+        !rewind &&
+        previous.block_hash !== block.hash &&
+        (await this.#canonicalBlock(previous.block_number)).hash === previous.block_hash
+      )
+        throw problem(409, 'reorg', 'Previous receipt still belongs to the canonical branch');
+    }
     const unchanged = previous?.block_hash === block.hash && previous?.status === result.status;
     if (
       unchanged &&
@@ -835,11 +953,21 @@ export class Contracts {
       previous.observation_status === 'registered'
     )
       return previous;
+    const point = this.#journal.checkpoint();
+    // Extend the verified prefix only if both it and this receipt belong
+    // to the current branch. Otherwise reconciliation will rescan it.
+    const verified =
+      point.number === null ||
+      (point.revision === point.verified &&
+        point.number <= tip &&
+        (point.hash === block.hash || (await this.#canonicalBlock(point.number)).hash === point.hash));
     this.#write(() => {
+      const stable = verified && point.revision === this.#journal.checkpoint().revision;
       this.bind(intent.id, txHash);
       const prior = this.db.prepare('SELECT * FROM evm_contracts WHERE tx_hash=?').get(txHash);
       if (prior && (prior.block_hash !== block.hash || result.status !== 'mined')) this.#orphan(prior);
       this.#journal.store(intent.id, result.status, result, catalogue || result.status === 'included');
+      if (stable) this.#journal.certify();
     });
     if (!catalogue || result.status === 'included') return result;
 
@@ -873,7 +1001,7 @@ export class Contracts {
           info.version_status = 'unknown';
           result.warnings = ['abi_version_unknown'];
         }
-        if ((await header(this.rpc, block.number)).hash !== block.hash)
+        if ((await this.#canonicalBlock(block.number)).hash !== block.hash)
           throw problem(409, 'reorg', 'Deployment block changed');
         this.#write(() => {
           const prior = this.db
@@ -906,27 +1034,49 @@ export class Contracts {
             .run(this.chainId, txHash);
         });
         result.catalogue_status = 'registered';
+        const conflicts = [];
         try {
-          this.#write(() => this.graph.register(deployed, abi, dependencies, { ...block, tx_hash: txHash }));
-          result.observation_status = 'registered';
-        } catch (error) {
-          result.observation_status = error.code === 'role_conflict' ? 'conflict' : 'failed';
-          (result.warnings ??= []).push(
-            error.code === 'role_conflict' ? 'role_conflict' : 'observation_failed'
-          );
-          retry = result.observation_status === 'failed';
+          this.#write(() => {
+            for (const rule of dependencies) {
+              this.db.exec('SAVEPOINT declare_role');
+              try {
+                this.graph.register(deployed, abi, [rule], { ...block, tx_hash: txHash });
+              } catch (error) {
+                this.db.exec('ROLLBACK TO declare_role');
+                if (error.code !== 'role_conflict') throw error;
+                conflicts.push(rule.role);
+              } finally {
+                this.db.exec('RELEASE declare_role');
+              }
+            }
+          });
+          result.observation_status = conflicts.length ? 'conflict' : 'registered';
+          if (conflicts.length) {
+            result.dependency_conflicts = conflicts;
+            (result.warnings ??= []).push('role_conflict');
+          }
+        } catch {
+          result.observation_status = 'failed';
+          (result.warnings ??= []).push('observation_failed');
+          retry = true;
         }
       }
     } catch (error) {
       if (error.code === 'reorg') {
-        this.#write(() => this.#orphan({ tx_hash: txHash, block_hash: block.hash, address: deployed }));
+        if ((await this.#canonicalBlock(block.number)).hash !== block.hash)
+          this.#write(() => this.#orphan({ tx_hash: txHash, block_hash: block.hash, address: deployed }));
         throw error;
       }
       retry = true;
       result.catalogue_status = 'failed';
       result.warnings = ['catalogue_unavailable'];
     }
-    this.#write(() => this.#journal.store(intent.id, result.status, result, retry));
+    this.#write(() => {
+      const current = this.#journal.outcome(intent.id);
+      if (current?.confirmation?.block_hash !== block.hash)
+        throw problem(409, 'reorg', 'Receipt changed during enrichment');
+      this.#journal.store(intent.id, result.status, result, retry);
+    });
     return result;
   }
 }

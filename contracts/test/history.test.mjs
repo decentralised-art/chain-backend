@@ -522,6 +522,32 @@ test('factory discovery indexes successful CREATE and CREATE2 by outer selector,
   assert.ok(items.every((i) => i.tx_hash === tx && i.creator === factory && i.selector === selector));
   assert.equal((await index.creations({ selector: '0xfefefefe' })).items.length, 0);
   assert.ok((await index.execution(tx)).frames.some((f) => f.op === 'CREATE' && f.reverted));
+  const read = new Interface(['function value() view returns (uint256)']).encodeFunctionData('value');
+  const baseline = await rpc('evm_snapshot');
+  await send(items[1].address, read);
+  await assert.rejects(send(items[0].address, '0xfefefefe'));
+  assert.equal((await index.advance(network)).complete, true);
+  const search = { creator: factory, strict: true, selector: read };
+  const calls = await index.creations(search);
+  assert.deepEqual(
+    calls.items.map((i) => [i.address, i.selector, i.used, i.matched_usage]),
+    [[items[1].address, selector, true, true]],
+  );
+  assert.equal((await index.creations({ ...search, selector_scope: 'creation' })).items.length, 0);
+  assert.equal((await index.creations({ ...search, selector_scope: 'usage' })).items.length, 1);
+  assert.equal((await index.creations({ selector: '0xfefefefe' })).items.length, 0);
+  assert.deepEqual(
+    (await index.creations({ creator: factory, used: false })).items.map((i) => i.address),
+    [items[0].address],
+  );
+  await assert.rejects(index.creations({ selector_scope: 'usage' }), { status: 400 });
+  await assert.rejects(index.creations({ selector: read, selector_scope: 'unknown' }), { status: 400 });
+  await assert.rejects(index.creations({ used: 1 }), { status: 400 });
+  await rpc('evm_revert', [baseline]);
+  await rpc('evm_mine');
+  await rpc('evm_mine');
+  assert.equal((await index.advance(network)).complete, true);
+  assert.equal((await index.creations(search)).items.length, 0);
 });
 
 test('legacy traces require replay, preserve receipt evidence and recover the same values', async (t) => {
@@ -575,4 +601,232 @@ test('the prepared preview reflects changed state and rejects an unrepresentable
   await rpc('hardhat_setCode', [to, '0x485f5260205ff3']);
   await rpc('evm_mine');
   await assert.rejects(simulate(svc, request), { code: 'incomplete_evidence' });
+});
+
+test('omitted child frames leave receipts available but block strict history and simulation until repair', async (t) => {
+  const { rpc, index, svc, send, restart } = await setup(t);
+  const target = Wallet.createRandom().address.toLowerCase();
+  const child = Wallet.createRandom().address.toLowerCase();
+  await rpc('hardhat_setCode', [target, '0x6000600060006000600073' + child.slice(2) + '5af15000']);
+  await rpc('hardhat_setCode', [child, '0x602a60005500']);
+  await rpc('evm_mine');
+  const hash = await send(target);
+  assert.equal(BigInt(await rpc('eth_getStorageAt', [child, '0x0', 'latest'])), 42n);
+  svc.rpc = index.rpc = async (method, params) => {
+    const value = await rpc(method, params);
+    if (method === 'debug_traceTransaction' || method === 'debug_traceCall')
+      value.structLogs = value.structLogs.filter((x) => x.depth === 1);
+    return value;
+  };
+  const failed = await index.advance(network);
+  assert.equal(failed.complete, false);
+  assert.deepEqual(failed.verified_through, { headers: 2, receipts: 2, frames: 1, accesses: 1 });
+  assert.equal(failed.error, 'incomplete_evidence');
+  assert.equal((await index.execution(hash, { receipt_only: true })).success, true);
+  await assert.rejects(index.execution(hash), { code: 'trace_pending' });
+  for (const kind of ['call', 'access', 'all'])
+    await assert.rejects(index.observations(child, { kind, strict: true }), { code: 'incomplete_range' });
+  await assert.rejects(index.creations({ strict: true }), { code: 'incomplete_range' });
+  await assert.rejects(simulate(svc, { ...network, to: target, data: '0x' }), {
+    code: 'incomplete_evidence',
+  });
+  const repaired = restart();
+  assert.equal((await repaired.advance(network)).complete, true);
+  const result = await repaired.execution(hash);
+  assert.deepEqual(
+    result.accesses.map((a) => [a.to, BigInt(a.value)]),
+    [[child, 42n]],
+  );
+  // An older trace checkpoint cannot certify an empty child during an upgrade.
+  repaired.db.exec('DROP TABLE evm_history_evidence');
+  const migrated = restart();
+  assert.equal((await migrated.status()).error, 'legacy_retrace');
+  assert.equal((await migrated.execution(hash, { receipt_only: true })).success, true);
+  await assert.rejects(migrated.execution(hash), { code: 'trace_pending' });
+  assert.equal((await migrated.advance(network)).complete, true);
+  assert.deepEqual(await migrated.execution(hash), result);
+});
+
+test('a failed prefix without a terminal step is never a full record of a reverted write', async (t) => {
+  const { rpc, index, svc, send } = await setup(t);
+  const to = Wallet.createRandom().address;
+  await rpc('hardhat_setCode', [to, '0x602a60005560006000fd']);
+  await rpc('evm_mine');
+  await assert.rejects(send(to));
+  const [hash] = (await rpc('eth_getBlockByNumber', ['latest', false])).transactions;
+  svc.rpc = index.rpc = async (method, params) => {
+    const value = await rpc(method, params);
+    if (method === 'debug_traceTransaction' || method === 'debug_traceCall') {
+      assert.equal(value.failed, true);
+      value.structLogs = value.structLogs.slice(0, 2);
+    }
+    return value;
+  };
+  const status = await index.advance(network);
+  assert.equal(status.error, 'invalid_trace');
+  assert.equal((await index.execution(hash, { receipt_only: true })).success, false);
+  await assert.rejects(index.observations(to, { strict: true, kind: 'access' }), {
+    code: 'incomplete_range',
+  });
+  await assert.rejects(simulate(svc, { ...network, to, data: '0x' }), { code: 'invalid_trace' });
+  svc.rpc = index.rpc = rpc;
+  assert.equal((await index.advance(network)).complete, true);
+  const result = await index.execution(hash);
+  assert.equal(result.success, false);
+  assert.deepEqual(
+    result.accesses.map((a) => [a.op, BigInt(a.value), a.reverted]),
+    [['SSTORE', 42n, true]],
+  );
+});
+
+test('prepared simulation checks maximum total cost at the exact requested block', async (t) => {
+  const { rpc, svc, account } = await setup(t);
+  const from = account.address,
+    to = Wallet.createRandom().address;
+  await rpc('hardhat_setCode', [to, '0x00']);
+  await rpc('evm_mine');
+  const intent = await svc.prepare({ ...network, from, to, kind: 'write', value: '7', data: '0x' });
+  const price = BigInt(intent.transaction.gas_limit) * BigInt(intent.transaction.max_fee_per_gas) + 7n;
+  const request = { ...network, intent_id: intent.id };
+  for (const amount of [0n, price - 1n]) {
+    await rpc('hardhat_setBalance', [from, toQuantity(amount)]);
+    await rpc('evm_mine');
+    await assert.rejects(simulate(svc, request), { status: 409, code: 'insufficient_funds' });
+  }
+  await rpc('hardhat_setBalance', [from, toQuantity(price)]);
+  await rpc('evm_mine');
+  const funded = await simulate(svc, request);
+  assert.equal(funded.success, true);
+  assert.equal(funded.assumptions.balance, String(price));
+  assert.equal(funded.assumptions.max_total_cost, String(price));
+  await assert.rejects(simulate(svc, { ...request, block: 2 }), { code: 'insufficient_funds' });
+});
+
+test('64 MiB recovery replays a 208730-step trace with the bounded JSON adapter, without raising normal limits', async (t) => {
+  const { rpc, index, svc, send } = await setup(t);
+  const to = Wallet.createRandom().address;
+  await rpc('hardhat_setCode', [to, '0x60685b' + '5f50'.repeat(1000) + '600190038060025700']);
+  await rpc('evm_mine');
+  const hash = await send(to);
+  const normal = await send(Wallet.createRandom().address);
+  const { rpcFor, traceTransaction } = await import('../src/rpc.mjs');
+  const sizes = [];
+  let excessive = false;
+  const chunk = Buffer.alloc(1024 * 1024);
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    if (excessive) return { ok: true, body: Array(65).fill(chunk) };
+    const { id, method, params } = JSON.parse(body);
+    const result = await rpc(method, params);
+    if (method === 'debug_traceTransaction' && params[0] === hash)
+      assert.equal(result.structLogs.length, 208730);
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  const provider = rpcFor('http://127.0.0.1:1');
+  svc.rpc = index.rpc = (method, params) => provider(method, params, (size) => sizes.push(size));
+  assert.equal((await index.advance(network)).error, 'too_large');
+  assert.equal((await index.execution(normal)).trace_available, true);
+  assert.equal((await index.execution(hash, { receipt_only: true })).success, true);
+  assert.equal((await index.advance({ ...network, retry_heavy: true })).complete, true);
+  assert.equal((await index.execution(hash)).trace_available, true);
+  assert.equal(sizes.filter((n) => n > 32 * 1024 * 1024).length, 2);
+  excessive = true;
+  const before = sizes.length;
+  await Promise.all([
+    assert.rejects(traceTransaction(svc.rpc, [], { heavy: true }), { code: 'too_large' }),
+    assert.rejects(svc.rpc('debug_traceTransaction', []), { code: 'too_large' }),
+    assert.rejects(svc.rpc('debug_traceCall', []), { code: 'too_large' }),
+    assert.rejects(traceTransaction(svc.rpc, [], { parallel: true }), { code: 'too_large' }),
+  ]);
+  assert.deepEqual(
+    sizes
+      .slice(before)
+      .map((n) => n / 1024 / 1024)
+      .sort((a, b) => a - b),
+    [9, 33, 33, 65],
+  );
+});
+
+test('parallel trace batches are bounded, ordered and discard all partial results before returning', async (t) => {
+  const { rpc, index, svc, send } = await setup(t);
+  const to = Wallet.createRandom().address;
+  await rpc('hardhat_setCode', [to, '0x4360005500']);
+  await rpc('evm_setAutomine', [false]);
+  const hashes = [];
+  for (let i = 0; i < 9; ++i) hashes.push(await send(to));
+  await rpc('evm_mine');
+  let active = 0,
+    peak = 0,
+    fail = true;
+  svc.rpc = index.rpc = async (method, params) => {
+    if (method !== 'debug_traceTransaction') return rpc(method, params);
+    peak = Math.max(peak, ++active);
+    try {
+      if (fail && params[0] === hashes[2]) return null;
+      await new Promise((resolve) => setImmediate(resolve));
+      return await rpc(method, params);
+    } finally {
+      --active;
+    }
+  };
+  assert.equal((await index.advance(network)).gap_count, 1);
+  assert.equal(active, 0);
+  assert.equal((await index.observations(to, { direction: 'in' })).total, 0);
+  fail = false;
+  assert.equal((await index.advance(network)).complete, true);
+  assert.equal(peak, 4);
+  assert.equal(active, 0);
+  const incoming = await index.observations(to, { direction: 'in', strict: true });
+  assert.deepEqual(
+    incoming.items.map((i) => i.tx_hash),
+    hashes,
+  );
+});
+
+test('changing from one provider to two requires replay and preserves first gap age across repairs', async (t) => {
+  const { rpc, index, svc, send } = await setup(t);
+  const to = Wallet.createRandom().address;
+  await rpc('hardhat_setCode', [to, '0x3450602a60005500']);
+  await rpc('evm_mine');
+  const hash = await send(to);
+  assert.equal((await index.advance(network)).evidence_source, 'primary');
+  assert.equal((await simulate(svc, { ...network, to, data: '0x' })).evidence_source, 'primary');
+  svc.genesisHash = (await rpc('eth_getBlockByNumber', ['0x0', false])).hash;
+  let mode = 'output';
+  svc.reference = async (method, params) => {
+    const value = await rpc(method, params);
+    if (method === 'debug_traceTransaction' || method === 'debug_traceCall') {
+      if (mode === 'output') value.returnValue = 'abcd';
+      if (mode === 'result') value.failed = true;
+      if (mode === 'gas') value.gas++;
+      if (mode === 'opcode') value.structLogs[0].op = 'CALLDATASIZE';
+      if (mode === 'slot') {
+        const store = value.structLogs.find((log) => log.op === 'SSTORE');
+        store.stack[store.stack.length - 1] = '1';
+      }
+    }
+    return value;
+  };
+  const compared = new ExecutionIndex(svc);
+  await assert.rejects(index.advance(network), { code: 'index_profile' });
+  assert.equal((await compared.status()).complete, false);
+  await assert.rejects(compared.execution(hash), { code: 'trace_pending' });
+  assert.equal((await compared.execution(hash, { receipt_only: true })).success, true);
+  svc.db.exec('UPDATE evm_history_gaps SET first_seen=first_seen-7000');
+  for (const fault of ['output', 'result', 'gas', 'slot', 'opcode']) {
+    mode = fault;
+    const status = await compared.advance({ ...network, retry_heavy: true });
+    assert.equal(status.error, 'incomplete_evidence');
+    assert.ok(status.oldest_gap_seconds >= 7);
+    await assert.rejects(compared.observations(to, { strict: true, kind: 'access' }), {
+      code: 'incomplete_range',
+    });
+    await assert.rejects(simulate(svc, { ...network, to, data: '0x' }), { code: 'incomplete_evidence' });
+  }
+  mode = 'agree';
+  const repaired = await compared.advance({ ...network, retry_heavy: true });
+  assert.equal(repaired.complete, true);
+  assert.equal(repaired.evidence_source, 'compared');
+  assert.equal(repaired.oldest_gap_seconds, null);
+  assert.equal(BigInt((await compared.execution(hash)).accesses[0].value), 42n);
+  assert.equal((await new ExecutionIndex(svc).status()).complete, true);
 });

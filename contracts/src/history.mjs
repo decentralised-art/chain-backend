@@ -34,10 +34,22 @@ CREATE TABLE IF NOT EXISTS evm_history_progress (
   transactions INTEGER NOT NULL,
   receipt_count INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS evm_history_evidence (
+  chain_id INTEGER PRIMARY KEY,
+  profile INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evm_invocations (
+  chain_id INTEGER NOT NULL,height INTEGER NOT NULL,tx_index INTEGER NOT NULL,step INTEGER NOT NULL,
+  target TEXT NOT NULL, selector TEXT,
+  PRIMARY KEY(chain_id,height,tx_index,step),
+  FOREIGN KEY(chain_id,height,tx_index) REFERENCES evm_executions(chain_id,height,tx_index) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS evm_invocation_target ON evm_invocations(chain_id,target,height,tx_index,step);
+CREATE INDEX IF NOT EXISTS evm_invocation_selector ON evm_invocations(chain_id,selector,target,height,tx_index,step);
 CREATE TABLE IF NOT EXISTS evm_history_gaps (
   chain_id INTEGER NOT NULL, height INTEGER NOT NULL,
   error TEXT NOT NULL, attempts INTEGER NOT NULL, category TEXT NOT NULL, receipts INTEGER NOT NULL,
-  next_retry INTEGER NOT NULL,
+  next_retry INTEGER NOT NULL, first_seen INTEGER NOT NULL,
   PRIMARY KEY(chain_id,height),
   FOREIGN KEY(chain_id,height) REFERENCES evm_history_blocks(chain_id,height) ON DELETE CASCADE
 );
@@ -102,6 +114,7 @@ export class ExecutionIndex {
     this.svc = svc;
     this.chain = svc.chainId;
     this.rpc = svc.rpc;
+    this.reference = svc.reference;
     this.db = svc.db;
     this.first = integer(first, 'first block');
     const { db, chain } = this;
@@ -109,6 +122,15 @@ export class ExecutionIndex {
     if (!initialize) return;
     db.exec(schema);
     atomic(db, () => {
+      if (
+        !db
+          .prepare('PRAGMA table_info(evm_history_gaps)')
+          .all()
+          .some((column) => column.name === 'first_seen')
+      ) {
+        db.exec('ALTER TABLE evm_history_gaps ADD COLUMN first_seen INTEGER NOT NULL DEFAULT 0');
+        db.prepare('UPDATE evm_history_gaps SET first_seen=?').run(Date.now());
+      }
       if (svc.genesisHash)
         db.prepare('INSERT OR IGNORE INTO evm_history_config(chain_id,genesis,first) VALUES(?,?,?)').run(
           chain,
@@ -116,14 +138,27 @@ export class ExecutionIndex {
           this.first,
         );
       const created = db.prepare('INSERT OR IGNORE INTO evm_history_progress VALUES (?,1,0,0)').run(chain);
-      if (!created.changes) return;
+      const evidence = db.prepare('SELECT profile FROM evm_history_evidence WHERE chain_id=?').get(chain);
+      if (evidence && ![1, 2].includes(evidence.profile))
+        throw problem(409, 'index_profile', 'Unknown history evidence version');
+      const profile = this.reference ? 2 : 1;
+      if (!created.changes && evidence?.profile === profile) return;
+      db.prepare('INSERT OR REPLACE INTO evm_history_evidence VALUES (?,?)').run(chain, profile);
+      // A primary-only checkpoint must be replayed before it can advertise
+      // comparison. Already compared traces also satisfy primary-only policy.
+      if (!created.changes && evidence?.profile === 2 && profile === 1) {
+        this.#recount();
+        return;
+      }
+      for (const table of ['evm_created', 'evm_invocations', 'evm_observations'])
+        db.prepare('DELETE FROM ' + table + ' WHERE chain_id=?').run(chain);
       // Receipts alone do not verify writes or empty traces. Require replay
       // for populated blocks without an evidence checkpoint.
       db.prepare(
-        `INSERT INTO evm_history_gaps
-        SELECT chain_id,height,'legacy_retrace',0,'evidence',1,0 FROM evm_history_blocks
+        `INSERT OR IGNORE INTO evm_history_gaps
+        SELECT chain_id,height,'legacy_retrace',0,'evidence',1,0,? FROM evm_history_blocks
         WHERE chain_id=? AND tx_count>0`,
-      ).run(chain);
+      ).run(Date.now(), chain);
       this.#recount();
     });
   }
@@ -132,7 +167,16 @@ export class ExecutionIndex {
     return this.db.prepare('SELECT * FROM evm_history_config WHERE chain_id=?').get(this.chain);
   }
 
+  #checkEvidence() {
+    const current = this.db
+      .prepare('SELECT profile FROM evm_history_evidence WHERE chain_id=?')
+      .get(this.chain);
+    if (current?.profile !== (this.reference ? 2 : 1))
+      throw problem(409, 'index_profile', 'Trace policy changed. Reopen this index.');
+  }
+
   #progress() {
+    this.#checkEvidence();
     return this.db.prepare('SELECT * FROM evm_history_progress WHERE chain_id=?').get(this.chain);
   }
 
@@ -269,14 +313,29 @@ export class ExecutionIndex {
             .get(this.chain, last).n
         : gaps.length;
     const firstGap = gaps[0];
+    const oldest = firstGap
+      ? this.db
+          .prepare('SELECT min(first_seen) started FROM evm_history_gaps WHERE chain_id=? AND height<=?')
+          .get(this.chain, last).started
+      : null;
     const through = firstGap ? firstGap.block_number - 1 : last;
+    const missingReceipt = this.db
+      .prepare('SELECT min(height) h FROM evm_history_gaps WHERE chain_id=? AND height<=? AND receipts=0')
+      .get(this.chain, last).h;
+    const verified = (height) => (height < this.first ? null : height);
     const failed = state?.failed_block != null && state.failed_block <= tip && state.failed_block > last;
     const count = stale ? this.#counts(last) : progress;
     return {
       chain_id: this.chain,
       from_block: this.first,
       tip,
-      indexed_through: through >= this.first ? through : null,
+      indexed_through: verified(through),
+      verified_through: {
+        headers: verified(last),
+        receipts: verified(missingReceipt === null ? last : missingReceipt - 1),
+        frames: verified(through),
+        accesses: verified(through),
+      },
       block_hash: through >= this.first ? this.#stored(through) : null,
       complete: !stale && through === tip && through >= this.first && !failed,
       transactions: count.transactions,
@@ -287,6 +346,8 @@ export class ExecutionIndex {
       revision: progress.revision,
       stale,
       source_state,
+      evidence_source: this.reference ? 'compared' : 'primary',
+      oldest_gap_seconds: oldest === null ? null : Math.max(0, Math.floor((Date.now() - oldest) / 1000)),
       gap_count,
       gaps,
     };
@@ -299,7 +360,9 @@ export class ExecutionIndex {
     const insertRow = db.prepare(`INSERT INTO evm_observations
       (chain_id,height,tx_index,step,ordinal,kind,sender,target,body) VALUES(?,?,?,?,?,?,?,?,?)`);
     const create = db.prepare('INSERT INTO evm_created VALUES(?,?,?,?,?,?,?,?)');
+    const invoke = db.prepare('INSERT INTO evm_invocations VALUES(?,?,?,?,?,?)');
     atomic(db, () => {
+      this.#checkEvidence();
       const height = block.number;
       const keepReceipts = previous?.receipts && !block.receipts;
       if (!keepReceipts) {
@@ -316,14 +379,13 @@ export class ExecutionIndex {
             insertRow.run(chain, height, i, ...row);
             if (row[2] !== 'call') continue;
             const frame = JSON.parse(row[5]);
-            if (
-              (frame.op === 'CREATE' || frame.op === 'CREATE2') &&
-              frame.success &&
-              !frame.reverted &&
-              frame.to &&
-              frame.from
-            )
+            if (!frame.success || frame.reverted || !frame.to || !frame.from) continue;
+            if (frame.op === 'CREATE' || frame.op === 'CREATE2') {
               create.run(chain, height, i, frame.step, frame.to, frame.from, selector, row[5]);
+            } else {
+              // There is no calldata for an inner frame in the memory-free profile.
+              invoke.run(chain, height, i, frame.step, frame.to, frame.op === 'TX' ? selector : null);
+            }
           }
         }
         db.prepare(
@@ -340,7 +402,7 @@ export class ExecutionIndex {
         const { error, category } = block.failure;
         const attempts = (previous?.attempts ?? 0) + 1;
         const wait = attempts === 1 ? 0 : Math.min(3600, 2 ** Math.min(12, attempts));
-        db.prepare('INSERT OR REPLACE INTO evm_history_gaps VALUES (?,?,?,?,?,?,?)').run(
+        db.prepare('INSERT OR REPLACE INTO evm_history_gaps VALUES (?,?,?,?,?,?,?,?)').run(
           chain,
           height,
           error,
@@ -348,6 +410,7 @@ export class ExecutionIndex {
           category,
           Number(keepReceipts || block.receipts),
           Date.now() + wait * 1000,
+          previous?.first_seen ?? Date.now(),
         );
       }
       if (!previous)
@@ -376,10 +439,10 @@ export class ExecutionIndex {
       heavy ||= expensive;
       ++used;
       try {
-        const block = await captureBlock(this.rpc, g.height, g.parent, g.hash, expensive);
+        const block = await captureBlock(this.rpc, g.height, g.parent, g.hash, expensive, this.reference);
         this.#commit(block, g);
       } catch (e) {
-        if (e.code === 'reorg') throw e;
+        if (e.code === 'reorg' || e.code === 'index_profile') throw e;
         const { error, category } = diagnostic(e);
         db.prepare(
           `UPDATE evm_history_gaps SET error=?,category=?,attempts=attempts+1,next_retry=?
@@ -405,11 +468,12 @@ export class ExecutionIndex {
       let parent = this.#stored(view.last);
       for (let n = start; n <= view.tip && n < start + max - spent; n++) {
         try {
-          const block = await captureBlock(this.rpc, n, parent, null);
+          const block = await captureBlock(this.rpc, n, parent, null, false, this.reference);
           this.#commit(block, null);
           parent = block.hash;
         } catch (e) {
           // Without a trustworthy header no descendant can be anchored.
+          if (e.code === 'index_profile') throw e;
           const { error } = diagnostic(e);
           this.db
             .prepare('UPDATE evm_history_config SET failed_block=?,error=? WHERE chain_id=?')
@@ -574,7 +638,18 @@ export class ExecutionIndex {
   }
 
   async creations(query = {}) {
-    const { creator, address: target, selector, limit = 50, strict = false } = query;
+    const {
+      creator,
+      address: target,
+      selector,
+      selector_scope = 'any',
+      used,
+      limit = 50,
+      strict = false,
+    } = query;
+    check(['any', 'creation', 'usage'].includes(selector_scope), 'Invalid selector_scope');
+    check(selector !== undefined || selector_scope === 'any', 'Selector scope requires a selector');
+    check(used === undefined || typeof used === 'boolean', 'Invalid used flag');
     integer(limit, 'limit', 1, 200);
     check(typeof strict === 'boolean', 'Invalid strict flag');
     check(
@@ -584,23 +659,56 @@ export class ExecutionIndex {
     const filters = {
       sender: creator === undefined ? undefined : address(creator),
       target: target === undefined ? undefined : address(target),
-      selector: selector?.toLowerCase(),
     };
-    const filter = JSON.stringify([this.chain, this.first, 'creations', filters, strict]);
+    const method = selector?.toLowerCase() ?? null;
+    const filter = JSON.stringify([
+      this.chain,
+      this.first,
+      'creations',
+      filters,
+      method,
+      selector_scope,
+      used,
+      strict,
+    ]);
     return this.#read((view, coverage) => {
       const { end, last, complete, key } = this.#page(view, coverage, query, filter);
+      // Restrict each use to the lifetime of this creation on the pinned branch.
+      // An address may have been destroyed and later created again.
+      const invocation = (match) => `EXISTS (
+        SELECT 1 FROM evm_invocations i WHERE i.chain_id=c.chain_id AND i.target=c.target
+        AND (i.height,i.tx_index,i.step)>(c.height,c.tx_index,c.step) AND i.height<=?
+        ${match ? 'AND i.selector=?' : ''}
+        AND NOT EXISTS (
+          SELECT 1 FROM evm_created n WHERE n.chain_id=c.chain_id AND n.target=c.target
+          AND (n.height,n.tx_index,n.step)>(c.height,c.tx_index,c.step)
+          AND (n.height,n.tx_index,n.step)<(i.height,i.tx_index,i.step)
+        ))`;
       let where = ' WHERE c.chain_id=? AND c.height<=?';
-      const args = [this.chain, last];
+      const args = [last, last, method, this.chain, last];
       for (const [name, value] of Object.entries(filters)) {
         if (value !== undefined) {
           where += ' AND c.' + name + '=?';
           args.push(value);
         }
       }
+      if (method) {
+        if (selector_scope === 'usage') where += ' AND matched_usage=1';
+        else {
+          where +=
+            selector_scope === 'creation' ? ' AND c.selector=?' : ' AND (c.selector=? OR matched_usage=1)';
+          args.push(method);
+        }
+      }
+      if (used !== undefined) {
+        where += ' AND used=?';
+        args.push(Number(used));
+      }
       const rows = this.db
         .prepare(
           `SELECT t.tx_hash,b.hash block_hash,c.height block_number,c.tx_index,c.step,0 ordinal,
-          c.sender creator,c.target address,c.selector,c.body FROM evm_created c
+          c.sender creator,c.target address,c.selector,c.body,
+          ${invocation(false)} used,${invocation(true)} matched_usage FROM evm_created c
           JOIN evm_executions t USING(chain_id,height,tx_index) JOIN evm_history_blocks b USING(chain_id,height)` +
             where +
             ' AND (c.height,c.tx_index,c.step)>(?,?,?) ORDER BY c.height,c.tx_index,c.step LIMIT ?',
@@ -608,7 +716,12 @@ export class ExecutionIndex {
         .all(...args, ...key.slice(0, 3), limit + 1);
       const truncated = rows.length > limit;
       if (truncated) rows.pop();
-      const items = rows.map(({ body, step, ordinal, ...row }) => ({ ...row, frame: JSON.parse(body) }));
+      const items = rows.map(({ body, step, ordinal, used, matched_usage, ...row }) => ({
+        ...row,
+        used: Boolean(used),
+        matched_usage: Boolean(matched_usage),
+        frame: JSON.parse(body),
+      }));
       return {
         chain_id: this.chain,
         coverage,

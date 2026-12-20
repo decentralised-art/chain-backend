@@ -118,6 +118,7 @@ export function encode(iface, method, args, value, creation = false) {
   try {
     const fragment = creation ? iface.deploy : iface.getFunction(method);
     if (!fragment || (value && !fragment.payable) || fragment.inputs.length !== args.length) throw Error();
+    if (!creation && method !== fragment.name && method !== fragment.format('sighash')) throw Error();
     fragment.inputs.forEach((param, index) => checkValue(param, args[index]));
     const data = creation ? iface.encodeDeploy(args) : iface.encodeFunctionData(fragment, args);
     return { fragment, data };

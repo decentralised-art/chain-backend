@@ -23,7 +23,7 @@ The development chain has ID 31337 on port 18545. The service listens at
 Stop with Ctrl+C. Use only disposable development identities.
 
 For durable storage, reference-node checks, approval boundaries, tracing, disaster
-recovery and packaging, see [Operating Contracts API 0.3.0](contracts/OPERATIONS.md).
+recovery and packaging, see [Operating Contracts API 0.4.0](contracts/OPERATIONS.md).
 The CLI listens on loopback. Compilation is disabled by default outside the test stack.
 The local PT connector and EVM relay require distinct accounts.
 

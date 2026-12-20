@@ -86,6 +86,9 @@ test('independent history worker commits on a real shared SQLite file, bounds it
   await assert.rejects(worker.advance(network), { code: 'index_busy' });
   await paused;
   try {
+    assert.equal(worker.queue().index_active, 1);
+    assert.equal(worker.queue().index_waiting, 1);
+    assert.ok(worker.queue().index_wait_ms >= 0);
     assert.equal((await history.status()).scanned_through, 2);
     assert.equal((await history.observations(to, { kind: 'access', to_block: 2, strict: true })).total, 1);
   } finally {
@@ -94,6 +97,9 @@ test('independent history worker commits on a real shared SQLite file, bounds it
   assert.equal((await first).scanned_through, 3);
   assert.equal((await second).complete, true);
   assert.equal(stats.length, 3);
+  assert.ok(stats[2].queue_wait_ms >= 0);
+  assert.equal(worker.queue().index_waiting, 0);
+  assert.equal(worker.queue().index_wait_ms, 0);
   await rpc('evm_revert', [snapshot]);
   assert.equal((await history.status()).source_state, 'provider_behind');
   await worker.close();
@@ -127,7 +133,7 @@ test('worker loss rejects queued work and a later job starts cleanly without cre
 });
 
 test('worker checks the pinned genesis and a second loopback node before advancing', async (t) => {
-  const { rpc, start } = await setup(t);
+  const { rpc, start, stats } = await setup(t);
   const control = await nodeHTTP();
   t.after(async () => {
     control.server.closeAllConnections();
@@ -142,6 +148,11 @@ test('worker checks the pinned genesis and a second loopback node before advanci
   const checked = start({ referenceURL: control.url });
   await assert.rejects(checked.advance(network), { code: 'reference_unavailable' });
   await checked.close();
+  const report = stats.at(-1);
+  assert.ok(report.primary.bytes > 0 && report.control.bytes > 0);
+  for (const name of ['bytes', 'calls', 'errors', 'ms']) {
+    assert.equal(report[name], report.primary[name] + report.control[name]);
+  }
 });
 
 test('coverage and rows stay on one published prefix while the worker appends; close drains active work', async (t) => {
@@ -183,7 +194,7 @@ test('coverage and rows stay on one published prefix while the worker appends; c
     assert.equal(total, items.length);
     assert.deepEqual(
       items.map((row) => row.block_number),
-      Array.from({ length: total }, (_, i) => i + 2),
+      Array.from({ length: total }, (_, i) => i + 2)
     );
     return total;
   };
@@ -194,4 +205,34 @@ test('coverage and rows stay on one published prefix while the worker appends; c
   assert.equal((await task).complete, true);
   await close;
   assert.equal(await page(), 24);
+});
+test('heavy replay survives worker restart over loopback HTTP and leaves normal limits intact', async (t) => {
+  const { start, rpc, stats } = await setup(t);
+  const to = Wallet.createRandom().address,
+    wallet = Wallet.createRandom();
+  await rpc('hardhat_setBalance', [wallet.address, toQuantity(10n ** 20n)]);
+  await rpc('hardhat_setCode', [to, '0x60685b' + '5f50'.repeat(1000) + '600190038060025700']);
+  await rpc('evm_mine', []);
+  const raw = await wallet.signTransaction({
+    to,
+    chainId,
+    nonce: 0,
+    type: 2,
+    gasLimit: 3000000,
+    maxFeePerGas: 10000000000n,
+    maxPriorityFeePerGas: 1000000000n,
+  });
+  await rpc('eth_sendRawTransaction', [raw]);
+  const worker = start();
+  const first = await worker.advance(network);
+  assert.equal(first.error, 'too_large');
+  assert.equal(first.verified_through.receipts, 2);
+  assert.equal(first.verified_through.frames, 1);
+  await worker.close();
+  const replay = start();
+  const repaired = await replay.advance({ ...network, retry_heavy: true });
+  assert.equal(repaired.complete, true);
+  assert.equal(repaired.verified_through.accesses, 2);
+  assert.ok(stats[1].primary.bytes > 32 * 1024 * 1024);
+  assert.equal(replay.queue().index_active, 0);
 });

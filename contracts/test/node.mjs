@@ -6,9 +6,10 @@ const { createHardhatNetworkProvider } = createRequire(import.meta.url)(
 );
 
 export const chainId = 31337;
-export async function nodeFixture(id = chainId) {
+export async function nodeFixture(id = chainId, initialDate) {
   const provider = await createHardhatNetworkProvider(
     {
+      initialDate,
       chainId: id,
       networkId: id,
       hardfork: 'cancun',

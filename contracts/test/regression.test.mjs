@@ -681,3 +681,217 @@ test('confirmation of a newer receipt does not hide a changed previous branch', 
   assert.equal(service.list({}).total, 1);
   assert.equal(service.status({ chain_id: chainId, id: sent.id }).status, 'replaced');
 });
+
+test('lost request recovers the exact signed bytes after expiry, once per attempt', async (t) => {
+  const { service, rpc, reopen, prepare, sign } = await fixture(t);
+  const keyed = { ...creation, idempotency_key: 'recover.exact' };
+  const p = await prepare(keyed);
+  const body = { id: p.id, raw_tx: await sign(p) };
+  const state = { chain_id: chainId, id: p.id };
+  await assert.rejects(service.send({ ...body, retry_unknown: 1 }), { code: 'retry_conflict' });
+  service.rpc = async (m, q) => {
+    if (m === 'eth_sendRawTransaction') throw Object.assign(Error('no response'), { status: 502 });
+    return rpc(m, q);
+  };
+  await assert.rejects(service.send(body), { status: 502 });
+  await assert.rejects(prepare(), { code: 'unresolved_nonce' });
+  assert.deepEqual(await prepare(keyed), p);
+  const svc = reopen();
+  svc.db.prepare('UPDATE evm_intents SET expires_at=1 WHERE id=?').run(p.id);
+  await assert.rejects(svc.send({ ...body, retry_unknown: true }), { status: 400 });
+  await assert.rejects(svc.send({ ...body, retry_unknown: 2 }), { code: 'retry_conflict' });
+  await assert.rejects(svc.send({ ...body, raw_tx: await sign(p, { value: 1 }), retry_unknown: 1 }), {
+    code: 'transaction_mismatch',
+  });
+  let relayed = 0;
+  svc.rpc = async (m, q) => {
+    if (m === 'eth_sendRawTransaction') {
+      assert.equal(q[0], body.raw_tx);
+      if (++relayed === 1) throw Object.assign(Error('no response'), { status: 502 });
+    }
+    return rpc(m, q);
+  };
+  await assert.rejects(svc.send({ ...body, retry_unknown: 1 }), { status: 502 });
+  await assert.rejects(svc.send({ ...body, retry_unknown: 1 }), { code: 'retry_conflict' });
+  const retry = () => svc.send({ ...body, retry_unknown: 2 });
+  const [a, b] = await Promise.all([retry(), retry()]);
+  assert.deepEqual(a, b);
+  await svc.syncLedger();
+  assert.equal((await svc.send(body)).status, 'mined');
+  assert.equal((await retry()).status, 'mined');
+  assert.equal(svc.status(state).attempts, 3);
+  assert.equal(relayed, 2);
+  assert.equal(await rpc('eth_blockNumber'), '0x1');
+  assert.equal((await prepare()).transaction.nonce, 1);
+});
+
+test('insufficient funds before relay and explicit rejection never manufacture transport uncertainty', async (t) => {
+  const { service, prepare, relay, wallet, rpc } = await fixture(t);
+  const p = await prepare();
+  const state = { chain_id: chainId, id: p.id };
+  await rpc('hardhat_setBalance', [wallet.address, '0x0']);
+  await assert.rejects(relay(p), { code: 'insufficient_funds' });
+  assert.equal(service.status(state).attempts, 0);
+  assert.equal(service.status(state).status, 'prepared');
+  await rpc('hardhat_setBalance', [wallet.address, toQuantity(10n ** 20n)]);
+  service.rpc = async (m, q) => {
+    if (m === 'eth_sendRawTransaction')
+      throw Object.assign(Error('insufficient funds for gas * price + value'), { code: 'rpc_rejected' });
+    return rpc(m, q);
+  };
+  await assert.rejects(relay(p), { code: 'insufficient_funds' });
+  assert.equal(service.status(state).attempts, 1);
+  assert.equal(service.status(state).status, 'prepared');
+  service.rpc = rpc;
+  await relay(p);
+  assert.equal(service.status(state).attempts, 2);
+  await service.syncLedger();
+  assert.equal(service.status(state).status, 'mined');
+});
+
+test('a coherent but lower head cannot demote or erase a receipt or reactivate a disabled rule', async (t) => {
+  const { service, rpc, prepare, outside } = await fixture(t, { confirmations: 1 });
+  service.genesisHash = (await rpc('eth_getBlockByNumber', ['0x0', false])).hash;
+  service.reference = rpc;
+  const sent = await outside(await prepare());
+  const before = await rpc('eth_getBlockByNumber', ['latest', false]);
+  await rpc('evm_mine');
+  const first = await service.confirm(sent);
+  const address = first.contract_address;
+  const role = service.graph.status(address).roles.find((r) => r.role === combined.role);
+  await service.graph.change(
+    {
+      address,
+      role: combined.role,
+      expected_hash: before.hash,
+      expected_version: role.version,
+      action: 'disable',
+    },
+    await service.tip(),
+  );
+  service.rpc = (m, q) =>
+    m === 'eth_blockNumber'
+      ? before.number
+      : m === 'eth_getBlockByNumber' && q[0] === 'latest'
+      ? before
+      : rpc(m, q);
+  await assert.rejects(service.confirm(sent), { code: 'provider_disagreement' });
+  service.reference = service.rpc;
+  await assert.rejects(service.confirm(sent), { code: 'inconsistent_tip' });
+  await assert.rejects(service.syncLedger(), { code: 'inconsistent_tip' });
+  await assert.rejects(service.assertCatalogue(), { code: 'catalogue_stale' });
+  assert.deepEqual(service.status({ chain_id: chainId, id: sent.id }).confirmation, first);
+  assert.equal(service.deployment(address).block_hash, before.hash);
+  service.rpc = rpc;
+  service.reference = rpc;
+  await service.sync();
+  assert.equal(service.graph.status(address).roles.find((r) => r.role === combined.role).disabled, true);
+});
+
+test('pre-finality loss is orphaned on a changed branch, but not a missing receipt on the same branch', async (t) => {
+  const { rpc, service, prepare, outside } = await fixture(t, { confirmations: 1 });
+  const snap = await rpc('evm_snapshot');
+  const sent = await outside(await prepare());
+  assert.equal((await service.confirm(sent)).status, 'included');
+  service.rpc = (m, q) => (m === 'eth_getTransactionReceipt' ? null : rpc(m, q));
+  await assert.rejects(service.confirm(sent), { code: 'incomplete_receipt' });
+  service.rpc = rpc;
+  await rpc('evm_revert', [snap]);
+  await rpc('evm_mine');
+  assert.equal((await service.confirm(sent)).status, 'orphaned');
+});
+
+test('a conflicting getter cannot roll back a separate declaration and can be replaced explicitly', async (t) => {
+  const { service, prepare, outside, rpc } = await fixture(t);
+  const sent = await outside(await prepare());
+  const address = (await rpc('eth_getTransactionReceipt', [sent.tx_hash])).contractAddress;
+  const other = [
+    { type: 'function', name: 'other', stateMutability: 'view', inputs: [], outputs: [{ type: 'address' }] },
+  ];
+  await service.follow({
+    chain_id: chainId,
+    address,
+    from_block: 1,
+    abi: other,
+    dependencies: [{ role: combined.role, getter: 'other()' }],
+  });
+  const mined = await service.confirm(sent);
+  assert.deepEqual(mined.dependency_conflicts, [combined.role]);
+  assert.ok(outgoing(service, address).some((e) => e.to === C && e.role === 'declared'));
+  const current = service.graph.status(address).roles.find((r) => r.role === combined.role);
+  await service.graph.change(
+    {
+      action: 'replace',
+      address,
+      role: combined.role,
+      expected_hash: current.start_hash,
+      expected_version: current.version,
+      abi,
+      dependency: combined,
+      from_block: 1,
+    },
+    await service.tip(),
+  );
+  const resolved = await service.confirm(sent);
+  assert.equal(resolved.observation_status, 'registered');
+  assert.equal(resolved.dependency_conflicts, undefined);
+  assert.equal(service.list({}).total, 1);
+});
+
+test('verified anchor certificate bounds cold startup and detects same-height replacement', async (t) => {
+  const { rpc, prepare, outside, service, reopen } = await fixture(t);
+  let snapshot;
+  for (let i = 0; i < 32; i++) {
+    if (i === 31) snapshot = await rpc('evm_snapshot');
+    await service.confirm(await outside(await prepare({ ...creation, dependencies: [] })));
+  }
+  const svc = reopen();
+  let headers = 0;
+  svc.rpc = (m, q) => {
+    if (m === 'eth_getBlockByNumber') headers++;
+    return rpc(m, q);
+  };
+  await svc.syncLedger();
+  assert.equal(headers, 1);
+  assert.equal((await svc.assertCatalogue()).number, 32);
+  await rpc('evm_revert', [snapshot]);
+  await rpc('evm_mine');
+  await assert.rejects(svc.assertCatalogue(), { code: 'catalogue_stale' });
+  await svc.syncLedger();
+  assert.equal(svc.list({}).total, 31);
+  assert.equal((await svc.assertCatalogue()).number, 31);
+});
+
+test('restore gate, aliases and account inventory fail closed before creating or broadcasting', async (t) => {
+  const { service, prepare, relay, deploy, wallet, rpc } = await fixture(t);
+  const result = await deploy();
+  const write = {
+    kind: 'write',
+    to: result.contract_address,
+    method: 'set(uint)',
+    args: [1],
+    abi: [
+      {
+        type: 'function',
+        name: 'set',
+        inputs: [{ type: 'uint256' }],
+        outputs: [],
+        stateMutability: 'nonpayable',
+      },
+    ],
+  };
+  await assert.rejects(prepare(write), { code: 'invalid_arguments' });
+  const p = await prepare();
+  assert.equal(p.transaction.nonce, 1);
+  service.recoveryBlocked = true;
+  await assert.rejects(prepare(), { code: 'recovery_blocked' });
+  await assert.rejects(relay(p), { code: 'recovery_blocked' });
+  const options = { chainId, rpc, allowedSenders: [wallet.address], dbPath: ':memory:' };
+  const owned = new Contracts(options);
+  try {
+    assert.throws(() => new Contracts(options), /already reserved/);
+  } finally {
+    owned.close();
+  }
+  new Contracts(options).close();
+});

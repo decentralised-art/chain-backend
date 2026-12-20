@@ -37,7 +37,7 @@ function check(db) {
   };
 }
 
-export function snapshot(source, output) {
+export function snapshot(source, output, { restore = false } = {}) {
   if (
     !statSync(source).isFile() ||
     existsSync(output) ||
@@ -56,10 +56,17 @@ export function snapshot(source, output) {
       db.close();
     }
     chmodSync(dest, 0o600);
-    const copy = new DatabaseSync(dest, { readOnly: true });
+    const copy = new DatabaseSync(dest, { readOnly: !restore });
     let counts;
     try {
       counts = check(copy);
+      if (restore) {
+        // The marker is part of the copy before it is linked under its final
+        // name. A crash cannot publish an unmarked restored database.
+        copy.exec(`PRAGMA journal_mode=DELETE;
+          CREATE TABLE IF NOT EXISTS evm_restore (id INTEGER PRIMARY KEY CHECK(id=1));
+          INSERT OR REPLACE INTO evm_restore VALUES(1)`);
+      }
     } finally {
       copy.close();
     }
@@ -75,5 +82,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [action, src, dst] = process.argv.slice(2);
   if (!['backup', 'restore'].includes(action) || !src || !dst)
     throw Error('Use backup|restore SOURCE NEW_DESTINATION');
-  console.log(JSON.stringify(snapshot(resolve(src), resolve(dst))));
+  console.log(JSON.stringify(snapshot(resolve(src), resolve(dst), { restore: action === 'restore' })));
 }

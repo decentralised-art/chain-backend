@@ -19,7 +19,7 @@ function validName(name) {
   );
 }
 
-function compileIsolated(input, compiler, image) {
+function compileIsolated(input, compiler, image, signal) {
   return new Promise((resolve, reject) => {
     const args = [
       '--experimental-permission',
@@ -35,6 +35,8 @@ function compileIsolated(input, compiler, image) {
       '--pull=never',
       '--network=none',
       '--read-only',
+      '--log-driver=none',
+      '--ulimit=nofile=64:64',
       '--cap-drop=ALL',
       '--security-opt=no-new-privileges',
       '--pids-limit=32',
@@ -56,9 +58,12 @@ function compileIsolated(input, compiler, image) {
       image ? containerArgs : args,
       {
         timeout: 30000,
+        signal,
         killSignal: 'SIGKILL',
         maxBuffer: 8 * 1024 * 1024,
-        env: image ? { PATH: process.env.PATH, HOME: process.env.HOME } : {},
+        env: image
+          ? { PATH: process.env.PATH, HOME: '/nonexistent', DOCKER_HOST: 'unix:///var/run/docker.sock' }
+          : {},
         cwd: modulesPath,
       },
       (error, stdout) => {
@@ -84,7 +89,7 @@ function compileIsolated(input, compiler, image) {
   });
 }
 
-export async function compile(request, { image } = {}) {
+export async function compile(request, { image, immutableReferences = false, signal } = {}) {
   if (image !== undefined)
     check(/^sha256:[0-9a-f]{64}$/.test(image), 'Expected a pinned local compiler image');
   fields(request, [
@@ -145,15 +150,24 @@ export async function compile(request, { image } = {}) {
       optimizer: { enabled: optimizer, runs },
       libraries,
       outputSelection: {
-        [entry]: { [contract]: ['abi', 'evm.bytecode.object', 'evm.deployedBytecode.object'] },
+        [entry]: {
+          [contract]: [
+            'abi',
+            'evm.bytecode.object',
+            'evm.deployedBytecode.object',
+            ...(immutableReferences ? ['evm.deployedBytecode.immutableReferences'] : []),
+          ],
+        },
       },
     },
   };
-  const out = await compileIsolated(input, compiler, image);
+  const out = await compileIsolated(input, compiler, image, signal);
   const errors = out.errors ?? [];
   // Do not echo source excerpts from a container that accepts third-party input.
   const diagnostic = (e) =>
-    image ? [e.severity, e.type, e.errorCode].filter(Boolean).join(' ') : e.formattedMessage;
+    [e.severity, e.type, e.errorCode]
+      .filter((x) => typeof x === 'string' && /^[A-Za-z0-9_]{1,48}$/.test(x))
+      .join(' ');
   const fatal = errors.filter((e) => e.severity === 'error');
   if (fatal.length)
     throw problem(422, 'compilation_error', fatal.slice(0, 4).map(diagnostic).join('\n').slice(0, 4096));
@@ -171,6 +185,9 @@ export async function compile(request, { image } = {}) {
   };
   return {
     ...artifact,
+    ...(immutableReferences
+      ? { immutable_references: compiled.evm.deployedBytecode.immutableReferences ?? {} }
+      : {}),
     artifact_hash: id(JSON.stringify(artifact)),
     warnings: errors.slice(0, 16).map((e) => diagnostic(e).slice(0, 2048)),
   };

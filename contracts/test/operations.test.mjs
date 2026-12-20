@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { Wallet, toQuantity, randomBytes, hexlify } from 'ethers';
 import { serverFor } from '../src/server.mjs';
 import { snapshot } from '../src/storage.mjs';
-import { projectOptions } from '../src/projects.mjs';
+import { projectOptions, pinInventory } from '../src/projects.mjs';
 import { nodeFixture, nodeHTTP, chainId } from './node.mjs';
 import { rpcFor } from '../src/rpc.mjs';
 
@@ -323,4 +323,66 @@ test('persistent HTTP service writes history off the request thread, then reopen
   } finally {
     await node.close();
   }
+});
+test('conflicting account inventories fail even across separate project files and sequential restarts', async (t) => {
+  const root = directory(t),
+    sender = Wallet.createRandom().address;
+  const config = (project, port) =>
+    projectOptions(
+      {
+        DCN_PROJECT: project,
+        DCN_PROJECTS: JSON.stringify({
+          chain_id: chainId,
+          projects: [{ project, senders: [sender], port, access: [] }],
+        }),
+      },
+      chainId
+    );
+  const a = config('one', 8000),
+    b = config('two', 8001);
+  pinInventory(root, chainId, a.assignment);
+  pinInventory(root, chainId, a.assignment);
+  assert.throws(() => pinInventory(root, chainId, b.assignment), /inventory differs/);
+  const rpc = await nodeFixture(),
+    common = { chainId, rpc, key: key(), interval: 0 };
+  const first = await serverFor({ ...common, project: 'one', allowedSenders: a.allowedSenders });
+  try {
+    await assert.rejects(
+      serverFor({ ...common, project: 'two', allowedSenders: b.allowedSenders }),
+      /already reserved/
+    );
+    await assert.rejects(serverFor({ ...common, project: 'pt', ptSenders: [sender] }), /already reserved/);
+  } finally {
+    await first.close();
+  }
+  const recovered = await serverFor({ ...common, project: 'one', allowedSenders: a.allowedSenders });
+  await recovered.close();
+});
+test('live pre-sign check can reject a changed balance and a consumed nonce without submitting', async (t) => {
+  const rpc = await nodeFixture(),
+    from = Wallet.createRandom().address,
+    token = key(),
+    funds = toQuantity(10n ** 20n);
+  await rpc('hardhat_setBalance', [from, funds]);
+  const app = await serverFor({ rpc, chainId, key: token, interval: 0 });
+  t.after(() => app.close());
+  const call = await requestFor(app, token);
+  const proposal = await call('prepare', 200, {
+    chain_id: chainId,
+    kind: 'deploy',
+    from,
+    abi: [],
+    name: 'x',
+    bytecode: '0x60006000f3',
+  });
+  const request = { chain_id: chainId, id: proposal.id, preflight: true };
+  const verified = await call('status', 200, request);
+  assert.equal(verified.preflight, true);
+  assert.deepEqual(verified.proposal, proposal);
+  await rpc('hardhat_setBalance', [from, '0x0']);
+  assert.equal((await call('status', 409, request)).code, 'insufficient_funds');
+  await rpc('hardhat_setBalance', [from, funds]);
+  await rpc('hardhat_setNonce', [from, '0x1']);
+  assert.equal((await call('status', 409, request)).code, 'nonce_used');
+  assert.equal((await call('status', 200, { chain_id: chainId, id: proposal.id })).attempts, 0);
 });

@@ -33,6 +33,19 @@ CREATE TABLE IF NOT EXISTS evm_anchors (
   block_hash TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS evm_anchor_tip ON evm_anchors(chain_id,block_number DESC);
+CREATE TABLE IF NOT EXISTS evm_anchor_revision (
+  chain_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, verified INTEGER NOT NULL
+);
+${['INSERT', 'UPDATE', 'DELETE']
+  .map(
+    (op) => `
+  CREATE TRIGGER IF NOT EXISTS evm_anchor_${op} AFTER ${op} ON evm_anchors
+  BEGIN
+    INSERT INTO evm_anchor_revision VALUES(${op === 'DELETE' ? 'OLD' : 'NEW'}.chain_id,1,0)
+    ON CONFLICT(chain_id) DO UPDATE SET revision=revision+1;
+  END;`,
+  )
+  .join('\n')}
 CREATE TABLE IF NOT EXISTS evm_attempts (
   id TEXT NOT NULL REFERENCES evm_intents(id),
   ordinal INTEGER NOT NULL,
@@ -90,6 +103,10 @@ export class Journal {
     this.chainId = chainId;
     db.exec(schema);
     db.prepare(
+      `INSERT OR IGNORE INTO evm_anchor_revision
+      SELECT ?, EXISTS(SELECT 1 FROM evm_anchors WHERE chain_id=?), 0`,
+    ).run(chainId, chainId);
+    db.prepare(
       `
       INSERT OR IGNORE INTO evm_anchors
       SELECT i.id,c.chain_id,c.block_number,c.block_hash FROM evm_contracts c JOIN evm_intents i USING(tx_hash)
@@ -127,9 +144,11 @@ export class Journal {
     const { id, expires_at, tx_hash } = intent;
     const outcome = this.outcome(id);
     const attempts = this.db.prepare('SELECT count(*) AS n FROM evm_attempts WHERE id=?').get(id).n;
+    const expired = expires_at <= Math.floor(Date.now() / 1000);
     const status =
-      outcome?.status ??
-      (tx_hash ? 'unknown' : expires_at <= Math.floor(Date.now() / 1000) ? 'expired' : 'prepared');
+      outcome?.status === 'prepared' && expired
+        ? 'expired'
+        : outcome?.status ?? (tx_hash ? 'unknown' : expired ? 'expired' : 'prepared');
     return {
       chain_id: this.chainId,
       id,
@@ -141,6 +160,32 @@ export class Journal {
     };
   }
 
+  // The highest verified hash commits to all earlier anchors. A revision
+  // guards the certificate against writes during asynchronous RPC reads.
+  checkpoint() {
+    return this.db
+      .prepare(
+        `SELECT revision,verified,block_number AS number,block_hash AS hash
+      FROM evm_anchor_revision LEFT JOIN evm_anchors USING(chain_id)
+      WHERE chain_id=? ORDER BY block_number DESC LIMIT 1`,
+      )
+      .get(this.chainId);
+  }
+
+  certify() {
+    this.db.prepare('UPDATE evm_anchor_revision SET verified=revision WHERE chain_id=?').run(this.chainId);
+  }
+
+  anchor(id, block) {
+    this.db
+      .prepare(
+        `INSERT INTO evm_anchors VALUES(?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET block_number=excluded.block_number,block_hash=excluded.block_hash
+      WHERE block_number<>excluded.block_number OR block_hash<>excluded.block_hash`,
+      )
+      .run(id, this.chainId, block.number, block.hash);
+  }
+
   store(id, state, result = null, retry = false) {
     this.db
       .prepare(
@@ -149,10 +194,8 @@ export class Journal {
       )
       .run(id, state, result ? JSON.stringify(result) : null);
     if (['mined', 'reverted'].includes(state))
-      this.db
-        .prepare('INSERT OR REPLACE INTO evm_anchors VALUES(?,?,?,?)')
-        .run(id, this.chainId, result.block_number, result.block_hash);
-    else this.db.prepare('DELETE FROM evm_anchors WHERE id=?').run(id);
+      this.anchor(id, { number: result.block_number, hash: result.block_hash });
+    else if (state !== 'replaced') this.db.prepare('DELETE FROM evm_anchors WHERE id=?').run(id);
     if (retry)
       this.db.prepare('INSERT OR IGNORE INTO evm_recovery(chain_id,id) VALUES (?,?)').run(this.chainId, id);
     else this.db.prepare('DELETE FROM evm_recovery WHERE id=?').run(id);
@@ -160,20 +203,34 @@ export class Journal {
 
   // Reserve the relay in SQLite before crossing the RPC boundary. A crash
   // leaves an uncertain submission for the receipt worker, never a new send.
-  claim(id, txHash) {
-    const row = this.db.prepare('SELECT max(ordinal) AS n FROM evm_attempts WHERE id=?').get(id);
-    if (row.n != null || this.outcome(id))
+  claim(id, txHash, retry) {
+    const row = this.db
+      .prepare('SELECT * FROM evm_attempts WHERE id=? ORDER BY ordinal DESC LIMIT 1')
+      .get(id);
+    const outcome = this.outcome(id);
+    if (retry !== undefined) {
+      if (row?.ordinal !== retry || row.tx_hash !== txHash || outcome?.status !== 'unknown')
+        throw problem(409, 'retry_conflict', 'Retry requires the exact latest unknown attempt');
+    } else if ((row || outcome) && !(row?.outcome === 'rejected' && outcome?.status === 'prepared')) {
       throw problem(
         409,
         'submission_recorded',
         'Already submitted. Check status and confirm this exact hash.',
       );
-    this.db.prepare("INSERT INTO evm_attempts VALUES(?,1,?,unixepoch(),'unknown')").run(id, txHash);
+    }
+    const ordinal = (row?.ordinal ?? 0) + 1;
+    this.db.prepare("INSERT INTO evm_attempts VALUES(?,?,?,unixepoch(),'unknown')").run(id, ordinal, txHash);
     this.store(id, 'unknown', null, true);
+    return ordinal;
   }
 
-  accepted(id) {
-    this.db.prepare("UPDATE evm_attempts SET outcome='accepted' WHERE id=?").run(id);
+  rejected(id, ordinal, retry) {
+    this.db.prepare("UPDATE evm_attempts SET outcome='rejected' WHERE id=? AND ordinal=?").run(id, ordinal);
+    if (retry === undefined && this.outcome(id)?.status === 'unknown') this.store(id, 'prepared');
+  }
+
+  accepted(id, ordinal) {
+    this.db.prepare("UPDATE evm_attempts SET outcome='accepted' WHERE id=? AND ordinal=?").run(id, ordinal);
     if (this.outcome(id)?.status === 'unknown') this.store(id, 'pending', null, true);
   }
 
