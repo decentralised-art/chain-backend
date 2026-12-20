@@ -25,6 +25,13 @@ CREATE TABLE IF NOT EXISTS evm_intents (
   id TEXT PRIMARY KEY, chain_id INTEGER NOT NULL, expires_at INTEGER NOT NULL,
   payload TEXT NOT NULL, tx_hash TEXT UNIQUE
 );
+CREATE INDEX IF NOT EXISTS evm_nonce_leases ON evm_intents (
+  chain_id, json_extract(payload,'$.transaction.from'), json_extract(payload,'$.transaction.nonce'), expires_at
+);
+CREATE TABLE IF NOT EXISTS evm_orphaned_deployments (
+  position INTEGER PRIMARY KEY AUTOINCREMENT,
+  chain_id INTEGER NOT NULL, tx_hash TEXT NOT NULL UNIQUE REFERENCES evm_intents(tx_hash)
+);
 CREATE TABLE IF NOT EXISTS evm_contracts (
   chain_id INTEGER NOT NULL, address TEXT NOT NULL, name TEXT NOT NULL, owner TEXT NOT NULL,
   tx_hash TEXT NOT NULL UNIQUE, block_number INTEGER NOT NULL, block_hash TEXT NOT NULL,
@@ -110,8 +117,12 @@ function signedTransaction(raw) {
 }
 
 export class Contracts {
-  constructor({ rpc, dbPath, chainId, confirmations = 0, ttl = 900, maxGas = 30000000 }) {
+  #ledger = Promise.resolve();
+  #verifiedCatalogue = false;
+
+  constructor({ rpc, dbPath, chainId, genesisHash, confirmations = 0, ttl = 900, maxGas = 30000000 }) {
     this.chainId = integer(chainId, 'chain ID', 1);
+    this.genesisHash = genesisHash === undefined ? undefined : hash(genesisHash, 'genesisHash');
     this.confirmations = integer(confirmations, 'confirmation depth', 0, 10000);
     this.ttl = integer(ttl, 'TTL', 1, 86400);
     this.maxGas = BigInt(integer(maxGas, 'gas ceiling', 21000, 1000000000));
@@ -128,6 +139,8 @@ export class Contracts {
   async verifyChain() {
     if (number(await this.rpc('eth_chainId', [])) !== this.chainId)
       throw problem(503, 'wrong_network', 'RPC is not on the configured chain');
+    if (this.genesisHash && (await header(this.rpc, 0)).hash !== this.genesisHash)
+      throw problem(409, 'index_identity', 'RPC genesis hash differs from the configured chain');
   }
 
   assertChain(chain) {
@@ -139,11 +152,37 @@ export class Contracts {
     return Math.max(0, number(await this.rpc('eth_blockNumber', [])) - this.confirmations);
   }
 
-  async sync() {
-    return this.graph.sync(await this.tip());
+  #write(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      fn();
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
-  async follow(b) {
+  // Serialize catalogue changes and scans without holding SQLite locks during RPC.
+  #serialize(fn) {
+    const job = this.#ledger.then(fn);
+    this.#ledger = job.catch(() => {});
+    return job;
+  }
+
+  sync() {
+    return this.#serialize(async () => {
+      const tip = await this.tip();
+      await this.#reconcile(tip);
+      return this.graph.sync(tip);
+    });
+  }
+
+  follow(b) {
+    return this.#serialize(() => this.#follow(b));
+  }
+
+  async #follow(b) {
     fields(b, ['chain_id', 'address', 'from_block', 'abi', 'dependencies']);
     this.assertChain(b.chain_id);
     const owner = address(b.address);
@@ -158,14 +197,8 @@ export class Contracts {
     const anchor = await header(this.rpc, start);
     if ((await pinned(this.rpc, 'eth_getCode', [owner], anchor)) === '0x')
       throw problem(404, 'no_code', 'Address has no contract code at the starting block');
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.graph.register(owner, b.abi, b.dependencies, anchor);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    await this.#reconcile(tip);
+    this.#write(() => this.graph.register(owner, b.abi, b.dependencies, anchor));
     await this.graph.sync(tip);
     return this.graph.status(owner);
   }
@@ -193,7 +226,7 @@ export class Contracts {
     return { ...row, abi: JSON.parse(row.abi), dependencies: JSON.parse(row.dependencies) };
   }
 
-  async call(b) {
+  async callContext(b) {
     fields(b, ['chain_id', 'to', 'data', 'abi', 'method', 'args', 'from', 'value', 'block']);
     this.assertChain(b.chain_id);
     const to = address(b.to);
@@ -208,7 +241,10 @@ export class Contracts {
     const block = await header(this.rpc, tag);
     const code = await pinned(this.rpc, 'eth_getCode', [to], block);
     if (code === '0x') throw problem(404, 'no_code', 'Address has no contract code at this block');
-    const raw = await pinned(this.rpc, 'eth_call', [tx], block);
+    return { tx, block, iface, fragment };
+  }
+
+  callResult({ tx: { to, data }, block, iface, fragment }, raw) {
     if (!isHexString(raw, true) || raw.length > 2 + MAX_BYTES * 2)
       throw problem(422, 'bad_return_data', 'Result invalid or exceeds 128 KiB');
     let result = [];
@@ -228,6 +264,12 @@ export class Contracts {
       return_data: raw,
       result,
     };
+  }
+
+  async call(b) {
+    const context = await this.callContext(b);
+    const raw = await pinned(this.rpc, 'eth_call', [context.tx], context.block);
+    return this.callResult(context, raw);
   }
 
   async prepare(b) {
@@ -288,12 +330,34 @@ export class Contracts {
       max_priority_fee_per_gas: BigInt(tip).toString(),
     };
     const id = hexlify(randomBytes(32));
-    const expires_at = now() + this.ttl;
-    const intent = { transaction, publication };
-    this.db.prepare('DELETE FROM evm_intents WHERE expires_at < ? AND tx_hash IS NULL').run(now() - 86400);
-    this.db
-      .prepare('INSERT INTO evm_intents (id,chain_id,expires_at,payload) VALUES (?,?,?,?)')
-      .run(id, this.chainId, expires_at, JSON.stringify(intent));
+    let expires_at;
+    // The intent is the lease. A write transaction protects the first available
+    // nonce across multiple workers sharing this database, including after restart.
+    this.#write(() => {
+      const timestamp = now();
+      expires_at = timestamp + this.ttl;
+      this.db
+        .prepare('DELETE FROM evm_intents WHERE chain_id=? AND expires_at < ? AND tx_hash IS NULL')
+        .run(this.chainId, timestamp - 86400);
+      const leases = this.db
+        .prepare(
+          `
+        SELECT json_extract(payload,'$.transaction.nonce') AS nonce FROM evm_intents
+        WHERE chain_id=? AND json_extract(payload,'$.transaction.from')=?
+          AND json_extract(payload,'$.transaction.nonce')>=? AND expires_at>?
+        ORDER BY nonce
+      `,
+        )
+        .all(this.chainId, from, transaction.nonce, timestamp);
+      for (const lease of leases) {
+        if (lease.nonce > transaction.nonce) break;
+        if (lease.nonce === transaction.nonce) transaction.nonce++;
+      }
+      integer(transaction.nonce, 'nonce');
+      this.db
+        .prepare('INSERT INTO evm_intents (id,chain_id,expires_at,payload) VALUES (?,?,?,?)')
+        .run(id, this.chainId, expires_at, JSON.stringify({ transaction, publication }));
+    });
     return { id, expires_at, transaction, max_cost: (value + limit * fee).toString() };
   }
 
@@ -323,11 +387,19 @@ export class Contracts {
     const raw = bytes(b.raw_tx, MAX_BYTES + 4096, 'raw_tx');
     const tx = signedTransaction(raw);
     sameTransaction(intent.transaction, tx);
-    if (intent.expires_at <= now()) throw problem(409, 'expired', 'Prepare again or confirm by hash');
     await this.verifyChain();
-    this.bind(intent.id, tx.hash);
     const result = { status: 'pending', tx_hash: tx.hash, id: intent.id };
-    if (intent.tx_hash && (await this.rpc('eth_getTransactionByHash', [tx.hash]))) return result;
+    const pending = number(await this.rpc('eth_getTransactionCount', [intent.transaction.from, 'pending']));
+    if (intent.tx_hash || pending > tx.nonce) {
+      if (await this.rpc('eth_getTransactionByHash', [tx.hash])) {
+        this.bind(intent.id, tx.hash);
+        return result;
+      }
+    }
+    if (intent.expires_at <= now()) throw problem(409, 'expired', 'Prepare again or confirm by hash');
+    if (pending < tx.nonce) throw problem(409, 'nonce_gap', 'Submit earlier nonces first, then retry');
+    if (pending > tx.nonce) throw problem(409, 'nonce_used', 'The nonce was consumed. Prepare again');
+    this.bind(intent.id, tx.hash);
     try {
       const sent = await this.rpc('eth_sendRawTransaction', [raw]);
       if (lower(sent) !== tx.hash)
@@ -338,14 +410,109 @@ export class Contracts {
     return result;
   }
 
-  async confirm(b) {
+  #orphan(row) {
+    const removed = this.db
+      .prepare(
+        `
+      DELETE FROM evm_contracts WHERE chain_id=? AND tx_hash=? AND block_hash=?
+    `,
+      )
+      .run(this.chainId, row.tx_hash, row.block_hash);
+    if (!removed.changes) return;
+    this.graph.removeDeployment(row.address, row.tx_hash);
+    this.db
+      .prepare('INSERT OR IGNORE INTO evm_orphaned_deployments(chain_id,tx_hash) VALUES (?,?)')
+      .run(this.chainId, row.tx_hash);
+  }
+
+  async #reconcile(tip, exclude = null) {
+    const latest = this.db
+      .prepare(
+        `
+      SELECT block_number,block_hash FROM evm_contracts WHERE chain_id=? ORDER BY block_number DESC LIMIT 1
+    `,
+      )
+      .get(this.chainId);
+    // A verified canonical deployment block commits to the whole prefix.
+    // Check the full catalogue on startup, and again if that anchor changes.
+    if (
+      latest &&
+      (!this.#verifiedCatalogue ||
+        latest.block_number > tip ||
+        (await header(this.rpc, latest.block_number)).hash !== latest.block_hash)
+    ) {
+      const rows = this.db
+        .prepare(
+          `
+        SELECT address,tx_hash,block_hash,block_number FROM evm_contracts
+        WHERE chain_id=? ORDER BY block_number DESC
+      `,
+        )
+        .all(this.chainId);
+      const stale = [];
+      let block;
+      for (const row of rows) {
+        if (row.block_number <= tip) {
+          if (block?.number !== row.block_number) block = await header(this.rpc, row.block_number);
+          if (block.hash === row.block_hash) continue;
+        }
+        stale.push(row);
+      }
+      this.#write(() => {
+        for (const row of stale) this.#orphan(row);
+      });
+    }
+    this.#verifiedCatalogue = true;
+
+    // A previously confirmed CREATE can reappear at another height. Rotate
+    // absent receipts to the back so they cannot starve the rest of the queue.
+    const retry = this.db
+      .prepare(
+        `
+      SELECT p.tx_hash,i.id FROM evm_orphaned_deployments p JOIN evm_intents i ON p.tx_hash=i.tx_hash
+      WHERE p.chain_id=? AND p.tx_hash IS NOT ? ORDER BY p.position LIMIT 16
+    `,
+      )
+      .all(this.chainId, exclude);
+    for (const { id, tx_hash } of retry) {
+      this.db
+        .prepare(
+          `
+        INSERT OR REPLACE INTO evm_orphaned_deployments(chain_id,tx_hash)
+        SELECT chain_id,tx_hash FROM evm_orphaned_deployments WHERE chain_id=? AND tx_hash=?
+      `,
+        )
+        .run(this.chainId, tx_hash);
+      try {
+        await this.#record(this.intent(id), tx_hash, tip);
+      } catch (err) {
+        // A missing archive range or a temporarily inconsistent RPC must not
+        // prevent unrelated confirmations. The durable entry remains queued.
+        if (!err.status) throw err;
+        console.warn('Could not reconcile an orphaned deployment', err.code);
+      }
+    }
+  }
+
+  confirm(b) {
+    return this.#serialize(() => this.#confirm(b));
+  }
+
+  async #confirm(b) {
     fields(b, ['id', 'tx_hash']);
     const intent = this.intent(b.id);
     const txHash = hash(b.tx_hash, 'tx_hash');
     if (intent.tx_hash && intent.tx_hash !== txHash)
       throw problem(409, 'intent_conflict', 'Different transaction bound');
-    const pending = { status: 'pending', id: intent.id, tx_hash: txHash };
     const tip = await this.tip();
+    await this.#reconcile(tip, txHash);
+    const result = await this.#record(intent, txHash, tip);
+    await this.graph.sync(tip);
+    return result;
+  }
+
+  async #record(intent, txHash, tip) {
+    const pending = { status: 'pending', id: intent.id, tx_hash: txHash };
     const receipt = await this.rpc('eth_getTransactionReceipt', [txHash]);
     if (!receipt || number(receipt.blockNumber) > tip) return pending;
     const block = await header(this.rpc, number(receipt.blockNumber));
@@ -371,17 +538,29 @@ export class Contracts {
       data: l.data,
       index: number(l.logIndex),
     }));
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.#write(() => {
       this.bind(intent.id, txHash);
       if (codeHash) {
         const { abi, name, dependencies } = intent.publication;
-        const row = this.db
+        const prior = this.db
           .prepare(
-            'INSERT INTO evm_contracts (' +
-              summary +
-              ',abi,dependencies) ' +
-              'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tx_hash) DO NOTHING',
+            `
+          SELECT address,tx_hash,block_hash,block_number FROM evm_contracts WHERE chain_id=? AND address=?
+        `,
+          )
+          .get(this.chainId, deployed);
+        if (prior) {
+          if (
+            prior.tx_hash === txHash &&
+            prior.block_hash === block.hash &&
+            prior.block_number === block.number
+          )
+            return;
+          this.#orphan(prior);
+        }
+        this.db
+          .prepare(
+            'INSERT INTO evm_contracts (' + summary + ',abi,dependencies) ' + 'VALUES (?,?,?,?,?,?,?,?,?,?)',
           )
           .run(
             this.chainId,
@@ -395,14 +574,12 @@ export class Contracts {
             JSON.stringify(abi),
             JSON.stringify(dependencies),
           );
-        if (row.changes) this.graph.register(deployed, abi, dependencies, { ...block, tx_hash: txHash });
+        this.graph.register(deployed, abi, dependencies, { ...block, tx_hash: txHash });
+        this.db
+          .prepare('DELETE FROM evm_orphaned_deployments WHERE chain_id=? AND tx_hash=?')
+          .run(this.chainId, txHash);
       }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-    await this.graph.sync(tip);
+    });
     return {
       ...pending,
       status: success ? 'mined' : 'reverted',

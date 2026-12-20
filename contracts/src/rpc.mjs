@@ -53,7 +53,8 @@ export function rpcFor(raw) {
         await response.body?.cancel();
         throw problem(502, 'rpc_http', 'Node returned HTTP ' + response.status);
       }
-      const json = JSON.parse(await boundedBody(response.body, 4 * 1024 * 1024, 502));
+      const maxMiB = method === 'debug_traceTransaction' || method === 'debug_traceCall' ? 32 : 4;
+      const json = JSON.parse(await boundedBody(response.body, maxMiB * 1024 * 1024, 502));
       if (json.id !== id || json.jsonrpc !== '2.0') throw Error();
       if (json.error) {
         const message = String(json.error.message ?? 'Rejected').slice(0, 512);

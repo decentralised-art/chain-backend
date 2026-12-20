@@ -5,12 +5,24 @@ import { resolve } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { compile, compilers } from './compile.mjs';
 import { check, decimalJSON, fields, integer, problem } from './input.mjs';
-import { boundedBody, localURL, rpcFor } from './rpc.mjs';
+import { boundedBody, header, localURL, rpcFor } from './rpc.mjs';
 import { Contracts } from './contracts.mjs';
+import { ExecutionIndex, simulate, assertProfile } from './history.mjs';
+import { discover } from './discover.mjs';
 
 const MAX_BODY = 2 * 1024 * 1024;
 const prefix = /^\/(?:chain\/)?contracts(?=\/|$)/;
-const postRoutes = new Set(['/compile', '/prepare', '/send', '/confirm', '/call', '/follow']);
+const postRoutes = new Set([
+  '/compile',
+  '/prepare',
+  '/send',
+  '/confirm',
+  '/call',
+  '/follow',
+  '/simulate',
+  '/discover',
+  '/index',
+]);
 
 function reply(res, status, value) {
   res.writeHead(status, {
@@ -27,7 +39,7 @@ function numeric(s, name) {
   return integer(Number(s), name);
 }
 
-function get(svc, path, params) {
+function get(svc, history, path, params) {
   const q = Object.fromEntries(params);
   check(Object.keys(q).length === params.size, 'Duplicate query parameter');
   if (path === '/health') {
@@ -35,6 +47,28 @@ function get(svc, path, params) {
     return { status: 'ok', chain_id: svc.chainId, compilers };
   }
   svc.assertChain(numeric(q.chain_id, 'chain_id'));
+  if (path === '/index') {
+    fields(q, ['chain_id']);
+    return history.status();
+  }
+  if (path === '/execution') {
+    fields(q, ['chain_id', 'tx_hash']);
+    return history.execution(q.tx_hash);
+  }
+  const observed = path.match(/^\/observations\/([^/]+)$/);
+  if (observed) {
+    fields(q, ['chain_id', 'direction', 'kind', 'from_block', 'to_block', 'limit', 'offset', 'strict']);
+    check([undefined, 'true', 'false'].includes(q.strict), 'Invalid strict flag');
+    return history.observations(observed[1], {
+      direction: q.direction,
+      kind: q.kind,
+      from_block: numeric(q.from_block, 'from_block'),
+      to_block: numeric(q.to_block, 'to_block'),
+      limit: numeric(q.limit, 'limit'),
+      offset: numeric(q.offset, 'offset'),
+      strict: q.strict === 'true',
+    });
+  }
   if (path === '/watch') {
     fields(q, ['chain_id', 'address']);
     return svc.graph.status(q.address);
@@ -105,15 +139,21 @@ export async function serverFor({
   ptURL,
   clock = Date.now,
   rpm = 300,
+  indexFrom = 0,
 }) {
   if (!key || key.length < 24 || !/^[!-~]+$/.test(key))
     throw Error('Set a dedicated contracts key (24+ ASCII characters)');
   const secret = Buffer.from(key);
   const pt = ptURL ? localURL(ptURL, 'PT URL') : null;
   if (pt && pt.pathname !== '/') throw Error('PT URL requires a bare loopback origin');
-  const svc = new Contracts({ rpc, dbPath, chainId, confirmations, maxGas, ttl });
+  const genesisHash = chainId === 31337 ? (await header(rpc, 0)).hash : undefined;
+  const svc = new Contracts({ rpc, dbPath, chainId, confirmations, maxGas, ttl, genesisHash });
+  let history;
   try {
     await svc.verifyChain();
+    history = new ExecutionIndex(svc, indexFrom);
+    if (genesisHash) await history.status();
+    await svc.sync();
   } catch (error) {
     svc.close();
     throw error;
@@ -137,7 +177,14 @@ export async function serverFor({
     remaining--;
     const url = new URL(req.url, 'http://127.0.0.1');
     const path = url.pathname.replace(prefix, '');
-    if (req.method === 'GET') return reply(res, 200, get(svc, path, url.searchParams));
+    if (req.method === 'GET') {
+      active++;
+      try {
+        return reply(res, 200, await get(svc, history, path, url.searchParams));
+      } finally {
+        active--;
+      }
+    }
     if (req.method !== 'POST') throw problem(405, 'bad_method', 'Unsupported method');
     if (!postRoutes.has(path)) throw problem(404, 'not_found', 'Unknown route');
     check(!url.search, 'Unexpected query parameters');
@@ -164,6 +211,14 @@ export async function serverFor({
         } finally {
           compiling = false;
         }
+      } else if (path === '/index') {
+        result = await history.advance(body);
+        await svc.sync();
+      } else if (path === '/simulate') {
+        result = await simulate(svc, body);
+      } else if (path === '/discover') {
+        assertProfile(svc);
+        result = await discover(svc, body);
       } else {
         result = await svc[path.slice(1)](body);
       }
@@ -186,8 +241,10 @@ export async function serverFor({
         );
     });
   });
+  let scanning;
   function tick() {
-    if (!running && !closed)
+    if (closed) return;
+    if (!running)
       running = svc
         .sync()
         .catch(() => {
@@ -196,6 +253,15 @@ export async function serverFor({
         .finally(() => {
           running = undefined;
         });
+    if (chainId === 31337 && !scanning)
+      scanning = history
+        .advance({ chain_id: chainId })
+        .catch(() => {
+          console.warn('Execution index could not synchronize. Check /index and the local node.');
+        })
+        .finally(() => {
+          scanning = undefined;
+        });
   }
   const timer = interval ? setInterval(tick, interval) : undefined;
   timer?.unref();
@@ -203,11 +269,12 @@ export async function serverFor({
   return {
     server,
     svc,
+    history,
     async close() {
       closed = true;
       clearInterval(timer);
       await new Promise((resolve) => server.close(resolve));
-      await running;
+      await Promise.all([running, scanning]);
       while (active) await new Promise((resolve) => setTimeout(resolve, 10));
       svc.close();
     },
@@ -230,6 +297,7 @@ async function start(env) {
     interval,
     confirmations,
     dbPath: resolve(root, 'contracts.sqlite'),
+    indexFrom: numeric(env.DCN_CONTRACTS_INDEX_FROM, 'first indexed block'),
     ptURL: env.DCN_PT_LOCAL_URL,
   });
   app.server.listen(port, '127.0.0.1', () =>

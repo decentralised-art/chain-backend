@@ -203,13 +203,34 @@ test('event+getter preserves log evidence and reconciles final state', async (t)
   const g = state.graph;
   g.register(A, abi, [{ ...poll, event: 'Set', field: 'target' }], start);
   state.emit(6, C);
-  state.values.set(5, B).set(6, C).set(10, D);
+  state.values.set(5, B).set(6, C).set(7, C).set(8, C).set(9, C).set(10, D);
   assert.equal((await g.sync(10)).failed, 0);
   assert.deepEqual(timeline(g, { history: true }), [
     [5, B, 'getter'],
     [6, C, 'event'],
     [10, D, 'getter'],
   ]);
+});
+
+test('combined history is bounded and advances only through successfully sampled blocks', async (t) => {
+  const state = harness(t);
+  const g = state.graph;
+  g.register(A, abi, [{ ...poll, event: 'Set', field: 'target' }], start);
+  for (let n = 5; n <= 36; n++) state.values.set(n, n === 18 ? C : B);
+  assert.equal((await g.sync(38)).failed, 0);
+  assert.equal(g.status(A).roles[0].indexed_through, 36);
+  assert.deepEqual(timeline(g, { history: true }), [
+    [5, B, 'getter'],
+    [18, C, 'getter'],
+    [19, B, 'getter'],
+  ]);
+  state.values.set(37, D);
+  assert.equal((await g.sync(38)).failed, 1);
+  assert.equal(g.status(A).roles[0].indexed_through, 36);
+  assert.deepEqual(timeline(g), [[19, B, 'getter']]);
+  state.values.set(38, D);
+  assert.equal((await g.sync(38)).failed, 0);
+  assert.deepEqual(timeline(g), [[37, D, 'getter']]);
 });
 
 test('a replaced confirmed header rewinds matching deployments and removes stale references', async (t) => {
@@ -275,10 +296,16 @@ test('the watcher refuses to attach a replacement deployment to the same address
   const state = harness(t);
   const g = state.graph;
   g.register(A, abi, [listen], start);
+  state.emit(5, B);
+  assert.equal((await g.sync(5)).failed, 0);
+  assert.deepEqual(timeline(g), [[5, B, 'event']]);
   state.hashes.set(5, hash(96));
+  state.events = [];
   state.emit(5, C);
   assert.equal((await g.sync(5)).failed, 1);
   assert.deepEqual(g.query(A).edges, []);
+  assert.deepEqual(g.query(B, { direction: 'in', history: true }).edges, []);
+  assert.equal(g.status(A).roles[0].indexed_through, null);
 });
 
 test('a replaced tip during an empty log range must not advance the cursor', async (t) => {

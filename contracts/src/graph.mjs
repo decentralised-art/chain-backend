@@ -114,7 +114,35 @@ CREATE TABLE IF NOT EXISTS evm_dependency_watches (
     cursor_hash TEXT,
     failure INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chain_id, owner, role)
+);
+CREATE TABLE IF NOT EXISTS evm_graph_migrations (
+    name TEXT PRIMARY KEY
 );`;
+
+// A cursor for event-assisted sampling cannot certify full getter coverage.
+function migrateSampling(db) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const applied = db
+      .prepare("INSERT OR IGNORE INTO evm_graph_migrations VALUES ('every-block-getter')")
+      .run();
+    if (applied.changes) {
+      db.exec(`
+        DELETE FROM evm_dependency_edges
+        WHERE (chain_id,owner,role) IN (
+          SELECT chain_id,owner,role FROM evm_dependency_watches
+          WHERE json_extract(spec,'$.selector') IS NOT NULL AND json_extract(spec,'$.event') IS NOT NULL
+        );
+        UPDATE evm_dependency_watches SET cursor=NULL,cursor_hash=NULL
+        WHERE json_extract(spec,'$.selector') IS NOT NULL AND json_extract(spec,'$.event') IS NOT NULL;
+      `);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
 
 export class DependencyGraph {
   #db;
@@ -129,6 +157,22 @@ export class DependencyGraph {
     this.#chain = chainId;
     this.#rpc = rpc;
     db.exec(schema);
+    migrateSampling(db);
+  }
+
+  // Called in the same transaction that removes a noncanonical catalogue entry.
+  // Watches added independently by /follow are tied to their own block hash.
+  removeDeployment(owner, txHash) {
+    this.#db.prepare('DELETE FROM evm_dependency_edges WHERE chain_id=? AND owner=?').run(this.#chain, owner);
+    this.#db
+      .prepare('DELETE FROM evm_dependency_watches WHERE chain_id=? AND owner=? AND tx_hash=?')
+      .run(this.#chain, owner, txHash);
+    this.#db
+      .prepare(
+        `UPDATE evm_dependency_watches SET cursor=NULL,cursor_hash=NULL,failure=1
+      WHERE chain_id=? AND owner=?`,
+      )
+      .run(this.#chain, owner);
   }
 
   // The caller commits all registrations for an address in one transaction.
@@ -144,7 +188,7 @@ export class DependencyGraph {
       this.#db
         .prepare(
           `
-      SELECT role,spec,start_block,start_hash FROM evm_dependency_watches WHERE chain_id=? AND owner=?
+      SELECT role,spec,start_block,start_hash,tx_hash FROM evm_dependency_watches WHERE chain_id=? AND owner=?
     `,
         )
         .all(this.#chain, owner)
@@ -172,8 +216,20 @@ export class DependencyGraph {
           current.spec === JSON.stringify(spec) &&
           current.start_block === number &&
           current.start_hash === hash
-        )
+        ) {
+          // A caller can start following a public transaction before the owner confirms it.
+          if (tx_hash && !current.tx_hash) {
+            this.#db
+              .prepare(
+                `
+              UPDATE evm_dependency_watches SET tx_hash=?
+              WHERE chain_id=? AND owner=? AND role=? AND tx_hash IS NULL
+            `,
+              )
+              .run(tx_hash, this.#chain, owner, spec.role);
+          }
           continue;
+        }
         throw problem(409, 'role_conflict', 'Role already has a different rule or starting block');
       }
       if (!tx_hash && declared.has(spec.role))
@@ -326,9 +382,9 @@ export class DependencyGraph {
       .prepare(
         `
       SELECT * FROM evm_dependency_watches
-      WHERE chain_id=? AND start_block<=? ORDER BY owner, role`,
+      WHERE chain_id=? ORDER BY owner, role`,
       )
-      .all(this.#chain, tip);
+      .all(this.#chain);
     const iterator = rows.values();
     const worker = async () => {
       for (const watch of iterator) {
@@ -338,9 +394,9 @@ export class DependencyGraph {
           this.#db
             .prepare(
               `
-            UPDATE evm_dependency_watches SET failure=1 WHERE chain_id=? AND owner=? AND role=?`,
+            UPDATE evm_dependency_watches SET failure=1 WHERE chain_id=? AND owner=? AND role=? AND start_hash=?`,
             )
-            .run(this.#chain, watch.owner, watch.role);
+            .run(this.#chain, watch.owner, watch.role, watch.start_hash);
         }
       }
     };
@@ -398,14 +454,50 @@ export class DependencyGraph {
     return [...seen.values()].sort((a, b) => a.number - b.number || a.sequence - b.sequence);
   }
 
+  #invalidate(watch) {
+    const key = [this.#chain, watch.owner, watch.role];
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const { changes } = this.#db
+        .prepare(
+          `
+        UPDATE evm_dependency_watches SET cursor=NULL,cursor_hash=NULL,failure=1
+        WHERE chain_id=? AND owner=? AND role=? AND start_hash=? AND cursor IS ? AND cursor_hash IS ?
+      `,
+        )
+        .run(...key, watch.start_hash, watch.cursor, watch.cursor_hash);
+      if (changes)
+        this.#db
+          .prepare(
+            `
+        DELETE FROM evm_dependency_edges WHERE chain_id=? AND owner=? AND role=?
+      `,
+          )
+          .run(...key);
+      this.#db.exec('COMMIT');
+      watch.cursor = watch.cursor_hash = null;
+      return changes;
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   async #advance(watch, tip, hashAt) {
-    const { owner, role, cursor, start_block: start } = watch;
+    const { owner, role, start_block: start } = watch;
     const spec = JSON.parse(watch.spec);
-    if (cursor !== null && tip < cursor) return;
-    const rewind = cursor !== null && (await hashAt(cursor)) !== watch.cursor_hash;
-    const initial = cursor === null || rewind;
-    if (initial) {
-      check((await hashAt(start)) === watch.start_hash.toLowerCase(), 'Deployment is no longer canonical');
+    if (tip < start) {
+      this.#invalidate(watch);
+      return;
+    }
+    if (watch.cursor !== null && (tip < watch.cursor || (await hashAt(watch.cursor)) !== watch.cursor_hash)) {
+      if (!this.#invalidate(watch)) return;
+    }
+    const { cursor } = watch;
+    const initial = cursor === null;
+    if (initial && (await hashAt(start)) !== watch.start_hash.toLowerCase()) {
+      this.#invalidate(watch);
+      return;
     }
     if (!initial && cursor === tip) {
       if (watch.failure)
@@ -418,10 +510,9 @@ export class DependencyGraph {
       return;
     }
 
-    // Consume a bounded range per tick. Getter-only watches sample each
-    // confirmed block, including missed blocks after a restart.
+    // Sample every confirmed block, including silent changes between events.
     const first = initial ? start : cursor + 1;
-    let last = Math.min(tip, first + (spec.event ? LOG_SPAN : GETTER_SPAN) - 1);
+    let last = Math.min(tip, first + (spec.selector ? GETTER_SPAN : LOG_SPAN) - 1);
     let items = [];
     if (spec.event) {
       // A provider can limit both log count and the block range. Process
@@ -444,15 +535,7 @@ export class DependencyGraph {
     }
     const hash = await hashAt(last);
     if (spec.selector) {
-      const sample = new Set();
-      if (spec.event) {
-        if (initial) sample.add(start);
-        for (const item of items) sample.add(item.number);
-        sample.add(last);
-      } else {
-        for (let n = first; n <= last; n++) sample.add(n);
-      }
-      for (const number of sample) {
+      for (let number = first; number <= last; number++) {
         const blockHash = await hashAt(number);
         const target = await this.#getter(owner, spec.selector, number, blockHash);
         // Keep the event as evidence if it agrees with the end-of-block state.
@@ -472,27 +555,19 @@ export class DependencyGraph {
         .prepare(
           `
         UPDATE evm_dependency_watches SET cursor=?,cursor_hash=?,failure=0
-        WHERE chain_id=? AND owner=? AND role=? AND cursor IS ? AND cursor_hash IS ?`,
+        WHERE chain_id=? AND owner=? AND role=? AND start_hash=? AND cursor IS ? AND cursor_hash IS ?`,
         )
-        .run(last, hash, ...key, cursor, watch.cursor_hash);
+        .run(last, hash, ...key, watch.start_hash, cursor, watch.cursor_hash);
       if (updated.changes) {
-        if (rewind) {
-          this.#db
-            .prepare(
-              `DELETE FROM evm_dependency_edges
-            WHERE chain_id=? AND owner=? AND role=?`,
-            )
-            .run(...key);
-          if (spec.initial)
-            this.#record(owner, role, {
-              target: spec.initial,
-              evidence: 'declared',
-              number: start,
-              hash: watch.start_hash,
-              tx_hash: watch.tx_hash,
-              sequence: -1,
-            });
-        }
+        if (initial && spec.initial)
+          this.#record(owner, role, {
+            target: spec.initial,
+            evidence: 'declared',
+            number: start,
+            hash: watch.start_hash,
+            tx_hash: watch.tx_hash,
+            sequence: -1,
+          });
         for (const item of items) this.#record(owner, role, item);
       }
       this.#db.exec('COMMIT');

@@ -359,3 +359,92 @@ test('follow backfills an outside deployment, never claims ownership and rejects
   assert.deepEqual(await request('/watch?chain_id=31337&address=' + address), status);
   assert.equal((await request('/watch?chain_id=31337&address=' + initial)).tracked, 0);
 });
+
+test('HTTP analysis routes guard the network, read-only simulation and filtered evidence after re-inclusion', async (t) => {
+  const { request, rpc, sign, prepare, restart } = await fixture(t);
+  const chain = { chain_id: chainId };
+  const base = '?chain_id=' + chainId;
+  await request('/index', chain, 401, { 'X-DCN-Contracts-Key': 'other' });
+  await request('/index', { chain_id: 1 }, 400);
+  await request('/index', { ...chain, max_blocks: 0 }, 400);
+  await request('/index', { ...chain, max_blocks: 129 }, 400);
+  await request('/index', { ...chain, rpc: 'not-allowed' }, 400);
+  await request('/index' + base + '&strict=false', undefined, 400);
+  await request('/execution' + base + '&tx_hash=0x00', undefined, 400);
+  const p = await prepare({
+    kind: 'deploy',
+    name: 'Value',
+    abi: [],
+    bytecode: '0x600a600c600039600a6000f3602a60005260206000f3',
+  });
+  const raw = await sign(p);
+  const fork = await rpc('evm_snapshot', []);
+  const tx_hash = await rpc('eth_sendRawTransaction', [raw]);
+  const initial = await request('/confirm', { id: p.id, tx_hash });
+  const address = initial.contract_address;
+  const incoming = '/observations/' + address + base + '&direction=in';
+  const details = '/execution' + base + '&tx_hash=' + tx_hash;
+  await request(incoming + '&strict=true', undefined, 409);
+  await request(incoming + '&limit=201', undefined, 400);
+  await request(incoming + '&kind=unexpected', undefined, 400);
+  await request(incoming + '&strict=yes', undefined, 400);
+  await request(incoming + '&direction=in', undefined, 400);
+  await request(incoming + '&from_block=2&to_block=1', undefined, 400);
+  await request(details, undefined, 404);
+  assert.equal((await request('/index', chain)).transactions, 1);
+  assert.equal((await request(incoming + '&strict=true')).items[0].frame.op, 'CREATE');
+  const before = await request(details);
+  assert.equal(before.block_number, initial.block_number);
+  await request('/simulate', { ...chain, to: address, data: '0x', method: 'get()' }, 400);
+  const simulation = await request('/simulate', { ...chain, to: address, data: '0x' });
+  assert.equal(simulation.simulated, true);
+  assert.equal(BigInt(simulation.return_data), 42n);
+  assert.equal(simulation.frames[0].from, '0x' + '0'.repeat(40));
+  assert.equal(
+    (await request('/discover', { ...chain, address })).code_hash,
+    (await request('/deployments/' + address + base)).code_hash,
+  );
+  assert.equal((await request('/index' + base)).transactions, 1);
+  await restart();
+  assert.deepEqual(await request(details), before);
+  await rpc('evm_revert', [fork]);
+  await rpc('evm_mine', []);
+  assert.equal((await request('/index', chain)).transactions, 0);
+  await request(details, undefined, 404);
+  await request('/deployments/' + address + base, undefined, 404);
+  assert.equal((await request(incoming + '&strict=true')).total, 0);
+  assert.equal(await rpc('eth_sendRawTransaction', [raw]), tx_hash);
+  assert.equal((await request('/index', chain)).complete, true);
+  const after = await request(details);
+  assert.equal(after.block_number, 2);
+  assert.notEqual(after.block_hash, before.block_hash);
+  assert.equal((await request('/deployments/' + address + base)).block_hash, after.block_hash);
+  assert.equal((await request(incoming + '&strict=true')).total, 1);
+});
+
+test('timer indexes third-party transactions without any manual indexing or confirmation', async (t) => {
+  const { request, rpc } = await fixture(t, { interval: 200, confirmations: 1 });
+  const outsider = Wallet.createRandom();
+  const to = Wallet.createRandom().address;
+  await rpc('hardhat_setBalance', [outsider.address, toQuantity(10n ** 20n)]);
+  const raw = await outsider.signTransaction({
+    to,
+    nonce: 0,
+    chainId,
+    type: 2,
+    gasLimit: 21000,
+    value: 42,
+    maxPriorityFeePerGas: 1000000000n,
+    maxFeePerGas: 10000000000n,
+  });
+  const tx = await rpc('eth_sendRawTransaction', [raw]);
+  const path = '/execution?chain_id=31337&tx_hash=' + tx;
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  await request(path, undefined, 404);
+  await rpc('evm_mine', []);
+  for (let n = 0; n < 40; n++) {
+    if ((await request('/index?chain_id=31337')).transactions === 1) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal((await request(path)).frames[0].to, to.toLowerCase());
+});

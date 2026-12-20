@@ -31,11 +31,26 @@ and `DCN_CONTRACTS_POLL_MS` (5000). To forward other `/chain/` routes, set
 `DCN_PT_LOCAL_URL` to the bare HTTP loopback origin of a separate local PT process.
 Each service uses its own chain configuration and authentication.
 
+The local Hardhat 31337 profile also traces every mined transaction, including
+external calls, and stores the call tree, storage accesses and transaction results.
+Use one index writer per data directory. Set `DCN_CONTRACTS_INDEX_FROM` before
+first start (default 0). The service checks the genesis hash and the starting
+height on restart. The timer processes up to 16 confirmed blocks per pass.
+Use `POST /index` to catch up and `GET /index` to check for gaps. There is no
+silent skip when historical state is missing, a trace fails or a limit is hit.
+The local profile uses up to 32 MiB for an RPC trace, 100,000 steps per trace
+and 32 MiB of normalized data per block. The ordinary RPC limit is 4 MiB.
+For a complete range request use `strict=true` on `/observations/{address}`.
+The pinned specification also covers runtime discovery and traced simulation.
+Simulations and code candidates never populate execution history.
+
 Use one trusted local workspace per instance. The sender signs the transaction bytes.
 Names, ABI and dependency rules are operator metadata. Check each role's cursor for
 backfill progress or errors. A failed watch can retain its last known values. Historical
-getters require historical state on the node. If the starting block becomes orphaned,
-reconcile the original deployment and reindex in a fresh directory. The compiler runs
+getters require historical state on the node. Confirmed deployments that leave
+the canonical chain are reconciled on the next sync. Independent watches remain
+bound to the starting block hash. After migration, combined getter/event rules
+are replayed from their start block, at up to 32 blocks per tick. The compiler runs
 with bounded input, output, JS heap and execution time in a separate Node process.
 Keep the service on loopback and use trusted sources. It has no tenant isolation.
 
