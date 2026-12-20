@@ -27,7 +27,7 @@ jobs:
       - run: npm run test:replay
       - name: Archive the exact tested Git tree
         run: |
-          git archive --format=tar --prefix=contracts/ HEAD:contracts | gzip -n > ../contracts.tar.gz
+          git -C .. archive --format=tar HEAD contracts | gzip -n > ../contracts.tar.gz
           cd ..
           shasum -a 256 contracts.tar.gz > contracts.tar.gz.sha256
       - uses: actions/upload-artifact@v4
