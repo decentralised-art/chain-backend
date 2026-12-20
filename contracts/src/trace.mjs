@@ -61,12 +61,13 @@ function finish(nodes, reads, sender) {
     frame.reverted = !frame.success || Boolean(parent?.frame.reverted);
     return frame;
   });
-  const accesses = reads.map(({ frame, step, op, slot, target }) => ({
+  const accesses = reads.map(({ frame, step, op, slot, target, value }) => ({
     path: frame.path,
     op,
     from: frame.context,
     to: target ?? frame.context,
     slot,
+    value,
     step,
     reverted: frame.reverted,
   }));
@@ -148,6 +149,7 @@ export function decodeTrace(trace, { from, to, contractAddress, success } = {}) 
         step,
         op,
         slot: STORAGE.has(op) ? word(stack) : null,
+        value: op === 'SSTORE' || op === 'TSTORE' ? word(stack, -2) : null,
         target: ACCOUNT.has(op) && op !== 'SELFBALANCE' ? addressWord(stack) : null,
       });
     }

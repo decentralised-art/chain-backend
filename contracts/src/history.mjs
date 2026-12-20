@@ -1,67 +1,7 @@
-import { ZeroAddress, isHexString } from 'ethers';
 import { address, check, fields, hash, integer, problem } from './input.mjs';
-import { header, number, pinned, quantity } from './rpc.mjs';
-import { decodeTrace } from './trace.mjs';
-
-// The supported local profile supplies opcode logs with full stacks and historical state.
-const options = Object.freeze({ disableMemory: true, disableStorage: true });
-const MAX_TX_PER_BLOCK = 4096;
-const MAX_BLOCK_BYTES = 32 * 1024 * 1024;
-const MAX_TRACE_ROWS = 100000;
-
-export function assertProfile(svc) {
-  if (svc.chainId !== 31337)
-    throw problem(409, 'unsupported_chain', 'Execution analysis requires the local chain 31337');
-}
-
-function requireEvidence(ok, message) {
-  if (!ok) throw problem(502, 'incomplete_evidence', message);
-}
-
-function output(trace) {
-  requireEvidence(typeof trace.returnValue === 'string', 'Missing trace result');
-  const raw = trace.returnValue.startsWith('0x') ? trace.returnValue : '0x' + trace.returnValue;
-  requireEvidence(isHexString(raw, true), 'Invalid trace result');
-  return raw.toLowerCase();
-}
-
-async function ensureBlock(rpc, block) {
-  if ((await header(rpc, block.number)).hash !== block.hash)
-    throw problem(409, 'reorg', 'Block changed while evaluating execution');
-}
-
-function decode(trace, context) {
-  if (trace?.structLogs?.length > MAX_TRACE_ROWS)
-    throw problem(422, 'trace_limit', 'Trace exceeds the local step budget');
-  return decodeTrace(trace, context);
-}
-
-export async function simulate(svc, body) {
-  assertProfile(svc);
-  const ctx = await svc.callContext(body);
-  const { tx, block } = ctx;
-  tx.from ??= ZeroAddress;
-  // Hardhat takes a numeric tag for debug_traceCall. Recheck the canonical
-  // block after tracing. No signed transaction or persistent index entry.
-  const trace = await svc.rpc('debug_traceCall', [tx, quantity(block.number), options]);
-  const tree = decode(trace, tx);
-  const success = !trace.failed;
-  requireEvidence(
-    typeof trace.returnValue === 'string' && Number.isSafeInteger(trace.gas) && trace.gas >= 0,
-    'Missing execution output',
-  );
-  const raw = output(trace);
-  if (success) {
-    const expected = await pinned(svc.rpc, 'eth_call', [tx], block);
-    requireEvidence(
-      isHexString(expected, true) && expected.toLowerCase() === raw,
-      'Simulation output does not match the pinned call',
-    );
-  }
-  await ensureBlock(svc.rpc, block);
-  const value = svc.callResult(success ? ctx : { ...ctx, iface: null }, raw);
-  return { ...value, simulated: true, success, gas_used: String(trace.gas), ...tree };
-}
+import { header } from './rpc.mjs';
+import { assertProfile, captureBlock, diagnostic, ensureBlock } from './history-tracing.mjs';
+export { assertProfile, simulate } from './history-tracing.mjs';
 
 const schema = `
 CREATE TABLE IF NOT EXISTS evm_history_config (
@@ -87,7 +27,30 @@ CREATE TABLE IF NOT EXISTS evm_observations (
   FOREIGN KEY(chain_id,height,tx_index) REFERENCES evm_executions(chain_id,height,tx_index) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS evm_history_to ON evm_observations(chain_id,target,height,tx_index,step);
-CREATE INDEX IF NOT EXISTS evm_history_from ON evm_observations(chain_id,sender,height,tx_index,step);`;
+CREATE INDEX IF NOT EXISTS evm_history_from ON evm_observations(chain_id,sender,height,tx_index,step);
+CREATE TABLE IF NOT EXISTS evm_history_progress (
+  chain_id INTEGER PRIMARY KEY,
+  revision INTEGER NOT NULL,
+  transactions INTEGER NOT NULL,
+  receipt_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evm_history_gaps (
+  chain_id INTEGER NOT NULL, height INTEGER NOT NULL,
+  error TEXT NOT NULL, attempts INTEGER NOT NULL, category TEXT NOT NULL, receipts INTEGER NOT NULL,
+  next_retry INTEGER NOT NULL,
+  PRIMARY KEY(chain_id,height),
+  FOREIGN KEY(chain_id,height) REFERENCES evm_history_blocks(chain_id,height) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS evm_retry_schedule ON evm_history_gaps(chain_id,next_retry,height);
+CREATE TABLE IF NOT EXISTS evm_created (
+  chain_id INTEGER NOT NULL,height INTEGER NOT NULL,tx_index INTEGER NOT NULL,step INTEGER NOT NULL,
+  target TEXT NOT NULL, sender TEXT NOT NULL, selector TEXT, body TEXT NOT NULL,
+  PRIMARY KEY(chain_id,height,tx_index,step),
+  FOREIGN KEY(chain_id,height,tx_index) REFERENCES evm_executions(chain_id,height,tx_index) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS evm_created_target ON evm_created(chain_id,target,height,tx_index,step);
+CREATE INDEX IF NOT EXISTS evm_created_sender ON evm_created(chain_id,sender,height,tx_index,step);
+CREATE INDEX IF NOT EXISTS evm_created_selector ON evm_created(chain_id,selector,height,tx_index,step);`;
 
 function atomic(db, fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -100,28 +63,77 @@ function atomic(db, fn) {
   }
 }
 
-// Store one contiguous prefix. A failed block never advances coverage and
-// cannot expose a subset of its transactions. One serialized writer per service.
+// Read cursors pin a closed range and a history revision. An append past the
+// range is harmless, while a reorg or a repaired gap invalidates the cursor.
+function readCursor(value, filter, revision) {
+  if (value === undefined) return null;
+  let c;
+  try {
+    if (typeof value === 'string' && value.length <= 2048 && /^[a-zA-Z0-9_-]+$/.test(value))
+      c = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  } catch {
+    /* Invalid cursor. */
+  }
+  check(
+    c &&
+      c.filter === filter &&
+      Array.isArray(c.key) &&
+      c.key.length === 4 &&
+      c.key.every((x) => Number.isSafeInteger(x) && x >= 0),
+    'Invalid history cursor',
+  );
+  integer(c.end, 'cursor block');
+  integer(c.last, 'cursor height');
+  if (c.revision !== revision)
+    throw problem(409, 'stale_cursor', 'Indexed history changed. Restart the query.');
+  return c;
+}
+
+function pageCursor(filter, revision, end, last, anchor, rows, truncated) {
+  if (!truncated) return null;
+  const row = rows.at(-1);
+  const key = [row.block_number, row.tx_index, row.step, row.ordinal];
+  return Buffer.from(JSON.stringify({ filter, revision, end, last, anchor, key })).toString('base64url');
+}
+
 export class ExecutionIndex {
   #tail = Promise.resolve();
-  constructor(svc, first = 0) {
+  constructor(svc, first = 0, { initialize = true } = {}) {
     this.svc = svc;
     this.chain = svc.chainId;
     this.rpc = svc.rpc;
     this.db = svc.db;
     this.first = integer(first, 'first block');
-    this.db.exec(schema);
-  }
-
-  #serial(fn) {
-    assertProfile(this.svc);
-    const job = this.#tail.then(fn);
-    this.#tail = job.catch(() => {});
-    return job;
+    const { db, chain } = this;
+    db.exec('PRAGMA busy_timeout=5000');
+    if (!initialize) return;
+    db.exec(schema);
+    atomic(db, () => {
+      if (svc.genesisHash)
+        db.prepare('INSERT OR IGNORE INTO evm_history_config(chain_id,genesis,first) VALUES(?,?,?)').run(
+          chain,
+          svc.genesisHash,
+          this.first,
+        );
+      const created = db.prepare('INSERT OR IGNORE INTO evm_history_progress VALUES (?,1,0,0)').run(chain);
+      if (!created.changes) return;
+      // Receipts alone do not verify writes or empty traces. Require replay
+      // for populated blocks without an evidence checkpoint.
+      db.prepare(
+        `INSERT INTO evm_history_gaps
+        SELECT chain_id,height,'legacy_retrace',0,'evidence',1,0 FROM evm_history_blocks
+        WHERE chain_id=? AND tx_count>0`,
+      ).run(chain);
+      this.#recount();
+    });
   }
 
   #state() {
     return this.db.prepare('SELECT * FROM evm_history_config WHERE chain_id=?').get(this.chain);
+  }
+
+  #progress() {
+    return this.db.prepare('SELECT * FROM evm_history_progress WHERE chain_id=?').get(this.chain);
   }
 
   #last() {
@@ -130,270 +142,357 @@ export class ExecutionIndex {
       .get(this.chain);
   }
 
-  async #canonical() {
+  #stored(n) {
+    return this.db
+      .prepare('SELECT hash FROM evm_history_blocks WHERE chain_id=? AND height=?')
+      .get(this.chain, n)?.hash;
+  }
+
+  #counts(end) {
+    return this.db
+      .prepare(
+        `SELECT coalesce(sum(CASE WHEN g.height IS NULL THEN b.tx_count ELSE 0 END),0) transactions,
+      coalesce(sum(b.tx_count),0) receipt_count FROM evm_history_blocks b
+      LEFT JOIN evm_history_gaps g USING(chain_id,height) WHERE b.chain_id=? AND b.height<=?`,
+      )
+      .get(this.chain, end);
+  }
+
+  #recount() {
+    const totals = this.#counts(Number.MAX_SAFE_INTEGER);
+    this.db
+      .prepare(
+        `UPDATE evm_history_progress SET transactions=?,receipt_count=?,revision=revision+1 WHERE chain_id=?`,
+      )
+      .run(totals.transactions, totals.receipt_count, this.chain);
+  }
+
+  // Determine the largest verified local prefix without changing persistent data.
+  async #view() {
     const tip = await this.svc.tip();
     const genesis = this.svc.genesisHash ?? (await header(this.rpc, 0)).hash;
-    this.db
-      .prepare('INSERT OR IGNORE INTO evm_history_config(chain_id,genesis,first) VALUES(?,?,?)')
-      .run(this.chain, genesis, this.first);
     const settings = this.#state();
-    if (settings.genesis !== genesis || settings.first !== this.first)
+    if (settings && (settings.genesis !== genesis || settings.first !== this.first))
       throw problem(
         409,
         'index_identity',
         'Use a separate data directory for a different genesis or starting block',
       );
+    const progress = this.#progress();
     const end = this.#last();
-    if (!end) return tip;
-    // A block hash commits to its ancestors. Find the last shared block even
-    // when an RPC reset shortens the chain or replaces a run of empty blocks.
-    const matches = async (n) => {
-      const stored = this.db
-        .prepare('SELECT hash FROM evm_history_blocks WHERE chain_id=? AND height=?')
-        .get(this.chain, n);
-      return stored?.hash === (await header(this.rpc, n)).hash;
-    };
+    const view = { genesis, tip, progress, last: this.first - 1, source_state: 'current' };
+    if (!end) return view;
     let high = Math.min(end.height, tip);
-    let common = this.first - 1;
-    if (high >= this.first && (await matches(high))) common = high;
-    else {
-      while (high > common + 1) {
-        const mid = common + Math.floor((high - common) / 2);
-        if (await matches(mid)) common = mid;
-        else high = mid;
-      }
+    if (high < this.first) return { ...view, source_state: 'provider_behind' };
+    const anchor = await header(this.rpc, high);
+    if (this.#stored(high) === anchor.hash) {
+      return { ...view, last: high, source_state: high < end.height ? 'provider_behind' : 'current' };
     }
-    if (common < end.height) {
-      atomic(this.db, () => {
-        this.db
-          .prepare('DELETE FROM evm_history_blocks WHERE chain_id=? AND height>?')
-          .run(this.chain, common);
-        this.db
-          .prepare('UPDATE evm_history_config SET failed_block=NULL,error=NULL WHERE chain_id=?')
-          .run(this.chain);
-      });
+    let low = this.first - 1;
+    while (high > low + 1) {
+      const mid = low + Math.floor((high - low) / 2);
+      if (this.#stored(mid) === (await header(this.rpc, mid)).hash) low = mid;
+      else high = mid;
     }
-    return tip;
+    return { ...view, last: low, source_state: 'reorg_pending', anchor };
   }
 
-  #coverage(tip) {
-    const last = this.#last(),
-      state = this.#state();
-    const failed = state.failed_block != null && state.failed_block <= tip;
-    const count = this.db
-      .prepare('SELECT count(*) AS n FROM evm_executions WHERE chain_id=?')
-      .get(this.chain).n;
+  // Every SQLite result below is materialized synchronously. A writer can
+  // await a remote trace without delaying a read of already published data.
+  #reading;
+  async #read(fn) {
+    assertProfile(this.svc);
+    for (let n = 0; n < 3; n++) {
+      // Coalesce only checks that are still in flight. Never cache the tip
+      // between requests or share the writer's pending work.
+      this.#reading ??= this.#view().finally(() => {
+        this.#reading = undefined;
+      });
+      const view = { ...(await this.#reading) };
+      // The worker can commit between any two SQLite statements. Pin only
+      // synchronous reads, never a transaction spanning an awaited RPC.
+      this.db.exec('BEGIN');
+      try {
+        const progress = this.#progress();
+        if (view.progress.revision !== progress.revision) continue;
+        const current = this.#last()?.height ?? this.first - 1;
+        view.progress = progress;
+        if (current !== view.last && view.source_state === 'current') {
+          view.progress = { ...this.#counts(view.last), revision: progress.revision };
+        }
+        return fn(view, this.#coverage(view));
+      } finally {
+        this.db.exec('ROLLBACK');
+      }
+    }
+    throw problem(409, 'index_busy', 'The index changed during this read. Retry.');
+  }
+
+  async #reconcile(view) {
+    const { chain, db } = this;
+    if (view.source_state === 'provider_behind') return false;
+    if (view.source_state === 'reorg_pending') {
+      // A low tip by itself cannot justify deleting already indexed data.
+      // Verify a conflicting branch twice and its parent before rewinding.
+      await ensureBlock(this.rpc, view.anchor);
+      if (view.last >= this.first)
+        await ensureBlock(this.rpc, { number: view.last, hash: this.#stored(view.last) });
+      atomic(db, () => {
+        db.prepare('DELETE FROM evm_history_blocks WHERE chain_id=? AND height>?').run(chain, view.last);
+        db.prepare('UPDATE evm_history_config SET failed_block=NULL,error=NULL WHERE chain_id=?').run(chain);
+        this.#recount();
+      });
+    }
+    db.prepare('INSERT OR IGNORE INTO evm_history_config(chain_id,genesis,first) VALUES(?,?,?)').run(
+      chain,
+      view.genesis,
+      this.first,
+    );
+    return true;
+  }
+
+  #coverage(view) {
+    const { progress, source_state, tip, last } = view;
+    const stale = source_state !== 'current';
+    const state = this.#state();
+    const gaps = this.db
+      .prepare(
+        `SELECT height AS block_number,error,attempts,category,receipts
+      FROM evm_history_gaps WHERE chain_id=? AND height<=? ORDER BY height LIMIT 64`,
+      )
+      .all(this.chain, last)
+      .map((g) => ({ ...g, receipts: Boolean(g.receipts) }));
+    const gap_count =
+      gaps.length === 64
+        ? this.db
+            .prepare('SELECT count(*) n FROM evm_history_gaps WHERE chain_id=? AND height<=?')
+            .get(this.chain, last).n
+        : gaps.length;
+    const firstGap = gaps[0];
+    const through = firstGap ? firstGap.block_number - 1 : last;
+    const failed = state?.failed_block != null && state.failed_block <= tip && state.failed_block > last;
+    const count = stale ? this.#counts(last) : progress;
     return {
       chain_id: this.chain,
       from_block: this.first,
       tip,
-      indexed_through: last?.height ?? null,
-      block_hash: last?.hash ?? null,
-      complete: !!last && last.height === tip && !failed,
-      transactions: count,
-      failed_block: failed ? state.failed_block : null,
-      error: failed ? state.error : null,
+      indexed_through: through >= this.first ? through : null,
+      block_hash: through >= this.first ? this.#stored(through) : null,
+      complete: !stale && through === tip && through >= this.first && !failed,
+      transactions: count.transactions,
+      receipt_count: count.receipt_count,
+      failed_block: firstGap?.block_number ?? (failed ? state.failed_block : null),
+      error: firstGap?.error ?? (failed ? state.error : null),
+      scanned_through: last >= this.first ? last : null,
+      revision: progress.revision,
+      stale,
+      source_state,
+      gap_count,
+      gaps,
     };
   }
 
-  async #capture(height, parent) {
-    const rpc = this.rpc;
-    const raw = await rpc('eth_getBlockByNumber', [quantity(height), true]);
-    requireEvidence(
-      raw &&
-        number(raw.number) === height &&
-        isHexString(raw.hash, 32) &&
-        isHexString(raw.parentHash, 32) &&
-        Array.isArray(raw.transactions),
-      'Missing canonical block data',
-    );
-    const block = {
-      number: height,
-      hash: raw.hash.toLowerCase(),
-      timestamp: number(raw.timestamp),
-      parent: raw.parentHash.toLowerCase(),
-      txs: [],
-    };
-    requireEvidence(!parent || block.parent === parent, 'Block does not extend the indexed chain');
-    if (raw.transactions.length > MAX_TX_PER_BLOCK)
-      throw problem(422, 'block_limit', 'Too many transactions');
-    const count = number(await rpc('eth_getBlockTransactionCountByHash', [block.hash]));
-    requireEvidence(raw.transactions.length === count, 'Incomplete block transaction list');
-    const seen = new Set();
-    let size = 0;
-    for (const [i, tx] of raw.transactions.entries()) {
-      requireEvidence(
-        tx &&
-          isHexString(tx.hash, 32) &&
-          isHexString(tx.blockHash, 32) &&
-          tx.blockHash.toLowerCase() === block.hash &&
-          number(tx.blockNumber) === height &&
-          number(tx.transactionIndex) === i &&
-          isHexString(tx.input, true) &&
-          isHexString(tx.from, 20) &&
-          (tx.to === null || isHexString(tx.to, 20)) &&
-          typeof tx.value === 'string' &&
-          /^0x[0-9a-f]{1,64}$/i.test(tx.value),
-        'Transaction does not match the requested block',
-      );
-      const txHash = tx.hash.toLowerCase();
-      requireEvidence(!seen.has(txHash), 'Duplicate transaction in block');
-      seen.add(txHash);
-      const receipt = await rpc('eth_getTransactionReceipt', [txHash]);
-      requireEvidence(
-        receipt &&
-          isHexString(receipt.blockHash, 32) &&
-          receipt.blockHash.toLowerCase() === block.hash &&
-          isHexString(receipt.transactionHash, 32) &&
-          receipt.transactionHash.toLowerCase() === txHash &&
-          number(receipt.blockNumber) === height &&
-          number(receipt.transactionIndex) === i &&
-          [0, 1].includes(number(receipt.status)) &&
-          isHexString(receipt.from, 20) &&
-          (receipt.to === null || isHexString(receipt.to, 20)) &&
-          receipt.from.toLowerCase() === tx.from.toLowerCase() &&
-          receipt.to?.toLowerCase() === tx.to?.toLowerCase(),
-        'Receipt is missing or belongs to a different block or transaction',
-      );
-      const success = number(receipt.status) === 1;
-      if (success && receipt.to === null)
-        requireEvidence(isHexString(receipt.contractAddress, 20), 'Missing creation address');
-      const trace = await rpc('debug_traceTransaction', [txHash, options]);
-      requireEvidence(
-        Number.isSafeInteger(trace?.gas) && trace.gas === number(receipt.gasUsed),
-        'Trace gas differs from receipt',
-      );
-      const { frames, accesses } = decode(trace, {
-        from: receipt.from,
-        to: receipt.to,
-        contractAddress: receipt.contractAddress,
-        success,
-      });
-      const rawOutput = output(trace);
-      size += tx.input.length + rawOutput.length;
-      const rows = [];
-      for (const [kind, items] of [
-        ['call', frames],
-        ['access', accesses],
-      ]) {
-        for (const item of items) {
-          const data = JSON.stringify(item);
-          size += data.length;
-          if (size > MAX_BLOCK_BYTES)
-            throw problem(422, 'block_limit', 'Block exceeds decoded observation budget');
-          rows.push([item.step, rows.length, kind, item.from, item.to, data]);
-        }
-      }
-      block.txs.push({
-        txHash,
-        success,
-        rows,
-        data: tx.input.toLowerCase(),
-        value: BigInt(tx.value).toString(),
-        rawOutput,
-        gas: String(trace.gas),
-      });
-    }
-    await ensureBlock(rpc, block);
-    return block;
-  }
-
-  #commit(block) {
-    const db = this.db,
-      chain = this.chain;
-    const txInsert = db.prepare(
-      'INSERT INTO evm_executions(chain_id,height,tx_index,tx_hash,success,data,value,return_data,gas_used) VALUES(?,?,?,?,?,?,?,?,?)',
-    );
-    const rowInsert =
-      db.prepare(`INSERT INTO evm_observations(chain_id,height,tx_index,step,ordinal,kind,sender,target,body)
-      VALUES(?,?,?,?,?,?,?,?,?)`);
+  #commit(block, previous) {
+    const { db, chain } = this;
+    const insertTx = db.prepare(`INSERT INTO evm_executions
+      (chain_id,height,tx_index,tx_hash,success,data,value,return_data,gas_used) VALUES(?,?,?,?,?,?,?,?,?)`);
+    const insertRow = db.prepare(`INSERT INTO evm_observations
+      (chain_id,height,tx_index,step,ordinal,kind,sender,target,body) VALUES(?,?,?,?,?,?,?,?,?)`);
+    const create = db.prepare('INSERT INTO evm_created VALUES(?,?,?,?,?,?,?,?)');
     atomic(db, () => {
-      db.prepare(
-        'INSERT INTO evm_history_blocks(chain_id,height,hash,parent,tx_count,timestamp) VALUES(?,?,?,?,?,?)',
-      ).run(chain, block.number, block.hash, block.parent, block.txs.length, block.timestamp);
-      for (const [i, tx] of block.txs.entries()) {
-        txInsert.run(
+      const height = block.number;
+      const keepReceipts = previous?.receipts && !block.receipts;
+      if (!keepReceipts) {
+        if (previous)
+          db.prepare('DELETE FROM evm_history_blocks WHERE chain_id=? AND height=?').run(chain, height);
+        db.prepare(
+          `INSERT INTO evm_history_blocks (chain_id,height,hash,parent,tx_count,timestamp)
+           VALUES(?,?,?,?,?,?)`,
+        ).run(chain, height, block.hash, block.parent, block.txs.length, block.timestamp);
+        for (const [i, t] of block.txs.entries()) {
+          insertTx.run(chain, height, i, t.txHash, Number(t.success), t.data, t.value, t.rawOutput, t.gas);
+          const selector = t.to && t.data.length >= 10 ? t.data.slice(0, 10) : null;
+          for (const row of t.rows) {
+            insertRow.run(chain, height, i, ...row);
+            if (row[2] !== 'call') continue;
+            const frame = JSON.parse(row[5]);
+            if (
+              (frame.op === 'CREATE' || frame.op === 'CREATE2') &&
+              frame.success &&
+              !frame.reverted &&
+              frame.to &&
+              frame.from
+            )
+              create.run(chain, height, i, frame.step, frame.to, frame.from, selector, row[5]);
+          }
+        }
+        db.prepare(
+          `UPDATE evm_history_progress SET transactions=transactions+?,receipt_count=receipt_count+?,
+          revision=revision+? WHERE chain_id=?`,
+        ).run(
+          block.failure ? 0 : block.txs.length,
+          block.txs.length - (previous?.tx_count ?? 0),
+          previous ? 1 : 0,
           chain,
-          block.number,
-          i,
-          tx.txHash,
-          Number(tx.success),
-          tx.data,
-          tx.value,
-          tx.rawOutput,
-          tx.gas,
         );
-        for (const row of tx.rows) rowInsert.run(chain, block.number, i, ...row);
       }
-      db.prepare('UPDATE evm_history_config SET failed_block=NULL,error=NULL WHERE chain_id=?').run(chain);
+      if (block.failure) {
+        const { error, category } = block.failure;
+        const attempts = (previous?.attempts ?? 0) + 1;
+        const wait = attempts === 1 ? 0 : Math.min(3600, 2 ** Math.min(12, attempts));
+        db.prepare('INSERT OR REPLACE INTO evm_history_gaps VALUES (?,?,?,?,?,?,?)').run(
+          chain,
+          height,
+          error,
+          attempts,
+          category,
+          Number(keepReceipts || block.receipts),
+          Date.now() + wait * 1000,
+        );
+      }
+      if (!previous)
+        db.prepare('UPDATE evm_history_config SET failed_block=NULL,error=NULL WHERE chain_id=?').run(chain);
     });
   }
 
+  async #repair(limit, force) {
+    if (!limit) return 0;
+    const { db, chain } = this;
+    const rows = db
+      .prepare(
+        `SELECT g.*,b.hash,b.parent,b.tx_count FROM evm_history_gaps g
+      JOIN evm_history_blocks b USING(chain_id,height)
+      WHERE chain_id=? AND (? OR (next_retry<=? AND (category!='limit' OR attempts<2)))
+      ORDER BY attempts,height LIMIT ?`,
+      )
+      .all(chain, Number(force), Date.now(), limit);
+    let used = 0,
+      heavy = false;
+    for (const g of rows) {
+      // Try at most one expensive block per batch. A second limit violation
+      // requires explicit operator action, leaving later blocks available.
+      const expensive = g.category === 'limit';
+      if (expensive && heavy) continue;
+      heavy ||= expensive;
+      ++used;
+      try {
+        const block = await captureBlock(this.rpc, g.height, g.parent, g.hash, expensive);
+        this.#commit(block, g);
+      } catch (e) {
+        if (e.code === 'reorg') throw e;
+        const { error, category } = diagnostic(e);
+        db.prepare(
+          `UPDATE evm_history_gaps SET error=?,category=?,attempts=attempts+1,next_retry=?
+          WHERE chain_id=? AND height=?`,
+        ).run(error, category, Date.now() + 5000, chain, g.height);
+      }
+    }
+    return used;
+  }
+
   advance(body) {
-    fields(body, ['chain_id', 'max_blocks']);
+    fields(body, ['chain_id', 'max_blocks', 'retry_heavy']);
     this.svc.assertChain(body.chain_id);
+    assertProfile(this.svc);
     const max = integer(body.max_blocks === undefined ? 16 : body.max_blocks, 'max_blocks', 1, 128);
-    return this.#serial(async () => {
-      const tip = await this.#canonical();
-      let previous = this.#last();
-      const start = previous ? previous.height + 1 : this.first;
-      for (let n = start; n <= tip && n < start + max; n++) {
+    check(body.retry_heavy === undefined || typeof body.retry_heavy === 'boolean', 'Invalid retry_heavy');
+    const job = this.#tail.then(async () => {
+      const view = await this.#view();
+      if (!(await this.#reconcile(view))) return this.#coverage(view);
+      const start = view.last + 1;
+      const repairBudget = start > view.tip || body.retry_heavy ? max : Math.floor(max / 4);
+      const spent = await this.#repair(repairBudget, body.retry_heavy === true);
+      let parent = this.#stored(view.last);
+      for (let n = start; n <= view.tip && n < start + max - spent; n++) {
         try {
-          const block = await this.#capture(n, previous?.hash);
-          this.#commit(block);
-          previous = block;
+          const block = await captureBlock(this.rpc, n, parent, null);
+          this.#commit(block, null);
+          parent = block.hash;
         } catch (e) {
-          if (!e.status && e.rpcCode === undefined && !Number.isInteger(e.code)) throw e;
-          const error =
-            typeof e.code === 'string' && /^[a-z_]{1,48}$/.test(e.code) ? e.code : 'trace_unavailable';
+          // Without a trustworthy header no descendant can be anchored.
+          const { error } = diagnostic(e);
           this.db
             .prepare('UPDATE evm_history_config SET failed_block=?,error=? WHERE chain_id=?')
             .run(n, error, this.chain);
           break;
         }
       }
-      return this.#coverage(await this.#canonical());
+      return this.status();
     });
+    this.#tail = job.catch(() => {});
+    return job;
   }
 
   status() {
-    return this.#serial(async () => this.#coverage(await this.#canonical()));
+    return this.#read((view, coverage) => coverage);
   }
 
-  execution(txHash) {
+  async execution(txHash, { receipt_only = false } = {}) {
     const tx_hash = hash(txHash, 'tx_hash');
-    return this.#serial(async () => {
-      await this.#canonical();
+    check(typeof receipt_only === 'boolean', 'Invalid receipt_only');
+    return this.#read(({ last }, coverage) => {
       const row = this.db
         .prepare(
           `SELECT t.height AS block_number,b.hash AS block_hash,b.timestamp AS block_timestamp,
-             t.tx_index,t.success,t.data,t.value,t.return_data,t.gas_used
+        t.tx_index,t.success,t.data,t.value,t.return_data,t.gas_used,(g.height IS NULL) trace_available
         FROM evm_executions t JOIN evm_history_blocks b USING(chain_id,height)
-        WHERE chain_id=? AND tx_hash=?`,
+        LEFT JOIN evm_history_gaps g USING(chain_id,height)
+        WHERE t.chain_id=? AND t.tx_hash=? AND t.height<=?`,
         )
-        .get(this.chain, tx_hash);
-      if (!row)
-        throw problem(404, 'not_indexed', 'Transaction absent from the canonical index. Check coverage.');
-      const items = this.db
-        .prepare(
-          `SELECT kind,body FROM evm_observations WHERE chain_id=? AND height=? AND tx_index=?
-        ORDER BY step,ordinal`,
-        )
-        .all(this.chain, row.block_number, row.tx_index);
+        .get(this.chain, tx_hash, last);
+      if (!row) throw problem(404, 'not_indexed', 'Transaction absent from verified index. Check coverage.');
+      if (!row.trace_available && !receipt_only)
+        throw problem(409, 'trace_pending', 'Receipt available. Trace incomplete.');
       const result = {
         chain_id: this.chain,
         tx_hash,
         ...row,
         success: Boolean(row.success),
+        stale: coverage.stale,
+        source_state: coverage.source_state,
+        trace_available: Boolean(row.trace_available),
+        receipt_only,
         frames: [],
         accesses: [],
       };
-      for (const r of items) (r.kind === 'call' ? result.frames : result.accesses).push(JSON.parse(r.body));
+      if (receipt_only) {
+        delete result.return_data;
+        return result;
+      }
+      const rows = this.db
+        .prepare(
+          `SELECT kind,body FROM evm_observations WHERE chain_id=? AND height=? AND tx_index=?
+        ORDER BY step,ordinal`,
+        )
+        .all(this.chain, row.block_number, row.tx_index);
+      for (const r of rows) (r.kind === 'call' ? result.frames : result.accesses).push(JSON.parse(r.body));
       return result;
     });
   }
 
-  observations(rawAddress, query = {}) {
+  #countsByRange = new Map();
+
+  #page(view, coverage, query, filter) {
+    const c = readCursor(query.cursor, filter, coverage.revision);
+    if (c && (c.last > view.last || c.end > view.tip || c.anchor !== this.#stored(c.last)))
+      throw problem(409, 'stale_cursor', 'Requested snapshot cannot be verified');
+    const end = c?.end ?? query.to_block ?? view.tip;
+    const last = c?.last ?? Math.min(end, view.last);
+    const start = query.from_block ?? this.first;
+    check(end >= start && last <= end && last <= view.last, 'Invalid block range');
+    const gap = this.db
+      .prepare(
+        `SELECT height FROM evm_history_gaps
+      WHERE chain_id=? AND height BETWEEN ? AND ? LIMIT 1`,
+      )
+      .get(this.chain, start, end);
+    const complete = start >= this.first && end <= last && !gap && !coverage.stale;
+    if (query.strict && !complete)
+      throw problem(409, 'incomplete_range', 'Selected range is outside verified coverage');
+    return { start, end, last, complete, key: c?.key ?? [-1, -1, -1, -1] };
+  }
+
+  async observations(rawAddress, query = {}) {
     const root = address(rawAddress);
     const {
       direction = 'out',
@@ -403,6 +502,7 @@ export class ExecutionIndex {
       strict = false,
       limit = 50,
       offset = 0,
+      cursor,
     } = query;
     check(
       ['out', 'in'].includes(direction) && ['call', 'access', 'all'].includes(kind),
@@ -413,32 +513,46 @@ export class ExecutionIndex {
     integer(limit, 'limit', 1, 200);
     integer(offset, 'offset');
     if (to_block !== undefined) integer(to_block, 'to_block');
-    return this.#serial(async () => {
-      const tip = await this.#canonical();
-      const end = to_block ?? tip;
-      check(end >= from_block, 'Invalid block range');
-      const coverage = this.#coverage(tip);
-      const complete =
-        from_block >= this.first && coverage.indexed_through !== null && end <= coverage.indexed_through;
-      if (strict && !complete)
-        throw problem(409, 'incomplete_range', 'Selected range is outside verified coverage');
+    check(!cursor || offset === 0, 'Use cursor or offset');
+    const filter = JSON.stringify([
+      this.chain,
+      this.first,
+      root,
+      direction,
+      kind,
+      from_block,
+      to_block,
+      strict,
+    ]);
+    return this.#read((view, coverage) => {
+      const { start, end, last, complete, key } = this.#page(view, coverage, query, filter);
       const column = direction === 'out' ? 'sender' : 'target';
       const where =
-        ` WHERE o.chain_id=? AND o.${column}=? AND o.height BETWEEN ? AND ?` +
+        ` WHERE o.chain_id=? AND o.${column}=? AND o.height BETWEEN ? AND ?
+          AND NOT EXISTS (SELECT 1 FROM evm_history_gaps g WHERE g.chain_id=o.chain_id AND g.height=o.height)` +
         (kind === 'all' ? '' : ' AND o.kind=?');
-      const args = [this.chain, root, from_block, end];
+      const args = [this.chain, root, start, last];
       if (kind !== 'all') args.push(kind);
-      const total = this.db.prepare('SELECT count(*) AS n FROM evm_observations o' + where).get(...args).n;
+      const cacheKey = JSON.stringify([filter, last, coverage.revision]);
+      let total = this.#countsByRange.get(cacheKey);
+      if (total === undefined) {
+        total = this.db.prepare('SELECT count(*) AS n FROM evm_observations o' + where).get(...args).n;
+        if (this.#countsByRange.size >= 256) this.#countsByRange.clear();
+        this.#countsByRange.set(cacheKey, total);
+      }
       const rows = this.db
         .prepare(
-          `SELECT t.tx_hash,b.hash AS block_hash,o.height AS block_number,o.tx_index,o.kind,o.body
+          `SELECT t.tx_hash,b.hash AS block_hash,o.height AS block_number,o.tx_index,o.step,o.ordinal,o.kind,o.body
         FROM evm_observations o JOIN evm_executions t USING(chain_id,height,tx_index)
         JOIN evm_history_blocks b USING(chain_id,height)` +
             where +
-            ' ORDER BY o.height,o.tx_index,o.step,o.ordinal LIMIT ? OFFSET ?',
+            ` AND (o.height,o.tx_index,o.step,o.ordinal)>(?,?,?,?)
+          ORDER BY o.height,o.tx_index,o.step,o.ordinal LIMIT ? OFFSET ?`,
         )
-        .all(...args, limit, offset);
-      const items = rows.map(({ body, ...row }) => ({
+        .all(...args, ...key, limit + 1, offset);
+      const truncated = rows.length > limit;
+      if (truncated) rows.pop();
+      const items = rows.map(({ body, step, ordinal, ...row }) => ({
         ...row,
         [row.kind === 'call' ? 'frame' : 'access']: JSON.parse(body),
       }));
@@ -447,12 +561,60 @@ export class ExecutionIndex {
         address: root,
         direction,
         kind,
-        from_block,
+        from_block: start,
         to_block: end,
         coverage,
         complete,
         total,
-        truncated: offset + items.length < total,
+        truncated,
+        next_cursor: pageCursor(filter, coverage.revision, end, last, this.#stored(last), rows, truncated),
+        items,
+      };
+    });
+  }
+
+  async creations(query = {}) {
+    const { creator, address: target, selector, limit = 50, strict = false } = query;
+    integer(limit, 'limit', 1, 200);
+    check(typeof strict === 'boolean', 'Invalid strict flag');
+    check(
+      selector === undefined || (typeof selector === 'string' && /^0x[0-9a-f]{8}$/i.test(selector)),
+      'Invalid selector',
+    );
+    const filters = {
+      sender: creator === undefined ? undefined : address(creator),
+      target: target === undefined ? undefined : address(target),
+      selector: selector?.toLowerCase(),
+    };
+    const filter = JSON.stringify([this.chain, this.first, 'creations', filters, strict]);
+    return this.#read((view, coverage) => {
+      const { end, last, complete, key } = this.#page(view, coverage, query, filter);
+      let where = ' WHERE c.chain_id=? AND c.height<=?';
+      const args = [this.chain, last];
+      for (const [name, value] of Object.entries(filters)) {
+        if (value !== undefined) {
+          where += ' AND c.' + name + '=?';
+          args.push(value);
+        }
+      }
+      const rows = this.db
+        .prepare(
+          `SELECT t.tx_hash,b.hash block_hash,c.height block_number,c.tx_index,c.step,0 ordinal,
+          c.sender creator,c.target address,c.selector,c.body FROM evm_created c
+          JOIN evm_executions t USING(chain_id,height,tx_index) JOIN evm_history_blocks b USING(chain_id,height)` +
+            where +
+            ' AND (c.height,c.tx_index,c.step)>(?,?,?) ORDER BY c.height,c.tx_index,c.step LIMIT ?',
+        )
+        .all(...args, ...key.slice(0, 3), limit + 1);
+      const truncated = rows.length > limit;
+      if (truncated) rows.pop();
+      const items = rows.map(({ body, step, ordinal, ...row }) => ({ ...row, frame: JSON.parse(body) }));
+      return {
+        chain_id: this.chain,
+        coverage,
+        complete,
+        truncated,
+        next_cursor: pageCursor(filter, coverage.revision, end, last, this.#stored(last), rows, truncated),
         items,
       };
     });

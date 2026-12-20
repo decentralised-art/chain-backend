@@ -123,6 +123,7 @@ test('catalogue and dynamic/static graph recover re-inclusion from durable orpha
   const sent = await outside(p);
   const first = await service.confirm(sent);
   const to = first.contract_address;
+  await service.sync();
   assert.equal(first.block_number, 1);
   assert.equal(outgoing(service, to).length, 2);
   assert.equal(await rpc('evm_revert', [before]), true);
@@ -174,6 +175,7 @@ test('repeat confirmation reconciles changed deployment blocks without a polling
   await rpc('evm_mine');
   await outside(p);
   const second = await service.confirm(sent);
+  await service.sync();
   assert.equal(second.block_number, first.block_number + 1);
   assert.equal(service.deployment(first.contract_address).block_hash, second.block_hash);
   assert.deepEqual(
@@ -197,7 +199,7 @@ test('a different transaction creating code at the same address never inherits p
   await service.sync();
   assert.equal(service.list({}).total, 0);
   assert.deepEqual(outgoing(service, first.contract_address), []);
-  assert.equal((await service.confirm(sent)).status, 'pending');
+  assert.equal((await service.confirm(sent)).status, 'replaced');
 });
 
 test('nonce leases survive restart, are sender scoped and enforce submission order', async (t) => {
@@ -288,4 +290,394 @@ test('same chain ID with a different genesis cannot advance an existing ledger o
   await assert.rejects(guarded.sync(), error);
   await assert.rejects(guarded.prepare({ ...creation, from: wallet.address, chain_id: chainId }), error);
   assert.equal(guarded.db.prepare('SELECT count(*) n FROM evm_intents').get().n, 0);
+});
+
+test('idempotent reservations survive reordered JSON, simultaneous workers, lost replies and expiry', async (t) => {
+  const { prepare, open, reopen, service, rpc, sign } = await fixture(t);
+  const idempotency_key = 'same-request-785';
+  const keyed = { ...creation, idempotency_key };
+  const [p, other] = await Promise.all([
+    prepare(keyed),
+    prepare(Object.fromEntries(Object.entries(keyed).reverse()), open()),
+  ]);
+  assert.deepEqual(p, other);
+  const snapshot = service.status({ chain_id: chainId, idempotency_key });
+  assert.equal(snapshot.status, 'prepared');
+  assert.deepEqual(snapshot.proposal, p);
+  assert.throws(() => service.status({ chain_id: chainId, idempotency_key, id: p.id }), { status: 400 });
+  await assert.rejects(prepare({ ...keyed, args: [C] }), { status: 409, code: 'idempotency_conflict' });
+  await assert.rejects(prepare({ ...keyed, idempotency_key: 'foo' }), { status: 400 });
+  const resumed = reopen();
+  await rpc('evm_mine');
+  assert.deepEqual(await prepare(keyed), p);
+  const raw = await sign(p);
+  const tx_hash = await rpc('eth_sendRawTransaction', [raw]);
+  resumed.db.prepare('UPDATE evm_intents SET expires_at=1 WHERE id=?').run(p.id);
+  assert.equal(resumed.status({ chain_id: chainId, id: p.id }).status, 'expired');
+  assert.equal((await prepare()).transaction.nonce, 1);
+  assert.equal((await resumed.confirm({ id: p.id, tx_hash })).status, 'mined');
+  assert.equal(resumed.status({ chain_id: chainId, idempotency_key }).confirmation.tx_hash, tx_hash);
+});
+
+test('after timeout the durable journal resolves an accepted submission without another relay', async (t) => {
+  const { service, rpc, reopen, sign, prepare } = await fixture(t);
+  const proposal = await prepare();
+  const raw_tx = await sign(proposal);
+  const state = { id: proposal.id, chain_id: chainId };
+  let sent = 0;
+  service.rpc = async (method, params) => {
+    const value = await rpc(method, params);
+    if (method === 'eth_sendRawTransaction') {
+      sent++;
+      throw Object.assign(Error('lost reply'), { status: 502 });
+    }
+    return value;
+  };
+  await assert.rejects(service.send({ id: proposal.id, raw_tx }), { status: 502 });
+  const prior = service.status(state);
+  assert.equal(prior.status, 'unknown');
+  assert.equal(prior.attempts, 1);
+  const resumed = reopen();
+  assert.equal(resumed.status(state).status, 'unknown');
+  await resumed.syncLedger();
+  const resolved = resumed.status(state);
+  assert.equal(sent, 1);
+  assert.equal(resolved.status, 'mined');
+  assert.equal(resolved.attempts, 1);
+  assert.equal(resolved.tx_hash, prior.tx_hash);
+  assert.equal(resumed.list({}).total, 1);
+  assert.equal(resolved.confirmation.catalogue_status, 'registered');
+});
+
+test('uncertain handoff cannot cause silent resubmission or expired nonce reuse', async (t) => {
+  const { service, rpc, reopen, sign, prepare } = await fixture(t);
+  const p = await prepare();
+  const raw_tx = await sign(p);
+  service.rpc = async (m, args) => {
+    if (m === 'eth_sendRawTransaction') throw Object.assign(Error('connection interrupted'), { status: 502 });
+    return rpc(m, args);
+  };
+  await assert.rejects(service.send({ id: p.id, raw_tx }), { status: 502 });
+  const resumed = reopen();
+  await resumed.syncLedger();
+  await assert.rejects(resumed.send({ id: p.id, raw_tx }), { code: 'submission_recorded' });
+  resumed.db.prepare('UPDATE evm_intents SET expires_at=1 WHERE id=?').run(p.id);
+  await assert.rejects(prepare(), { code: 'unresolved_nonce' });
+  assert.equal(resumed.status({ chain_id: chainId, id: p.id }).status, 'unknown');
+  assert.equal(await rpc('eth_blockNumber'), '0x0');
+});
+
+test('concurrent identical submissions use one claim and one real relay', async (t) => {
+  const { prepare, service, rpc, sign } = await fixture(t);
+  const p = await prepare();
+  const raw_tx = await sign(p);
+  let count = 0;
+  service.rpc = async (m, args) => {
+    if (m === 'eth_sendRawTransaction') count++;
+    return rpc(m, args);
+  };
+  const submit = () => service.send({ id: p.id, raw_tx });
+  const [a, b] = await Promise.all([submit(), submit()]);
+  assert.deepEqual(a, b);
+  assert.equal(count, 1);
+  await service.syncLedger();
+  assert.equal(service.status({ chain_id: chainId, id: p.id }).attempts, 1);
+});
+
+test('registration conflict and empty deployment code are independent of chain success', async (t) => {
+  const { prepare, relay, service, rpc } = await fixture(t);
+  const first = await prepare();
+  const sent = await relay(first);
+  const addr = (await rpc('eth_getTransactionReceipt', [sent.tx_hash])).contractAddress;
+  await rpc('evm_mine');
+  await service.follow({ chain_id: chainId, address: addr, abi, dependencies: [combined], from_block: 2 });
+  const request = { id: first.id, tx_hash: sent.tx_hash };
+  const confirmed = await service.confirm(request);
+  assert.equal(confirmed.status, 'mined');
+  assert.equal(confirmed.catalogue_status, 'registered');
+  assert.equal(confirmed.observation_status, 'conflict');
+  assert.deepEqual(confirmed.warnings, ['role_conflict']);
+  assert.deepEqual(await service.confirm(request), confirmed);
+  assert.equal(service.deployment(addr).tx_hash, sent.tx_hash);
+  assert.equal(service.graph.status(addr).roles[0].from_block, 2);
+  const second = await prepare({ kind: 'deploy', name: 'Single use', abi: [], bytecode: '0x00' });
+  const empty = await relay(second);
+  const outcome = await service.confirm({ id: second.id, tx_hash: empty.tx_hash });
+  assert.equal(outcome.status, 'mined');
+  assert.equal(outcome.catalogue_status, 'empty_code');
+  assert.ok(outcome.contract_address);
+  assert.ok(Number(outcome.gas_used) > 0);
+  assert.deepEqual(outcome.warnings, ['empty_runtime']);
+  assert.equal(service.list({}).total, 1);
+});
+
+test('receipt checkpoint remains available if runtime read failed, next worker retries enrichment', async (t) => {
+  const { service, prepare, relay, rpc, reopen } = await fixture(t);
+  const p = await prepare();
+  const sent = await relay(p);
+  service.rpc = (method, args) =>
+    method === 'eth_getCode'
+      ? Promise.reject(Object.assign(Error('offline'), { status: 502 }))
+      : rpc(method, args);
+  const result = await service.confirm({ id: p.id, tx_hash: sent.tx_hash });
+  assert.equal(result.status, 'mined');
+  assert.equal(result.catalogue_status, 'failed');
+  const retry = reopen();
+  assert.equal(retry.status({ chain_id: chainId, id: p.id }).confirmation.catalogue_status, 'failed');
+  await retry.syncLedger();
+  assert.equal(retry.status({ chain_id: chainId, id: p.id }).confirmation.catalogue_status, 'registered');
+  assert.equal(retry.list({}).total, 1);
+});
+
+test('included and replaced statuses distinguish depth and canonical nonce consumption', async (t) => {
+  const { service, prepare, sign, relay, rpc } = await fixture(t, { confirmations: 1 });
+  const p = await prepare();
+  const sent = await relay(p);
+  const state = { chain_id: chainId, id: p.id };
+  await service.syncLedger();
+  assert.equal(service.status(state).status, 'included');
+  assert.equal(service.list({}).total, 0);
+  await rpc('evm_mine');
+  await service.syncLedger();
+  assert.equal(service.status(state).status, 'mined');
+  const next = await prepare();
+  await rpc('evm_setAutomine', [false]);
+  const prior = await relay(next);
+  const replacement = await sign(next, {
+    maxFeePerGas: 2n * BigInt(next.transaction.max_fee_per_gas),
+    maxPriorityFeePerGas: 2n * BigInt(next.transaction.max_priority_fee_per_gas),
+  });
+  const newHash = await rpc('eth_sendRawTransaction', [replacement]);
+  await rpc('evm_mine');
+  await rpc('evm_mine');
+  assert.equal((await rpc('eth_getTransactionReceipt', [newHash])).status, '0x1');
+  await service.syncLedger();
+  assert.equal(service.status({ chain_id: chainId, id: next.id }).status, 'replaced');
+  assert.equal((await service.confirm({ id: next.id, tx_hash: prior.tx_hash })).status, 'replaced');
+  await assert.rejects(service.confirm({ id: next.id, tx_hash: newHash }), { code: 'intent_conflict' });
+});
+
+test('project sender allowlist applies before reserving or relaying even after a policy change', async (t) => {
+  const { rpc, service, prepare, sign, wallet } = await fixture(t);
+  const allowed = new Contracts({ rpc, dbPath: ':memory:', chainId, allowedSenders: [wallet.address] });
+  const blocked = new Contracts({
+    rpc,
+    dbPath: service.db.prepare('PRAGMA database_list').get().file,
+    chainId,
+    allowedSenders: [],
+  });
+  t.after(() => {
+    allowed.close();
+    blocked.close();
+  });
+  await assert.rejects(prepare(creation, blocked), { status: 403, code: 'sender_not_allowed' });
+  await assert.rejects(prepare({ ...creation, from: Wallet.createRandom().address }, allowed), {
+    status: 403,
+  });
+  assert.equal((await prepare(creation, allowed)).transaction.nonce, 0);
+  const p = await prepare();
+  await assert.rejects(blocked.send({ id: p.id, raw_tx: await sign(p) }), {
+    status: 403,
+    code: 'sender_not_allowed',
+  });
+  assert.equal(await rpc('eth_blockNumber'), '0x0');
+});
+
+test('pending receipt check never performs historical getter reads', async (t) => {
+  const rpc0 = await nodeFixture(),
+    wallet = Wallet.createRandom();
+  const genesisHash = (await rpc0('eth_getBlockByNumber', ['0x0', false])).hash;
+  let calls = [];
+  const rpc = async (method, params) => {
+    calls.push(method);
+    if (method === 'eth_call') throw Error('unrelated graph work');
+    return rpc0(method, params);
+  };
+  const svc = new Contracts({ chainId, rpc, genesisHash, dbPath: ':memory:' });
+  t.after(() => svc.close());
+  await rpc('hardhat_setBalance', [wallet.address, toQuantity(10n ** 20n)]);
+  await rpc('evm_setAutomine', [false]);
+  const p = await svc.prepare({ chain_id: chainId, from: wallet.address, ...creation });
+  const tx = p.transaction;
+  const raw_tx = await wallet.signTransaction({
+    type: 2,
+    chainId,
+    gasLimit: tx.gas_limit,
+    maxFeePerGas: tx.max_fee_per_gas,
+    maxPriorityFeePerGas: tx.max_priority_fee_per_gas,
+    nonce: tx.nonce,
+    data: tx.data,
+  });
+  const { tx_hash } = await svc.send({ id: p.id, raw_tx });
+  for (const n of [0, 32, 128]) {
+    for (let i = 0; i < n; i++)
+      svc.graph.register(toBeHex(500 + i, 20), abi, [combined], { number: 0, hash: genesisHash });
+    calls = [];
+    assert.equal((await svc.confirm({ id: p.id, tx_hash })).status, 'pending');
+    assert.deepEqual(calls, [
+      'eth_chainId',
+      'eth_getBlockByNumber',
+      'eth_blockNumber',
+      'eth_getTransactionReceipt',
+      'eth_getTransactionByHash',
+    ]);
+  }
+});
+
+test('fee replacement is a new intent requiring fresh approval and identical contents', async (t) => {
+  const { rpc, service, prepare, relay, sign } = await fixture(t);
+  const original = await prepare();
+  const intent = { ...creation, replace_id: original.id, idempotency_key: 'replace.proposal.1' };
+  await assert.rejects(prepare(intent), { code: 'not_pending' });
+  await rpc('evm_setAutomine', [false]);
+  const first = await relay(original);
+  await assert.rejects(prepare({ ...intent, args: [C] }), { code: 'replacement_mismatch' });
+  const replacement = await prepare(intent);
+  assert.notEqual(replacement.id, original.id);
+  assert.equal(replacement.transaction.nonce, original.transaction.nonce);
+  assert.ok(BigInt(replacement.transaction.max_fee_per_gas) > BigInt(original.transaction.max_fee_per_gas));
+  assert.deepEqual(await prepare(intent), replacement);
+  await assert.rejects(prepare({ ...intent, idempotency_key: 'replace.proposal.2' }), {
+    code: 'replacement_exists',
+  });
+  await assert.rejects(service.send({ id: replacement.id, raw_tx: await sign(original) }), {
+    code: 'transaction_mismatch',
+  });
+  const last = await relay(replacement);
+  assert.notEqual(last.tx_hash, first.tx_hash);
+  await rpc('evm_mine');
+  await service.syncLedger();
+  assert.equal(service.status({ chain_id: chainId, id: original.id }).status, 'replaced');
+  assert.equal(service.status({ chain_id: chainId, id: replacement.id }).status, 'mined');
+  assert.equal(service.list({}).total, 1);
+});
+
+test('local artifact binding checks creation bytes and ABI separately from immutable runtime', async (t) => {
+  const { prepare, relay, service, reopen } = await fixture(t);
+  const artifact = await compile({
+    entry: 'Voice.sol',
+    contract: 'Voice',
+    sources: {
+      'Voice.sol':
+        'pragma solidity ^0.8.26; contract Voice { uint public immutable pitch; constructor(uint n) { pitch=n; } }',
+    },
+  });
+  service.rememberCompilation(artifact);
+  const active = reopen();
+  const body = {
+    kind: 'deploy',
+    name: 'Voice',
+    args: [60],
+    abi: artifact.abi,
+    bytecode: artifact.bytecode,
+    artifact_hash: artifact.artifact_hash,
+  };
+  await assert.rejects(prepare({ ...body, bytecode: body.bytecode + '00' }), { code: 'artifact_mismatch' });
+  await assert.rejects(prepare({ ...body, abi: body.abi.filter((f) => f.type !== 'function') }), {
+    code: 'artifact_mismatch',
+  });
+  const p = await prepare(body);
+  const { tx_hash } = await relay(p);
+  const mined = await active.confirm({ id: p.id, tx_hash });
+  const provenance = active.deployment(mined.contract_address).provenance;
+  assert.equal(provenance.compiler, artifact.compiler);
+  assert.equal(provenance.artifact_hash, artifact.artifact_hash);
+  assert.equal(provenance.artifact_status, 'compiled');
+  assert.equal(provenance.runtime_template_matches, false);
+  assert.equal(provenance.owner_role, 'deployer');
+  assert.equal(
+    (await active.call({ chain_id: chainId, to: mined.contract_address, method: 'pitch' })).result[0],
+    60n,
+  );
+});
+
+test('historical ABI selection verifies the catalogue anchor and ERC-1967 implementation', async (t) => {
+  const { rpc, service, prepare, relay } = await fixture(t);
+  const { discover } = await import('../src/discover.mjs');
+  const slot = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
+  await rpc('hardhat_setCode', [B, '0x600160005260206000f3']);
+  await rpc('hardhat_setCode', [C, '0x600260005260206000f3']);
+  const proxy = await compile({
+    entry: 'Forward.sol',
+    contract: 'Forward',
+    sources: {
+      'Forward.sol':
+        'pragma solidity ^0.8.26; contract Forward { constructor(address source){ assembly{sstore(' +
+        slot +
+        ',source)} } fallback() external { assembly { let impl:=sload(' +
+        slot +
+        ') let ok:=delegatecall(gas(),impl,0,0,0,32) if iszero(ok) { revert(0,0) } return(0,32) } } }',
+    },
+  });
+  const typed = [
+    ...proxy.abi,
+    { type: 'function', name: 'pitch', inputs: [], outputs: [{ type: 'uint256' }], stateMutability: 'view' },
+  ];
+  const p = await prepare({
+    kind: 'deploy',
+    name: 'Forward',
+    bytecode: proxy.bytecode,
+    abi: typed,
+    args: [B],
+  });
+  const { tx_hash } = await relay(p);
+  const deployed = await service.confirm({ id: p.id, tx_hash });
+  const target = deployed.contract_address;
+  assert.equal(service.deployment(target).provenance.implementation, B);
+  const body = { chain_id: chainId, to: target, method: 'pitch' };
+  assert.equal((await service.call(body)).result[0], 1n);
+  await rpc('evm_mine');
+  await rpc('hardhat_setStorageAt', [target, slot, toBeHex(C, 32)]);
+  await rpc('evm_mine');
+  await assert.rejects(service.call(body), { code: 'abi_version_unknown' });
+  assert.equal((await service.call({ ...body, abi: typed })).result[0], 2n);
+  assert.equal((await service.call({ ...body, block: deployed.block_number })).result[0], 1n);
+  const report = await discover(service, { chain_id: chainId, address: target });
+  assert.ok(report.unresolved.some((s) => s.includes('Catalogue ABI skipped')));
+  const record = service.deployment(target);
+  await assert.rejects(service.assertCatalogueABI(record, { number: 0, hash: toBeHex(0, 32) }, '0x00'), {
+    code: 'abi_version_unknown',
+  });
+});
+
+test('a shorter RPC report cannot erase a catalogue if the latest header disagrees', async (t) => {
+  const { rpc, service, deploy } = await fixture(t);
+  const deployment = await deploy();
+  service.rpc = (method, args) => (method === 'eth_blockNumber' ? '0x0' : rpc(method, args));
+  await assert.rejects(service.syncLedger(), { code: 'inconsistent_tip' });
+  assert.equal(service.deployment(deployment.contract_address).tx_hash, deployment.tx_hash);
+});
+
+test('opening a pre-journal ledger picks up a bound hash without replaying signed bytes', async (t) => {
+  const { service, prepare, relay, reopen, rpc } = await fixture(t);
+  const p = await prepare();
+  const sent = await relay(p);
+  service.db.exec(
+    'DROP TABLE evm_recovery; DROP TABLE evm_outcomes; DROP TABLE evm_attempts; DROP TABLE evm_anchors',
+  );
+  const resumed = reopen();
+  await resumed.syncLedger();
+  const state = resumed.status({ chain_id: chainId, id: p.id });
+  assert.equal(state.status, 'mined');
+  assert.equal(state.tx_hash, sent.tx_hash);
+  assert.equal(state.attempts, 0);
+  assert.equal(await rpc('eth_blockNumber'), '0x1');
+});
+
+test('confirmation of a newer receipt does not hide a changed previous branch', async (t) => {
+  const { service, prepare, relay, sign, rpc } = await fixture(t);
+  const p = await prepare();
+  const snap = await rpc('evm_snapshot');
+  const sent = await relay(p);
+  await service.syncLedger();
+  await service.syncLedger();
+  await rpc('evm_revert', [snap]);
+  const replacement = await sign(p, { data: '0x600a600c600039600a6000f3602a60005260206000f3' });
+  await rpc('eth_sendRawTransaction', [replacement]);
+  const next = await prepare();
+  const submitted = await relay(next);
+  await service.confirm({ id: next.id, tx_hash: submitted.tx_hash });
+  await service.syncLedger();
+  assert.equal(service.list({}).total, 1);
+  assert.equal(service.status({ chain_id: chainId, id: sent.id }).status, 'replaced');
 });

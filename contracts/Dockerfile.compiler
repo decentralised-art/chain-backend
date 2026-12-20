@@ -1,0 +1,10 @@
+# Supply an approved, digest-pinned Node 22 Alpine base with BusyBox timeout.
+ARG BASE
+FROM ${BASE}
+WORKDIR /worker
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY src/solc-child.cjs ./src/solc-child.cjs
+USER 65534:65534
+ENTRYPOINT []
+CMD ["timeout","28","node","--max-old-space-size=320","/worker/src/solc-child.cjs","0.8.30"]

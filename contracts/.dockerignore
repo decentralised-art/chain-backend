@@ -1,0 +1,7 @@
+*
+!package.json
+!package-lock.json
+!src/
+src/*
+!src/solc-child.cjs
+!Dockerfile.compiler

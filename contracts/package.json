@@ -1,6 +1,6 @@
 {
   "name": "@decentralised-art/contracts-api",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,6 +8,9 @@
   },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "test:replay": "node scripts/replay.mjs 10000",
+    "test:soak": "node scripts/soak.mjs",
+    "storage": "node src/storage.mjs",
     "start": "node src/server.mjs",
     "test:stack": "node test/stack.mjs"
   },

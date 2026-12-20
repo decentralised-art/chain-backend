@@ -61,7 +61,49 @@ function inspectCode(code, out) {
     out.unresolved.push('Opcode sites do not establish reachability or executed targets');
 }
 
-function getters(svc, iface, out) {
+// Bind the operator-declared ABI to observed code, including standard proxy
+// forwarding. Unknown delegate patterns cannot safely select a catalogue ABI.
+export async function versionAt(rpc, target, code, block) {
+  function delegates(runtime) {
+    const inspection = { findings: [], dynamic_sites: [], unresolved: [], truncated: false };
+    inspectCode(runtime.toLowerCase(), inspection);
+    return (
+      inspection.truncated ||
+      inspection.dynamic_sites.some((s) => ['DELEGATECALL', 'CALLCODE'].includes(s.op))
+    );
+  }
+  if (!delegates(code)) return {};
+  const unknown = () =>
+    problem(409, 'abi_version_unknown', 'Supply an explicit ABI for this implementation or use raw data');
+  const parse = (word) => {
+    if (typeof word !== 'string' || !/^0x0{24}[0-9a-f]{40}$/i.test(word)) throw unknown();
+    const addr = '0x' + word.slice(-40).toLowerCase();
+    return addr === ZeroAddress ? null : addr;
+  };
+  const clone = CLONE.exec(code.toLowerCase());
+  let implementation, beacon;
+  if (clone) implementation = '0x' + clone[1];
+  else {
+    implementation = parse(await pinned(rpc, 'eth_getStorageAt', [target, IMPLEMENTATION], block));
+    beacon = parse(await pinned(rpc, 'eth_getStorageAt', [target, BEACON], block));
+    if (implementation && beacon) throw unknown();
+    if (beacon)
+      implementation = parse(
+        await pinned(
+          rpc,
+          'eth_call',
+          [{ from: target, to: beacon, data: id('implementation()').slice(0, 10), gas: quantity(100000) }],
+          block,
+        ),
+      );
+  }
+  if (!implementation) throw unknown();
+  const implCode = await pinned(rpc, 'eth_getCode', [implementation], block);
+  if (!isHexString(implCode, true) || implCode === '0x' || delegates(implCode)) throw unknown();
+  return { implementation, implementation_code_hash: keccak256(implCode), ...(beacon && { beacon }) };
+}
+
+async function getters(svc, iface, out, code, block) {
   if (!iface) {
     try {
       const deployment = svc.deployment(out.address);
@@ -69,8 +111,13 @@ function getters(svc, iface, out) {
         out.unresolved.push('Catalogue ABI skipped because runtime code differs at this block');
         return [];
       }
+      await svc.assertCatalogueABI(deployment, block, code);
       iface = abiOf(deployment.abi);
     } catch (error) {
+      if (error.code === 'abi_version_unknown') {
+        out.unresolved.push('Catalogue ABI skipped because historical version cannot be established');
+        return [];
+      }
       if (error.code !== 'unknown_contract') throw error;
       out.unresolved.push('No ABI in catalogue for getter discovery');
       return [];
@@ -121,7 +168,7 @@ export async function discover(svc, body) {
     unresolved: [],
     truncated: false,
   };
-  const methods = getters(svc, iface, out);
+  const methods = await getters(svc, iface, out, code, block);
 
   // Every read uses the same canonical snapshot. Never mix a new head into
   // a partially successful result, or expose untrusted RPC diagnostics.

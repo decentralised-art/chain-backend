@@ -39,7 +39,7 @@ export async function boundedBody(stream, maxBytes, status) {
 export function rpcFor(raw) {
   const url = localURL(raw, 'RPC URL');
   let seq = 0;
-  return async (method, params = []) => {
+  return async (method, params = [], onBytes) => {
     const id = ++seq;
     try {
       const response = await fetch(url, {
@@ -54,7 +54,9 @@ export function rpcFor(raw) {
         throw problem(502, 'rpc_http', 'Node returned HTTP ' + response.status);
       }
       const maxMiB = method === 'debug_traceTransaction' || method === 'debug_traceCall' ? 32 : 4;
-      const json = JSON.parse(await boundedBody(response.body, maxMiB * 1024 * 1024, 502));
+      const raw = await boundedBody(response.body, maxMiB * 1024 * 1024, 502);
+      onBytes?.(Buffer.byteLength(raw));
+      const json = JSON.parse(raw);
       if (json.id !== id || json.jsonrpc !== '2.0') throw Error();
       if (json.error) {
         const message = String(json.error.message ?? 'Rejected').slice(0, 512);

@@ -1,5 +1,8 @@
 import http from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { searchCatalogue } from './catalogue.mjs';
+import { accessPolicy, telemetry, checkProfile, readiness, relayAllowed } from './operations.mjs';
+import { projectOptions } from './projects.mjs';
+import { acquireWriter } from './storage.mjs';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { mkdirSync } from 'node:fs';
@@ -14,6 +17,8 @@ const MAX_BODY = 2 * 1024 * 1024;
 const prefix = /^\/(?:chain\/)?contracts(?=\/|$)/;
 const postRoutes = new Set([
   '/compile',
+  '/watch',
+  '/status',
   '/prepare',
   '/send',
   '/confirm',
@@ -39,9 +44,13 @@ function numeric(s, name) {
   return integer(Number(s), name);
 }
 
-function get(svc, history, path, params) {
+async function get(svc, history, path, params, ops) {
   const q = Object.fromEntries(params);
   check(Object.keys(q).length === params.size, 'Duplicate query parameter');
+  if (path === '/metrics' || path === '/ready') {
+    fields(q, []);
+    return path === '/metrics' ? ops.metrics.snapshot() : ops.ready();
+  }
   if (path === '/health') {
     fields(q, []);
     return { status: 'ok', chain_id: svc.chainId, compilers };
@@ -52,14 +61,38 @@ function get(svc, history, path, params) {
     return history.status();
   }
   if (path === '/execution') {
-    fields(q, ['chain_id', 'tx_hash']);
-    return history.execution(q.tx_hash);
+    fields(q, ['chain_id', 'tx_hash', 'receipt_only']);
+    check([undefined, 'true', 'false'].includes(q.receipt_only), 'Invalid receipt_only flag');
+    return history.execution(q.tx_hash, { receipt_only: q.receipt_only === 'true' });
+  }
+  if (path === '/creations') {
+    fields(q, ['chain_id', 'address', 'creator', 'selector', 'strict', 'cursor', 'limit']);
+    check([undefined, 'true', 'false'].includes(q.strict), 'Invalid strict flag');
+    return history.creations({
+      address: q.address,
+      creator: q.creator,
+      selector: q.selector,
+      cursor: q.cursor,
+      strict: q.strict === 'true',
+      limit: numeric(q.limit, 'limit'),
+    });
   }
   const observed = path.match(/^\/observations\/([^/]+)$/);
   if (observed) {
-    fields(q, ['chain_id', 'direction', 'kind', 'from_block', 'to_block', 'limit', 'offset', 'strict']);
+    fields(q, [
+      'chain_id',
+      'direction',
+      'kind',
+      'from_block',
+      'to_block',
+      'limit',
+      'offset',
+      'strict',
+      'cursor',
+    ]);
     check([undefined, 'true', 'false'].includes(q.strict), 'Invalid strict flag');
     return history.observations(observed[1], {
+      cursor: q.cursor,
       direction: q.direction,
       kind: q.kind,
       from_block: numeric(q.from_block, 'from_block'),
@@ -74,8 +107,20 @@ function get(svc, history, path, params) {
     return svc.graph.status(q.address);
   }
   if (path === '/deployments') {
-    fields(q, ['chain_id', 'q', 'limit', 'offset']);
-    return svc.list({ q: q.q, limit: numeric(q.limit, 'limit'), offset: numeric(q.offset, 'offset') });
+    fields(q, ['chain_id', 'q', 'limit', 'offset', 'q_method', 'q_abi', 'q_status', 'q_used']);
+    return searchCatalogue(
+      svc,
+      {
+        q: q.q,
+        limit: numeric(q.limit, 'limit'),
+        offset: numeric(q.offset, 'offset'),
+        q_method: q.q_method,
+        q_abi: q.q_abi,
+        q_status: q.q_status,
+        q_used: q.q_used,
+      },
+      history
+    );
   }
   const route = path.match(/^\/(deployments|dependencies)\/([^/]+)$/);
   if (!route) throw problem(404, 'not_found', 'Unknown route');
@@ -83,14 +128,22 @@ function get(svc, history, path, params) {
     fields(q, ['chain_id']);
     return svc.deployment(route[2]);
   }
-  fields(q, ['chain_id', 'direction', 'at_block', 'history', 'depth']);
+  fields(q, ['chain_id', 'direction', 'at_block', 'history', 'depth', 'limit', 'cursor', 'strict']);
+  check([undefined, 'true', 'false'].includes(q.strict), 'Invalid strict flag');
   check([undefined, 'true', 'false'].includes(q.history), 'Invalid history flag');
-  return svc.graph.query(route[2], {
-    direction: q.direction,
-    history: q.history === 'true',
-    at_block: numeric(q.at_block, 'at_block'),
-    depth: numeric(q.depth, 'depth'),
-  });
+  return svc.graph.snapshot(
+    route[2],
+    {
+      cursor: q.cursor,
+      limit: numeric(q.limit, 'limit'),
+      strict: q.strict === 'true',
+      direction: q.direction,
+      history: q.history === 'true',
+      at_block: numeric(q.at_block, 'at_block'),
+      depth: numeric(q.depth, 'depth'),
+    },
+    await svc.tip()
+  );
 }
 
 // Optional local gateway. Keep the existing chain handler and its auth headers intact.
@@ -116,7 +169,7 @@ function toPT(req, res, pt) {
       res.writeHead(upstream.statusCode, upstream.headers);
       upstream.on('error', () => res.destroy());
       upstream.pipe(res);
-    },
+    }
   );
   res.on('close', () => target.destroy());
   target.on('error', () => {
@@ -131,6 +184,9 @@ export async function serverFor({
   key,
   rpc,
   chainId,
+  reference,
+  referenceURL,
+  rpcURL,
   dbPath = ':memory:',
   confirmations = 0,
   maxGas = 30000000,
@@ -140,47 +196,130 @@ export async function serverFor({
   clock = Date.now,
   rpm = 300,
   indexFrom = 0,
+  project = 'local',
+  credentials,
+  allowedSenders,
+  profile,
+  units = 3000,
+  maxLag = 16,
+  relay = chainId === 31337,
+  stopFile,
+  compiler = chainId === 31337 ? 'local' : 'off',
+  compilerImage,
 }) {
-  if (!key || key.length < 24 || !/^[!-~]+$/.test(key))
-    throw Error('Set a dedicated contracts key (24+ ASCII characters)');
-  const secret = Buffer.from(key);
+  if (
+    !['off', 'local', 'container'].includes(compiler) ||
+    (compiler === 'container' && !/^sha256:[0-9a-f]{64}$/.test(compilerImage))
+  )
+    throw Error('Invalid compiler configuration');
+  check(/^[A-Za-z0-9_-]{1,48}$/.test(project), 'Invalid project');
+  const authorize = accessPolicy(key, credentials, clock, rpm, units);
+  const metrics = telemetry(project, rpc, dbPath);
+  rpc = metrics.rpc;
+  if (referenceURL) {
+    const endpoint = localURL(referenceURL, 'Control RPC URL');
+    if (rpcURL && endpoint.href === localURL(rpcURL, 'RPC URL').href)
+      throw Error('Control node requires a distinct RPC');
+    reference = rpcFor(referenceURL);
+  }
   const pt = ptURL ? localURL(ptURL, 'PT URL') : null;
   if (pt && pt.pathname !== '/') throw Error('PT URL requires a bare loopback origin');
-  const genesisHash = chainId === 31337 ? (await header(rpc, 0)).hash : undefined;
-  const svc = new Contracts({ rpc, dbPath, chainId, confirmations, maxGas, ttl, genesisHash });
-  let history;
+  const genesisHash = profile?.genesis ?? (chainId === 31337 ? (await header(rpc, 0)).hash : undefined);
+  if (chainId !== 31337 && (!profile || !allowedSenders?.length) && relay)
+    throw Error('A pinned profile and dedicated EVM sender are required');
+  if (compiler === 'local' && chainId !== 31337)
+    throw Error('Host compilation is restricted to local development');
+  const release = acquireWriter(dbPath);
+  let history, svc, worker;
   try {
+    svc = new Contracts({
+      rpc,
+      reference,
+      dbPath,
+      chainId,
+      confirmations,
+      maxGas,
+      ttl,
+      genesisHash,
+      allowedSenders,
+    });
+    svc.db.exec(
+      'CREATE TABLE IF NOT EXISTS evm_project(id INTEGER PRIMARY KEY CHECK(id=1),project TEXT,chain INTEGER)'
+    );
+    svc.db.prepare('INSERT OR IGNORE INTO evm_project VALUES(1,?,?)').run(project, chainId);
+    const owner = svc.db.prepare('SELECT * FROM evm_project').get();
+    if (owner.project !== project || owner.chain !== chainId) throw Error('Project or chain mismatch');
+    svc.profileEnabled = (await checkProfile(svc, profile)).analysis;
     await svc.verifyChain();
     history = new ExecutionIndex(svc, indexFrom);
-    if (genesisHash) await history.status();
+    if (svc.profileEnabled) await history.status();
     await svc.sync();
+    if (svc.profileEnabled && rpcURL && dbPath !== ':memory:') {
+      if (reference && !referenceURL)
+        throw Error('Use an independent control RPC URL with a durable index worker');
+      const { indexWorker } = await import('./index-worker.mjs');
+      worker = indexWorker({
+        rpcURL,
+        referenceURL,
+        dbPath,
+        chainId,
+        genesisHash,
+        confirmations,
+        indexFrom,
+        onStats: metrics.workerStats,
+      });
+    }
   } catch (error) {
-    svc.close();
+    svc?.close();
+    release();
     throw error;
   }
+  const writer = worker ?? history;
   let active = 0,
     compiling = false,
-    remaining = rpm,
-    start = clock(),
     running,
     closed = false;
+  const ops = {
+    metrics,
+    ready: () =>
+      readiness(svc, history, profile, {
+        metrics,
+        compile: compiler !== 'off',
+        relay: relayAllowed(relay, stopFile),
+        maxLag,
+      }),
+  };
   async function route(req, res) {
+    if (closed) throw problem(503, 'stopping', 'Service stopping');
     if (!prefix.test(req.url)) return toPT(req, res, pt);
-    const supplied = Buffer.from(req.headers['x-dcn-contracts-key'] ?? '');
-    if (supplied.length !== secret.length || !timingSafeEqual(secret, supplied))
-      throw problem(401, 'unauthorized', 'Contracts API key required');
-    if (clock() - start >= 60000) {
-      remaining = rpm;
-      start = clock();
-    }
-    if (remaining <= 0 || active >= 16) throw problem(429, 'busy', 'Request budget exceeded');
-    remaining--;
     const url = new URL(req.url, 'http://127.0.0.1');
     const path = url.pathname.replace(prefix, '');
+    const grant = authorize(req, path, active);
+    const endpoint = path.split('/')[1];
+    const label =
+      postRoutes.has('/' + endpoint) ||
+      [
+        'health',
+        'ready',
+        'index',
+        'execution',
+        'observations',
+        'creations',
+        'dependencies',
+        'deployments',
+        'metrics',
+      ].includes(endpoint)
+        ? endpoint
+        : 'other';
+    return metrics.request(res, (req.method === 'POST' ? 'POST ' : 'GET ') + label, grant.cost, () =>
+      dispatch(req, res, path, url)
+    );
+  }
+  async function dispatch(req, res, path, url) {
     if (req.method === 'GET') {
       active++;
       try {
-        return reply(res, 200, await get(svc, history, path, url.searchParams));
+        return reply(res, 200, await get(svc, history, path, url.searchParams, ops));
       } finally {
         active--;
       }
@@ -203,17 +342,27 @@ export async function serverFor({
       }
       check(body && typeof body === 'object' && !Array.isArray(body), 'Expected object');
       let result;
-      if (path === '/compile') {
+      if (path === '/prepare' && chainId !== 31337)
+        check(typeof body.idempotency_key === 'string', 'idempotency_key required');
+      if ((path === '/prepare' || path === '/send') && !relayAllowed(relay, stopFile))
+        throw problem(503, 'relay_disabled', 'Submission temporarily disabled');
+      if (path === '/watch') {
+        fields(body, ['chain_id', 'address', 'role', 'action', 'expected_hash', 'from_block']);
+        svc.assertChain(body.chain_id);
+        result = await svc.graph.change(body, await svc.tip());
+      } else if (path === '/compile') {
+        if (compiler === 'off') throw problem(403, 'compiler_disabled', 'Use locally compiled bytecode');
         if (compiling) throw problem(429, 'compiler_busy', 'Compiler busy');
         compiling = true;
         try {
-          result = await compile(body);
+          result = await compile(body, compiler === 'container' ? { image: compilerImage } : {});
+          svc.rememberCompilation(result);
         } finally {
           compiling = false;
         }
       } else if (path === '/index') {
-        result = await history.advance(body);
-        await svc.sync();
+        result = await writer.advance(body);
+        await svc.syncLedger();
       } else if (path === '/simulate') {
         result = await simulate(svc, body);
       } else if (path === '/discover') {
@@ -237,7 +386,7 @@ export async function serverFor({
           known ? err.status : 500,
           known
             ? { code: err.code, message: err.message }
-            : { code: 'internal_error', message: 'Contracts request failed' },
+            : { code: 'internal_error', message: 'Contracts request failed' }
         );
     });
   });
@@ -245,17 +394,17 @@ export async function serverFor({
   function tick() {
     if (closed) return;
     if (!running)
-      running = svc
-        .sync()
+      running = metrics
+        .job('ledger_graph', () => svc.sync())
         .catch(() => {
           console.warn('Contracts watcher could not read the configured chain');
         })
         .finally(() => {
           running = undefined;
         });
-    if (chainId === 31337 && !scanning)
-      scanning = history
-        .advance({ chain_id: chainId })
+    if (svc.profileEnabled && !scanning)
+      scanning = metrics
+        .job('history', () => writer.advance({ chain_id: chainId }))
         .catch(() => {
           console.warn('Execution index could not synchronize. Check /index and the local node.');
         })
@@ -276,7 +425,12 @@ export async function serverFor({
       await new Promise((resolve) => server.close(resolve));
       await Promise.all([running, scanning]);
       while (active) await new Promise((resolve) => setTimeout(resolve, 10));
-      svc.close();
+      try {
+        await worker?.close();
+      } finally {
+        svc.close();
+        release();
+      }
     },
   };
 }
@@ -285,23 +439,44 @@ async function start(env) {
   const key = env.DCN_CONTRACTS_API_KEY;
   const chainId = integer(Number(env.DCN_CONTRACTS_CHAIN_ID), 'chain id', 1);
   const rpc = rpcFor(env.DCN_CONTRACTS_RPC);
-  const port = integer(Number(env.DCN_CONTRACTS_PORT ?? 18787), 'port', 1, 65535);
+  const opts = projectOptions(env, chainId);
+  const port = integer(Number(opts.port ?? env.DCN_CONTRACTS_PORT ?? 18787), 'port', 1, 65535);
   const interval = integer(Number(env.DCN_CONTRACTS_POLL_MS ?? 5000), 'poll interval', 200, 3600000);
   const confirmations = integer(Number(env.DCN_CONTRACTS_CONFIRMATIONS ?? 0), 'confirmation depth', 0, 10000);
-  const root = resolve(env.DCN_CONTRACTS_DIR || 'data');
+  const root = resolve(env.DCN_CONTRACTS_DIR || 'data', env.DCN_PROJECTS ? opts.project : '.');
+  if (
+    chainId !== 31337 &&
+    (!env.DCN_TRACE_PROFILE || !env.DCN_PROJECTS || !env.DCN_REFERENCE_RPC || confirmations === 0)
+  )
+    throw Error(
+      'A control RPC, pinned trace profile, project inventory and confirmation depth are required for non-development chains'
+    );
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const app = await serverFor({
     key,
     rpc,
     chainId,
+    rpcURL: env.DCN_CONTRACTS_RPC,
+    referenceURL: env.DCN_REFERENCE_RPC,
     interval,
     confirmations,
     dbPath: resolve(root, 'contracts.sqlite'),
     indexFrom: numeric(env.DCN_CONTRACTS_INDEX_FROM, 'first indexed block'),
     ptURL: env.DCN_PT_LOCAL_URL,
+    project: opts.project,
+    credentials: opts.credentials,
+    allowedSenders: opts.allowedSenders,
+    profile: env.DCN_TRACE_PROFILE ? JSON.parse(env.DCN_TRACE_PROFILE) : undefined,
+    relay: env.DCN_RELAY === 'enabled' || (chainId === 31337 && env.DCN_RELAY === undefined),
+    stopFile: env.DCN_RELAY_FILE,
+    compiler: env.DCN_COMPILER ?? 'off',
+    compilerImage: env.DCN_COMPILER_IMAGE,
+    maxLag: integer(Number(env.DCN_MAX_LAG ?? 16), 'max lag'),
+    rpm: integer(Number(env.DCN_RPM ?? 300), 'requests', 1),
+    units: integer(Number(env.DCN_UNITS ?? 3000), 'operation budget', 1),
   });
   app.server.listen(port, '127.0.0.1', () =>
-    console.log('Local DCN contracts API on port ' + port + ' chain ' + chainId),
+    console.log('Local DCN contracts API on port ' + port + ' chain ' + chainId)
   );
   process.once('SIGINT', () => app.close());
   process.once('SIGTERM', () => app.close());

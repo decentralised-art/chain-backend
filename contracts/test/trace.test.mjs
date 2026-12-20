@@ -125,7 +125,7 @@ test('Hardhat factory traces preserve creation contexts, nested rollbacks and de
       [true, true],
     ],
   );
-  assert.ok(reverted.accesses.some((a) => a.op === 'SSTORE'));
+  assert.ok(reverted.accesses.some((a) => a.op === 'SSTORE' && a.value === toBeHex(17, 32)));
   assert.ok(reverted.accesses.every((a) => a.reverted));
 });
 
@@ -164,6 +164,8 @@ test('Hardhat read-only simulations expose transient slots, external state and d
       ['SELFDESTRUCT', other, null],
     ],
   );
+  assert.equal(result.accesses[0].value, toBeHex(1, 32));
+  assert.ok(result.accesses.slice(1).every((a) => a.value === null));
   assert.ok(result.accesses.every((a) => a.from === target && !a.reverted));
   assert.equal(await rpc('eth_getCode', [target, 'latest']), code);
 });

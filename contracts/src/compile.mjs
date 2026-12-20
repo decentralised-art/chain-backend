@@ -15,11 +15,11 @@ function validName(name) {
       name
         .split('/')
         .every((part) => part && !['.', '..', '__proto__', 'prototype', 'constructor'].includes(part)),
-    'Source units must use relative virtual paths',
+    'Source units must use relative virtual paths'
   );
 }
 
-function compileIsolated(input, compiler) {
+function compileIsolated(input, compiler, image) {
   return new Promise((resolve, reject) => {
     const args = [
       '--experimental-permission',
@@ -29,14 +29,36 @@ function compileIsolated(input, compiler) {
       childPath,
       compiler,
     ];
+    const containerArgs = [
+      'run',
+      '--rm',
+      '--pull=never',
+      '--network=none',
+      '--read-only',
+      '--cap-drop=ALL',
+      '--security-opt=no-new-privileges',
+      '--pids-limit=32',
+      '--user=65534:65534',
+      '--memory=512m',
+      '--memory-swap=512m',
+      '--cpus=1',
+      '-i',
+      image,
+      'timeout',
+      '28',
+      'node',
+      '--max-old-space-size=320',
+      '/worker/src/solc-child.cjs',
+      compiler,
+    ];
     const child = execFile(
-      process.execPath,
-      args,
+      image ? 'docker' : process.execPath,
+      image ? containerArgs : args,
       {
         timeout: 30000,
         killSignal: 'SIGKILL',
         maxBuffer: 8 * 1024 * 1024,
-        env: {},
+        env: image ? { PATH: process.env.PATH, HOME: process.env.HOME } : {},
         cwd: modulesPath,
       },
       (error, stdout) => {
@@ -45,8 +67,8 @@ function compileIsolated(input, compiler) {
             problem(
               error.killed ? 504 : 422,
               'compiler_failure',
-              'Compiler failed or exceeded its time, output or memory limit',
-            ),
+              'Compiler failed or exceeded its time, output or memory limit'
+            )
           );
           return;
         }
@@ -55,14 +77,16 @@ function compileIsolated(input, compiler) {
         } catch {
           reject(problem(422, 'compiler_failure', 'No compiler result'));
         }
-      },
+      }
     );
     child.stdin.on('error', () => {}); // The callback handles early exits.
     child.stdin.end(JSON.stringify(input));
   });
 }
 
-export async function compile(request) {
+export async function compile(request, { image } = {}) {
+  if (image !== undefined)
+    check(/^sha256:[0-9a-f]{64}$/.test(image), 'Expected a pinned local compiler image');
   fields(request, [
     'sources',
     'entry',
@@ -125,19 +149,14 @@ export async function compile(request) {
       },
     },
   };
-  const out = await compileIsolated(input, compiler);
+  const out = await compileIsolated(input, compiler, image);
   const errors = out.errors ?? [];
+  // Do not echo source excerpts from a container that accepts third-party input.
+  const diagnostic = (e) =>
+    image ? [e.severity, e.type, e.errorCode].filter(Boolean).join(' ') : e.formattedMessage;
   const fatal = errors.filter((e) => e.severity === 'error');
   if (fatal.length)
-    throw problem(
-      422,
-      'compilation_error',
-      fatal
-        .slice(0, 4)
-        .map((e) => e.formattedMessage)
-        .join('\n')
-        .slice(0, 4096),
-    );
+    throw problem(422, 'compilation_error', fatal.slice(0, 4).map(diagnostic).join('\n').slice(0, 4096));
   const compiled = out.contracts?.[entry]?.[contract];
   const creation = compiled?.evm?.bytecode?.object;
   if (!creation || !/^[0-9a-f]+$/i.test(creation)) {
@@ -153,6 +172,6 @@ export async function compile(request) {
   return {
     ...artifact,
     artifact_hash: id(JSON.stringify(artifact)),
-    warnings: errors.slice(0, 16).map((e) => e.formattedMessage.slice(0, 2048)),
+    warnings: errors.slice(0, 16).map((e) => diagnostic(e).slice(0, 2048)),
   };
 }

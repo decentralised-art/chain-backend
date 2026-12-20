@@ -2,15 +2,15 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { boundedBody } from '../src/rpc.mjs';
 const { createHardhatNetworkProvider } = createRequire(import.meta.url)(
-  'hardhat/internal/hardhat-network/provider/provider.js',
+  'hardhat/internal/hardhat-network/provider/provider.js'
 );
 
 export const chainId = 31337;
-export async function nodeFixture() {
+export async function nodeFixture(id = chainId) {
   const provider = await createHardhatNetworkProvider(
     {
-      chainId,
-      networkId: chainId,
+      chainId: id,
+      networkId: id,
       hardfork: 'cancun',
       blockGasLimit: 30000000,
       minGasPrice: 0n,
@@ -23,7 +23,7 @@ export async function nodeFixture() {
       genesisAccounts: [],
       allowUnlimitedContractSize: false,
     },
-    { enabled: false },
+    { enabled: false }
   );
   return (method, params = []) => provider.request({ method, params });
 }

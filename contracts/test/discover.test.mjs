@@ -80,7 +80,14 @@ test('getter selection requires an address view without arguments and a matching
     if (method === 'eth_call') calls.push(args);
     return rpc(method, args);
   };
-  svc.deployment = () => ({ abi, code_hash: keccak256(runtime) });
+  const anchor = await rpc('eth_getBlockByNumber', ['latest', false]);
+  svc.deployment = () => ({
+    abi,
+    code_hash: keccak256(runtime),
+    address: target,
+    block_number: Number(anchor.number),
+    block_hash: anchor.hash,
+  });
   const result = await discover(svc, request);
   assert.deepEqual(
     result.findings.filter((f) => f.source === 'getter'),

@@ -174,19 +174,22 @@ test('native ETH value, raw and typed writes, tuple arrays, persisted catalogue 
   const list = await request('/deployments?chain_id=31337&q=Test');
   assert.equal(list.total, 1);
   assert.equal(list.items[0].address, to);
+  assert.equal((await request('/deployments?chain_id=31337&q_method=select&q_abi=address')).total, 1);
+  assert.equal((await request('/deployments?chain_id=31337&q_method=select&q_abi=uint256')).total, 0);
+  await request('/deployments?chain_id=31337&q_used=maybe', undefined, 400);
   assert.equal((await request('/deployments/' + to + '?chain_id=31337')).abi.length, abi.length);
   const prefix = '/dependencies/' + to + '?chain_id=31337';
   assert.deepEqual(
     (await request(prefix + '&history=true')).edges.map((e) => e.to),
-    [origin.toLowerCase(), wallet.address.toLowerCase()],
+    [origin.toLowerCase(), wallet.address.toLowerCase()]
   );
   assert.equal(
     (await request(prefix + '&at_block=' + receipt.block_number)).edges[0].to,
-    origin.toLowerCase(),
+    origin.toLowerCase()
   );
   assert.equal(
     (await request('/dependencies/' + wallet.address + '?chain_id=31337&direction=in')).edges[0].from,
-    to,
+    to
   );
   assert.equal((await request('/watch?chain_id=31337')).tracked, 1);
 });
@@ -215,7 +218,7 @@ test('checks sender and signed payload, replays safely, accepts external broadca
   }
   const raw_tx = await sign(p);
   const tx_hash = await rpc('eth_sendRawTransaction', [raw_tx]);
-  assert.equal((await request('/confirm', { id, tx_hash })).status, 'pending');
+  assert.equal((await request('/confirm', { id, tx_hash })).status, 'included');
   await rpc('evm_mine', []);
   const confirmed = await request('/confirm', { id, tx_hash });
   assert.equal(confirmed.status, 'mined');
@@ -260,7 +263,7 @@ test('after restart the watcher catches another account changing state without D
   const path = '/dependencies/' + to + '?chain_id=31337&history=true';
   assert.deepEqual(
     (await request(path)).edges.map((e) => e.to),
-    [old.toLowerCase()],
+    [old.toLowerCase()]
   );
   await rpc('hardhat_setBalance', [outsider.address, toQuantity(10n ** 20n)]);
   const raw = await outsider.signTransaction({
@@ -282,7 +285,7 @@ test('after restart the watcher catches another account changing state without D
   }
   assert.deepEqual(
     history.map((e) => e.to),
-    [old.toLowerCase(), outsider.address.toLowerCase()],
+    [old.toLowerCase(), outsider.address.toLowerCase()]
   );
   assert.equal(history[1].source, 'event');
   assert.equal(history[1].tx_hash, txHash);
@@ -336,11 +339,21 @@ test('follow backfills an outside deployment, never claims ownership and rejects
   await request('/follow', { ...follow, dependencies: [] }, 400);
   await request('/follow', { ...follow, dependencies: [{ ...role, address: initial }] }, 400);
   const status = await request('/follow', follow);
-  assert.deepEqual(status.roles, [{ role: 'source', from_block, indexed_through: 2, failed: false }]);
+  assert.match(status.roles[0].start_hash, /^0x[0-9a-f]{64}$/);
+  assert.deepEqual(status.roles, [
+    {
+      role: 'source',
+      from_block,
+      indexed_through: 2,
+      failed: false,
+      disabled: false,
+      start_hash: status.roles[0].start_hash,
+    },
+  ]);
   assert.equal((await request('/deployments?chain_id=31337')).total, 0);
   assert.deepEqual(
     (await request('/dependencies/' + address + '?chain_id=31337&history=true')).edges.map((e) => e.to),
-    [initial.toLowerCase(), wallet.address.toLowerCase()],
+    [initial.toLowerCase(), wallet.address.toLowerCase()]
   );
   await restart();
   assert.deepEqual(await request('/follow', follow), status);
@@ -354,7 +367,7 @@ test('follow backfills an outside deployment, never claims ownership and rejects
         { role: 'source', getter: 'source()' },
       ],
     },
-    409,
+    409
   );
   assert.deepEqual(await request('/watch?chain_id=31337&address=' + address), status);
   assert.equal((await request('/watch?chain_id=31337&address=' + initial)).tracked, 0);
@@ -402,7 +415,7 @@ test('HTTP analysis routes guard the network, read-only simulation and filtered 
   assert.equal(simulation.frames[0].from, '0x' + '0'.repeat(40));
   assert.equal(
     (await request('/discover', { ...chain, address })).code_hash,
-    (await request('/deployments/' + address + base)).code_hash,
+    (await request('/deployments/' + address + base)).code_hash
   );
   assert.equal((await request('/index' + base)).transactions, 1);
   await restart();
