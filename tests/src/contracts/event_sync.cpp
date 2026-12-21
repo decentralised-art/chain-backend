@@ -531,5 +531,32 @@ TEST_F(EventSync, PrunedLogsAreRecoveredFromArchive)
     EXPECT_EQ(pool.snapshot().at("primary_slot"), 2);
     EXPECT_EQ(records().size(), 1u);
 }
+
+TEST_F(EventSync, PropagatingHeadAndEmptyStandbyPinRecoverOnNextPoll)
+{
+    append(2);
+    bool propagating = true;
+    c.reference = [&](const std::string& method, const J& params)
+    {
+        if (propagating && method == "eth_getBlockByNumber" && params[0] == "latest") return chain[0];
+        return respond(method, params);
+    };
+    Provider spare;
+    spare.call = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getBlockByNumber" && params[0] == "0x1") return J(nullptr);
+        return respond(method, params);
+    };
+    EventRpcPool pool(c, {spare}, std::chrono::seconds(30));
+    const auto saved = state();
+    EXPECT_THROW(pool.sync(c, 8, 0), Error);
+    EXPECT_EQ(saved, state());
+    EXPECT_TRUE(records().empty());
+    EXPECT_EQ(pool.snapshot().at("failures"), 2);
+    propagating = false;
+    EXPECT_EQ(pool.sync(c, 8, 0).at("logs"), 2);
+    EXPECT_EQ(pool.snapshot().at("reference_slot"), 1);
+    EXPECT_EQ(records().size(), 2u);
+}
 } // namespace
 } // namespace dcn::contracts

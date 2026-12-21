@@ -69,13 +69,20 @@ J EventRpcPool::run(Context& base, const std::function<J(Context&)>& action)
             if (i != other && !excluded[i]) return i;
         return nodes.size();
     };
+    std::vector<size_t> propagating;
     bool resampled = false;
     for (;;)
     {
         const auto data = choose(0, 1);
         const auto control = base.reference ? choose(1, data) : size_t{0};
         if (data == nodes.size() || control == nodes.size())
+        {
+            // A just-announced block can be temporarily missing on another replica.
+            // If no pair succeeded, revisit these heads at the next poll. Leave
+            // transport, quota and historical-data cooldowns in place.
+            for (auto slot : propagating) retryAfter[slot] = Clock::time_point{};
             fail(503, "No independent event RPC pair available", "event_rpc_unavailable");
+        }
 
         size_t failed = nodes.size();
         std::optional<uint64_t> primaryHeight, controlHeight;
@@ -89,10 +96,14 @@ J EventRpcPool::run(Context& base, const std::function<J(Context&)>& action)
                 try
                 {
                     auto result = nodes[i](method, params);
+                    auto& height = i == data ? primaryHeight : controlHeight;
                     if (result.is_null() && (method == "eth_getLogs" ||
                         (method == "eth_getBlockByNumber" && params[0] != "finalized")))
+                    {
+                        if (method == "eth_getBlockByNumber" && height && params[0] == quantity(*height))
+                            propagating.push_back(i);
                         fail(502, "Requested event history is not available", "node_unavailable");
-                    auto& height = i == data ? primaryHeight : controlHeight;
+                    }
                     if (!height && method == "eth_getBlockByNumber" && params[0] == "latest" && result.is_object())
                         height = number(result.at("number"));
                     return result;
@@ -141,6 +152,7 @@ J EventRpcPool::run(Context& base, const std::function<J(Context&)>& action)
                 if (header(attempt.rpc, floor).at("hash") != header(attempt.reference, floor).at("hash"))
                     throw;
                 failed = *primaryHeight < *controlHeight ? data : control;
+                if (std::max(*primaryHeight, *controlHeight) - floor == 1) propagating.push_back(failed);
             }
             if (e.code == "provider_behind") failed = data;
             if (failed == nodes.size()) throw;
