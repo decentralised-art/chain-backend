@@ -290,8 +290,10 @@ public:
             {
                 advance(watch);
             }
-            catch (const std::exception&)
+            catch (const std::exception& ex)
             {
+                // A local spending cap says nothing about the validity of this role.
+                if (auto* e = dynamic_cast<const Error*>(&ex); e && e->code == "rpc_budget_exceeded") throw;
                 sql(c.db,
                     R"(UPDATE evm_dependency_watches SET failure=1
                     WHERE chain_id=? AND owner=? AND role=? AND start_hash=? AND version=?)",

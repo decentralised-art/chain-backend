@@ -139,3 +139,45 @@ For a separate read-only mainnet replay, run `build-agent/dcn-geth-replay -rpc "
 Use `-receipt-rpc "$RECEIPT_RPC"` if another provider supplies block receipts. For a complete block add `-validate-block` to collect state proofs and rerun the block in Geth's in-memory `ProcessBlock`. This checks the state and receipt roots and compares the registered live tracer to the replay before publishing. The result remains labelled `geth_replay`. When deleting a storage slot needs an extra trie node, the tool can fetch post-state proofs and recheck up to eight missing nodes using Geth. Missing historical proofs or other unavailable nodes can prevent validation. Failed checks publish no report. This test assumes the supplied parent header and cannot substitute for a synchronized consensus client.
 
 The Geth hook records transaction calls and creations, plus SELFDESTRUCT frames. It skips system calls and does not record storage reads or per-opcode state. It writes one file synchronously per block. Benchmark block processing, disk use, archive rotation, missed block recovery and reorgs on the intended node before enabling it continuously.
+
+## On-demand traces in the native C++ server
+
+This mode is opt-in. Use a separate project directory for sparse queries. Keep the existing inventory, local HTTP RPC bridges, project key and independent reference from the native setup. Use a primary that supports Parity-style trace methods. The reference checks block identity and transaction order. It does not need tracing support.
+
+The following Ethereum settings illustrate the test configuration. The CU weights are examples. Replace them with conservative prices for your providers, including the fallback cost for unlisted methods. Both endpoints share the same price table.
+
+```sh
+export DCN_CONTRACTS_CHAIN_ID=1 DCN_CONTRACTS_CONFIRMATIONS=2
+export DCN_CONTRACTS_ON_DEMAND=1 DCN_RELAY=off DCN_CONTRACTS_EVENTS=0
+export DCN_TRACE_PROFILE='{"format":"receipts-v1","genesis":"0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"}'
+export DCN_RPC_BUDGET='{"daily_cu":15000,"monthly_cu":50000,"default_cu":100,"methods":{"eth_chainId":0,"eth_getBlockByNumber":20,"trace_block":20,"trace_filter":40}}'
+```
+
+The native server pauses its contracts and event polling, skips startup synchronization and requires relay to be off. Existing PT services have separate RPC settings. Use `GET /chain/contracts/health` for liveness and `GET /chain/contracts/metrics` with admin access for local usage. Calling `/ready` consumes RPC units to verify the chain and the confirmed tip. Readiness in this mode does not certify trace support or historical coverage. Monitor `demand` and `rpc_budget` in the metrics response.
+
+### Populate a scope, then serve local pages
+
+Use your loopback port and inventory credentials. The POST requires follow or admin permission. The GET requires read permission. Example requests use a single address and three historical mainnet blocks.
+
+```sh
+base="http://127.0.0.1:${PORT}/chain/contracts"
+curl -sS -H "X-DCN-Project: $DCN_PROJECT" -H "X-DCN-Contracts-Key: $FOLLOW_KEY" \
+  -H 'Content-Type: application/json' --data '{"chain_id":1,"from_block":26679958,"to_block":26679960,"address":"0x1642634c8cb1c9f1b84c9a1a08534f8c3f4e89f8","limit":50}' "$base/demand"
+curl -sS -H "X-DCN-Project: $DCN_PROJECT" -H "X-DCN-Contracts-Key: $READ_KEY" \
+  "$base/demand?chain_id=1&from_block=26679958&to_block=26679960&address=0x1642634c8cb1c9f1b84c9a1a08534f8c3f4e89f8&limit=50"
+```
+
+- A POST with `{"chain_id":1,"height":26679958}` requests `trace_block`. Add an address to default to `trace_filter` with `direction=in` for recipients or `direction=out` for senders. Use `method` to require one source. A range requires an address. The optional `tx_hash` filter runs locally.
+- The newest matching snapshot wins by default. A block can answer a single-height address query. A filtered scope cannot answer a whole-block query. A POST checks both providers even on a hit. Set `refresh:true` to replace the snapshot. A changed end hash invalidates cached scopes ending at that height and later. There is no background revalidation.
+- A GET reads SQLite with zero RPC calls, reports `checked:false` and returns 404 on a miss. Append `cursor=<next_cursor>` with the original filters to advance. HTTP 409 with `stale_cursor` means the snapshot expired. Start again from the first page. An empty result can be cached.
+- A range covers 1–2048 inclusive heights, with up to 64 matching heights and 10,000 filtered traces. Provider pages request 100 entries. A block allows up to 65,536 frames within the response and storage limits. The client page size of 1–500 only affects local output. Narrow a scope on 413. Unsupported upstream methods can return 503 `trace_unavailable`. There is no automatic conversion to a more expensive full scan.
+- Entries are provider observations. `complete:false` means an absent call cannot establish non-use. Missing parent context may yield `reverted:null`. The two providers check the chain, end block and matched transaction lists. Internal calls, omissions and trace paths remain provider-specific. Never merge paths across sources. Sparse reads do not advance contiguous history, event, or Geth coverage.
+- Use `POST /chain/contracts/watch-refresh` with `chain_id` and `address` to refresh existing follow rules explicitly. It requires follow or admin access and a configured budget. Inspect the returned role cursors. This operation is separate from looking up observed calls.
+
+### Cost and storage boundaries
+
+Set `DCN_DEMAND_CACHE_SCOPES` to 1–100000 (default 512). The oldest snapshots are evicted on insertion, also subject to 500000 stored frames. SQLite stores filtered and full snapshots separately, so frame totals may include duplicates. Monitor free space and WAL growth.
+
+A writable project can also enable `DCN_RPC_BUDGET` without enabling demand-only mode. The shared ledger in `rpc-budget.sqlite` accounts for the native universal contracts providers including reference, event standbys and indexing. It reserves a method price before dispatch, including attempts that fail. Coalesced reads are charged once. Local rejections do not consume CU. Day and calendar month boundaries are UTC. A request may have spent some units before the next dispatch is denied with HTTP 429 `rpc_budget_exceeded`. A zero-priced method can still run. Local API request and concurrency limits remain independent.
+
+Back up the ledger with the project. Removing it loses the counters. These caps use configured estimates and cover this project only. Upstream retries outside the server, vendor-specific byte or time charges, other projects and PT traffic need their own controls. For a strict monetary ceiling also configure limits with the provider. During on-demand snapshot recovery omit the writable budget setting and set `DCN_RECOVERY_READ_ONLY=1`. Only local health, metrics and cached demand reads are available.

@@ -1,4 +1,5 @@
 #include "event_rpc.hpp"
+#include "demand.hpp"
 #include "graph.hpp"
 #include "history.hpp"
 #include "live_calls.hpp"
@@ -172,27 +173,45 @@ Settings::Settings(uint64_t chain, unsigned port)
         for (auto& scope : group.at("scopes"))
             check(std::ranges::find(scopes, scope) != scopes.end(), "Invalid permission");
     }
-    primary = makeProvider(rpc);
+    onDemand = configInt("DCN_CONTRACTS_ON_DEMAND", 0, 0, 1);
+    demandScopes = configInt("DCN_DEMAND_CACHE_SCOPES", 512, 1, 100000);
+    if (std::getenv("DCN_RPC_BUDGET"))
+    {
+        const auto config = J::parse(env("DCN_RPC_BUDGET"), nullptr, false);
+        check(!readOnly && config.is_object(), "RPC budget requires writable storage and a JSON object");
+        rpcBudget = makeRpcBudget((dir / "rpc-budget.sqlite").string(), config);
+    }
+    if (onDemand)
+    {
+        check((rpcBudget || readOnly) && !c.relay, "On-demand indexing requires RPC budgeting and relay off");
+        interval = 0;
+    }
+    primary = makeProvider(rpc, rpcBudget);
     c.rpc = primary.call;
     c.callCode = primary.callCode;
     if (!ref.empty())
     {
         check(ref != rpc && ref + "/" != rpc && rpc + "/" != ref, "Distinct reference required");
-        control = makeProvider(ref);
+        control = makeProvider(ref, rpcBudget);
         c.reference = control.call;
     }
     if (interval)
     {
-        indexPrimary = makeProvider(rpc);
-        if (c.reference) indexControl = makeProvider(ref);
+        indexPrimary = makeProvider(rpc, rpcBudget);
+        if (c.reference) indexControl = makeProvider(ref, rpcBudget);
     }
     if (!env("DCN_TRACE_PROFILE").empty()) profile = J::parse(env("DCN_TRACE_PROFILE"));
+    check(!onDemand || profile.is_object(), "On-demand mode requires a pinned profile");
     c.genesisHash = profile.is_null() ? header(c.rpc, 0).at("hash").get<std::string>() : lower(profile.at("genesis"));
-    verifyChain(c);
     c.receiptsOnly = profile.is_object() && profile.value("format", "") == "receipts-v1";
+    check(!onDemand || c.receiptsOnly, "On-demand mode requires receipts-v1");
+    if (!onDemand) verifyChain(c);
     if (c.receiptsOnly)
     {
         fields(profile, {"format", "genesis"});
+        check(c.genesisHash.size() == 66 && c.genesisHash.starts_with("0x") &&
+                  c.genesisHash.find_first_not_of("0123456789abcdef", 2) == std::string::npos,
+              "Invalid receipts genesis");
         check(!c.relay && c.traceAddresses.empty(), "Receipts profile requires disabled relay and no trace selection");
     }
     else
@@ -205,7 +224,7 @@ Settings::Settings(uint64_t chain, unsigned port)
     if (eventsEnabled)
     {
         eventPath = (dir / "contract-events.sqlite").string();
-        eventInterval = readOnly ? 0 : configInt("DCN_CONTRACTS_EVENT_POLL_MS", 2000, 0, 3600000);
+        eventInterval = (readOnly || onDemand) ? 0 : configInt("DCN_CONTRACTS_EVENT_POLL_MS", 2000, 0, 3600000);
         check(!eventInterval || eventInterval >= 200, "Event poll interval must be zero or at least 200 ms");
         eventRetention = configInt("DCN_CONTRACTS_EVENT_KEEP_BLOCKS", 7200);
         const auto first = env("DCN_CONTRACTS_EVENT_FROM", env("DCN_CONTRACTS_INDEX_FROM", "recent"));
@@ -215,7 +234,7 @@ Settings::Settings(uint64_t chain, unsigned port)
         {
             eventCooldownMs = configInt("DCN_CONTRACTS_EVENT_COOLDOWN_MS", 30000, 200, 300000);
             eventStandbys = eventSpares(rpc, ref, J::parse(env("DCN_CONTRACTS_EVENT_FALLBACK_RPCS", "[]"),
-                                                        nullptr, false));
+                                                        nullptr, false), rpcBudget);
         }
     }
     auto journal = fs::path(env("DCN_JOURNAL_DIR", (dir / "journal").string()));
@@ -285,6 +304,7 @@ Connection::Connection(const Settings& s, bool startup) : ctx(s.base), db(openDB
             initGraph(ctx);
             initHistory(ctx);
             initLiveCalls(ctx);
+            initDemand(ctx);
         }
     }
     if (s.readOnly)
@@ -295,7 +315,7 @@ Connection::Connection(const Settings& s, bool startup) : ctx(s.base), db(openDB
     else
     {
         attachRecovery(ctx, s.journalPath, startup);
-        if (startup && (!s.interval || (!ctx.relay && s.base.relay)))
+        if (startup && !s.onDemand && (!s.interval || (!ctx.relay && s.base.relay)))
         {
             const auto head = syncLedger(ctx);
             syncGraph(ctx, head);

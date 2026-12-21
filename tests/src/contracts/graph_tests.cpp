@@ -201,6 +201,29 @@ TEST_F(ContractsGraph, BatchesEveryGetterBlockAndPreservesEventEvidenceAcrossRet
     EXPECT_EQ(calls, 39);
 }
 
+TEST_F(ContractsGraph, LocalBudgetDoesNotMarkRuleAsBroken)
+{
+    follow(J::array({listen}));
+    ++head;
+    c.rpc = [&](const std::string& method, const J& args)
+    {
+        if (method == "eth_getLogs") fail(429, "Limit", "rpc_budget_exceeded");
+        return rpc(method, args);
+    };
+    try
+    {
+        syncGraph(c, head, a);
+        FAIL() << "Expected budget denial";
+    }
+    catch (const Error& e)
+    {
+        EXPECT_EQ(e.code, "rpc_budget_exceeded");
+    }
+    EXPECT_EQ(graphStatus(c).at("failed"), 0);
+    c.rpc = [&](const std::string& method, const J& args) { return rpc(method, args); };
+    EXPECT_EQ(syncGraph(c, head, a).at("failed"), 0);
+}
+
 TEST_F(ContractsGraph, RangeReductionAndConflictingLogsDoNotSkipBlocks)
 {
     span = 2;

@@ -8,7 +8,8 @@
 namespace dcn::contracts
 {
 // Endpoint identities are deployment configuration. They are never supplied by API clients.
-std::vector<Provider> eventSpares(const std::string& primary, const std::string& reference, const J& urls);
+std::vector<Provider> eventSpares(const std::string& primary, const std::string& reference, const J& urls,
+                                  std::shared_ptr<RpcBudget> budget = nullptr);
 
 // Single-writer state for the event projection only. A candidate pair lives for an
 // entire attempt, including the final header checks before committing the cursor.

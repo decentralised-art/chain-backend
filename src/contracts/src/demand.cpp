@@ -1,0 +1,323 @@
+#include "demand.hpp"
+
+#include "history_internal.hpp"
+#include "parity_traces.hpp"
+#include "tx_internal.hpp"
+
+#include <algorithm>
+#include <map>
+#include <set>
+
+namespace dcn::contracts
+{
+namespace
+{
+// Sparse observations have no contiguous history cursor. A scope, including a
+// negative result, is replaced as a unit. Never merge paths across providers.
+constexpr auto schema = R"SQL(
+CREATE TABLE IF NOT EXISTS evm_demand_scopes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, chain_id INTEGER NOT NULL,
+  first INTEGER NOT NULL, last INTEGER NOT NULL, anchor_hash TEXT NOT NULL,
+  source TEXT NOT NULL, account TEXT NOT NULL, direction TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL, frames INTEGER NOT NULL,
+  UNIQUE(chain_id,first,last,source,account,direction)
+);
+CREATE INDEX IF NOT EXISTS evm_demand_anchor ON evm_demand_scopes(chain_id,last);
+CREATE TABLE IF NOT EXISTS evm_demand_items (
+  scope_id INTEGER NOT NULL REFERENCES evm_demand_scopes(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL, tx_hash TEXT NOT NULL, sender TEXT NOT NULL, target TEXT, frame TEXT NOT NULL,
+  PRIMARY KEY(scope_id,ordinal)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS evm_demand_in ON evm_demand_items(scope_id,target,ordinal);
+CREATE INDEX IF NOT EXISTS evm_demand_out ON evm_demand_items(scope_id,sender,ordinal);
+CREATE INDEX IF NOT EXISTS evm_demand_tx ON evm_demand_items(scope_id,tx_hash,ordinal);
+)SQL";
+
+struct Query
+{
+    int64_t first, last, limit;
+    std::string account, direction, method, tx;
+    bool refresh;
+    J cursor, binding;
+    Query(Context& c, const J& body, bool post)
+    {
+        fields(body, {"chain_id", "height", "from_block", "to_block", "address", "direction", "method",
+                      "limit", "cursor", "tx_hash", "refresh"});
+        auto integer = [&](const std::string& field, int64_t fallback) -> int64_t
+        {
+            if (!post) return execution::numeric(body, field, fallback);
+            if (!body.contains(field)) return fallback;
+            const auto& n = body.at(field);
+            check(n.is_number_integer() && n >= 0 && n.get<uint64_t>() <= execution::safeInteger, "Invalid " + field);
+            return n.get<int64_t>();
+        };
+        check(integer("chain_id", -1) == c.chainId, "Wrong chain");
+        if (body.contains("height"))
+        {
+            check(!body.contains("from_block") && !body.contains("to_block"), "Choose height or range");
+            first = last = integer("height", -1);
+        }
+        else
+        {
+            first = integer("from_block", -1);
+            last = integer("to_block", -1);
+            check(body.contains("address"), "An address is required for a range");
+        }
+        check(first >= 0 && first <= last && last - first < 2048, "Expected 1-2048 blocks");
+        if (body.contains("address"))
+        {
+            account = address(body.at("address"));
+            direction = body.value("direction", "");
+            if (!body.contains("direction")) direction = "in";
+            check(direction == "in" || direction == "out", "Invalid direction");
+        }
+        else check(!body.contains("direction"), "Direction requires an address");
+        method = body.value("method", "");
+        check(!body.contains("method") || (method == "trace_block" && first == last) ||
+                  (method == "trace_filter" && !account.empty()), "Invalid method for scope");
+        if (body.contains("tx_hash"))
+        {
+            check(execution::hexData(body.at("tx_hash"), 32), "Invalid transaction hash");
+            tx = lower(body.at("tx_hash"));
+        }
+        limit = integer("limit", 100);
+        check(limit >= 1 && limit <= 500, "Expected limit 1-500");
+        check(!body.contains("refresh") || (post && body.at("refresh").is_boolean()), "Invalid refresh flag");
+        refresh = body.value("refresh", false);
+        binding = J::array({1, c.chainId, first, last, account, direction, method, tx});
+        if (body.contains("cursor"))
+        {
+            const auto& token = body.at("cursor");
+            check(!post && token.is_string() && token.get_ref<const std::string&>().size() <= 512,
+                  "Only GET accepts a cursor");
+            cursor = J::parse(unbase64url(token.get_ref<const std::string&>()), nullptr, false);
+            check(cursor.is_array() && cursor.size() == 3 && cursor.at(0) == binding &&
+                      cursor.at(1).is_number_unsigned() && cursor.at(1) <= execution::safeInteger &&
+                      cursor.at(2).is_number_unsigned() && cursor.at(2) <= 65536, "Invalid cursor or changed filters");
+        }
+    }
+
+    std::string source() const
+    {
+        if (!method.empty()) return method;
+        return account.empty() ? "trace_block" : "trace_filter";
+    }
+};
+
+J lookup(Context& c, const Query& q)
+{
+    // A block report can answer address queries. The opposite is never safe.
+    return row(c.db, R"SQL(
+        SELECT * FROM evm_demand_scopes WHERE chain_id=? AND first=? AND last=?
+            AND (source='trace_block' OR (account=? AND direction=?))
+            AND (?='' OR source=?) AND (? IS NULL OR id=?)
+        ORDER BY id DESC LIMIT 1
+    )SQL", {c.chainId, q.first, q.last, q.account, q.direction, q.method, q.method,
+            q.cursor, q.cursor.is_null() ? J(nullptr) : q.cursor.at(1)});
+}
+
+J page(Context& c, const Query& q, bool hit, bool checked)
+{
+    auto scope = lookup(c, q);
+    if (scope.is_null())
+    {
+        if (!q.cursor.is_null()) fail(409, "Snapshot expired, restart the query", "stale_cursor");
+        fail(404, "Requested scope is not cached", "not_indexed");
+    }
+    const auto& id = scope.at("id");
+    J result = {{"chain_id", c.chainId}, {"from_block", q.first}, {"to_block", q.last},
+                {"anchor_hash", scope.at("anchor_hash")}, {"recorded_at", scope.at("recorded_at")},
+                {"source", scope.at("source")}, {"cache_hit", hit}, {"checked", checked},
+                {"evidence", "provider_reported"}, {"complete", false}, {"items", J::array()},
+                {"next_cursor", nullptr}};
+    std::string stmt = "SELECT ordinal,frame FROM evm_demand_items WHERE scope_id=? AND ordinal>?";
+    J args = J::array({id, q.cursor.is_null() ? J(-1) : q.cursor.at(2)});
+    if (!q.account.empty())
+    {
+        stmt += q.direction == "in" ? " AND target=?" : " AND sender=?";
+        args.push_back(q.account);
+    }
+    if (!q.tx.empty())
+    {
+        stmt += " AND tx_hash=?";
+        args.push_back(q.tx);
+    }
+    args.push_back(q.limit + 1);
+    auto matches = rows(c.db, stmt + " ORDER BY ordinal LIMIT ?", args);
+    if (matches.size() > static_cast<size_t>(q.limit))
+    {
+        matches.erase(matches.end() - 1);
+        result["next_cursor"] = base64url(J::array({q.binding, id, matches.back().at("ordinal")}).dump());
+    }
+    for (const auto& entry : matches)
+        result["items"].push_back(J::parse(entry.at("frame").get_ref<const std::string&>()));
+    return result;
+}
+
+J readBlock(Context& c, int64_t height)
+{
+    auto read = [&](const Rpc& node)
+    {
+        auto raw = node("eth_getBlockByNumber", J::array({quantity(height), false}));
+        if (!raw.is_object() || !raw.contains("number") || number(raw.at("number")) != static_cast<uint64_t>(height) ||
+            !raw.contains("hash") || !execution::hexData(raw.at("hash"), 32) ||
+            !raw.contains("transactions") || !raw.at("transactions").is_array() ||
+            raw.at("transactions").size() > 32768)
+            fail(502, "Block identity unavailable", "block_unavailable");
+        std::set<std::string> seen;
+        for (auto& tx : raw.at("transactions"))
+        {
+            if (!execution::hexData(tx, 32) || !seen.insert(lower(tx)).second)
+                fail(502, "Invalid transaction list", "bad_rpc_data");
+            tx = lower(tx);
+        }
+        return J {{"number", height}, {"hash", lower(raw.at("hash"))},
+                  {"transactions", std::move(raw.at("transactions"))}};
+    };
+    J block = read(c.rpc);
+    if (c.reference && read(c.reference) != block)
+        fail(503, "Block or transaction order differs between nodes", "provider_disagreement");
+    return block;
+}
+
+void invalidate(Context& c, int64_t height, const J& hash)
+{
+    // A changed anchor also invalidates later snapshots that may descend from it.
+    if (!row(c.db, "SELECT 1 FROM evm_demand_scopes WHERE chain_id=? AND last=? AND anchor_hash<>? LIMIT 1",
+             {c.chainId, height, hash}).is_null())
+        sql(c.db, "DELETE FROM evm_demand_scopes WHERE chain_id=? AND last>=?", {c.chainId, height});
+}
+
+J load(Context& c, const Query& q, const J& block)
+{
+    J frames;
+    if (q.first == q.last)
+    {
+        const auto method = q.source();
+        frames = fetchTraces(c, method, block, method == "trace_block" ? "" : q.account, q.direction);
+        for (auto& frame : frames)
+        {
+            frame["height"] = q.last;
+            frame["hash"] = block.at("hash");
+        }
+        return frames;
+    }
+    frames = fetchTraceRange(c, q.first, q.last, q.account, q.direction);
+    std::set<int64_t> heights;
+    for (const auto& frame : frames)
+        heights.insert(frame.at("height").get<int64_t>());
+    if (heights.size() > 64) fail(413, "Narrow the range to at most 64 matching blocks", "trace_limit");
+    // Only the requested end and actual hits require transaction lists.
+    J earlier;
+    int64_t prior = -1;
+    for (const auto& frame : frames)
+    {
+        const auto n = frame.at("height").get<int64_t>();
+        if (n != q.last && n != prior) earlier = readBlock(c, n);
+        prior = n;
+        const auto& hdr = n == q.last ? block : earlier;
+        const auto& txs = hdr.at("transactions");
+        const auto i = frame.at("tx_index").get<size_t>();
+        if (frame.at("hash") != hdr.at("hash") || i >= txs.size() || txs.at(i) != frame.at("tx_hash"))
+            fail(502, "Trace disagrees with canonical block", "trace_invalid");
+    }
+    return frames;
+}
+
+void save(Context& c, const Query& q, const J& anchor, const J& frames, int maxScopes)
+{
+    const auto source = q.source();
+    const auto account = source == "trace_filter" ? q.account : "";
+    const auto direction = source == "trace_filter" ? q.direction : "";
+    const auto data = frames.dump();
+    if (data.size() > execution::blockBudget) fail(413, "Narrow this request", "trace_limit");
+    atomic(c.db, [&]
+    {
+        sql(c.db, "DELETE FROM evm_demand_scopes WHERE chain_id=? AND first=? AND last=? AND source=? "
+                  "AND account=? AND direction=?", {c.chainId, q.first, q.last, source, account, direction});
+        sql(c.db, R"SQL(
+            INSERT INTO evm_demand_scopes(chain_id,first,last,anchor_hash,source,account,direction,recorded_at,frames)
+            VALUES(?,?,?,?,?,?,?,unixepoch(),?)
+        )SQL", {c.chainId, q.first, q.last, anchor, source, account, direction, frames.size()});
+        const int64_t id = sqlite3_last_insert_rowid(c.db);
+        sql(c.db, R"SQL(
+            INSERT INTO evm_demand_items(scope_id,ordinal,tx_hash,sender,target,frame)
+            SELECT ?, key, value->>'$.tx_hash',value->>'$.from',value->>'$.to',value FROM json_each(?)
+        )SQL", {id, data});
+        sql(c.db, R"SQL(
+            DELETE FROM evm_demand_scopes WHERE id IN (
+              SELECT id FROM (
+                SELECT id,row_number() OVER (ORDER BY id DESC) position,
+                       sum(frames) OVER (ORDER BY id DESC) total
+                FROM evm_demand_scopes WHERE chain_id=?
+              ) WHERE position>? OR total>500000
+            )
+        )SQL", {c.chainId, maxScopes});
+    });
+}
+
+bool installed(Context& c)
+{
+    return !row(c.db, "SELECT name FROM sqlite_master WHERE type='table' AND name='evm_demand_scopes'").is_null();
+}
+} // namespace
+
+void initDemand(Context& c)
+{
+    atomic(c.db, [&] { sql(c.db, schema); });
+}
+
+J demandStats(Context& c)
+{
+    if (!installed(c)) return {{"scopes", 0}, {"frames", 0}};
+    return row(c.db, "SELECT count(*) scopes, coalesce(sum(frames),0) frames FROM evm_demand_scopes WHERE chain_id=?",
+               {c.chainId});
+}
+
+J demandIndex(Context& c, const std::string& method, const J& request, int maxScopes)
+{
+    const bool post = method == "POST";
+    check(post || method == "GET", "Invalid method", 405);
+    Query q(c, request, post);
+    if (!installed(c)) fail(503, "This snapshot has no on-demand index", "demand_unavailable");
+    bool hit = true;
+    if (post)
+    {
+        const auto tipHeight = tx::verifyChain(c, true);
+        if (static_cast<uint64_t>(q.last) > tipHeight)
+            fail(409, "Requested block is not confirmed", "not_confirmed");
+        auto block = readBlock(c, q.last);
+        auto& anchor = block.at("hash");
+        invalidate(c, q.last, anchor);
+        hit = !q.refresh && !lookup(c, q).is_null();
+        if (!hit)
+        {
+            auto frames = load(c, q, block);
+            const auto checked = header(c.rpc, q.last);
+            if (c.reference && header(c.reference, q.last).at("hash") != checked.at("hash"))
+                fail(503, "Nodes disagree after tracing", "provider_disagreement");
+            if (checked.at("hash") != anchor)
+            {
+                invalidate(c, q.last, checked.at("hash"));
+                fail(409, "Block changed during trace", "reorg");
+            }
+            save(c, q, anchor, frames, maxScopes);
+            // An explicit refresh selects the requested source even when a
+            // different cached provider method could also answer the query.
+            q.method = q.source();
+        }
+    }
+    sql(c.db, "SAVEPOINT demand_snapshot");
+    try
+    {
+        auto result = page(c, q, hit, post);
+        sql(c.db, "RELEASE demand_snapshot");
+        return result;
+    }
+    catch (...)
+    {
+        sqlite3_exec(c.db, "ROLLBACK TO demand_snapshot; RELEASE demand_snapshot", nullptr, nullptr, nullptr);
+        throw;
+    }
+}
+} // namespace dcn::contracts

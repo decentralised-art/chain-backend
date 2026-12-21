@@ -12,6 +12,9 @@ using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)>;
 struct Settings
 {
     Context base;
+    std::shared_ptr<RpcBudget> rpcBudget;
+    bool onDemand = false;
+    int demandScopes = 512;
     Provider primary, control, indexPrimary, indexControl;
     J grants = J::array(), profile = nullptr;
     std::string mode, stopFile, dbPath, journalPath;

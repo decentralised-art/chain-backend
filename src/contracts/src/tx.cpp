@@ -29,7 +29,7 @@ uint64_t verifyChain(Context& c, bool needTip)
         }
         catch (const Error& e)
         {
-            if (e.code == "provider_disagreement") throw;
+            if (e.code == "provider_disagreement" || e.code == "rpc_budget_exceeded") throw;
             fail(503, "Control node cannot verify the confirmed tip", "reference_unavailable");
         }
     }

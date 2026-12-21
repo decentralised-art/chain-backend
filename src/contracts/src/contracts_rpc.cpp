@@ -17,7 +17,8 @@ int responseLimitMiB(const std::string& method, const J& params)
 {
     if (method == "debug_traceTransaction") return traceBudgetMiB;
     // Receipt batches include all emitted logs. Full blocks include every transaction's input.
-    if (method == "eth_getBlockReceipts" || method == "eth_getLogs" || method == "debug_traceCall" ||
+    if (method == "trace_block" || method == "trace_filter" || method == "eth_getBlockReceipts" ||
+        method == "eth_getLogs" || method == "debug_traceCall" ||
         (method == "eth_getBlockByNumber" && params.is_array() && params.size() == 2 && params[1] == true))
         return 32;
     return 4;
@@ -39,9 +40,10 @@ class Network
     std::map<std::string, J> codes;
     std::deque<std::string> age;
     uint64_t hits = 0;
+    std::shared_ptr<RpcBudget> budget;
 
 public:
-    explicit Network(const std::string& url)
+    Network(const std::string& url, std::shared_ptr<RpcBudget> allowance) : budget(std::move(allowance))
     {
         auto ep = rpc::parseEndpoint(url);
         check(ep && !ep->tls && (ep->host == "127.0.0.1" || ep->host == "::1") &&
@@ -119,7 +121,8 @@ public:
     {
         // Share only overlapping reads. An explicit recheck after a completed
         // read must always reach the provider, even within the same request.
-        const bool shared = method == "eth_chainId" || method == "eth_blockNumber" ||
+        const bool shared = method == "trace_block" || method == "trace_filter" || method == "eth_chainId" ||
+                            method == "eth_blockNumber" ||
                             (method == "eth_getBlockByNumber" && params.size() == 2 && params[1] == false) ||
                             method == "eth_getTransactionReceipt" || method == "eth_getCode" ||
                             (method == "eth_call" && params.size() == 2 && params[1].is_object() &&
@@ -141,10 +144,12 @@ public:
         }
         if (wait.valid()) return wait.get();
         const auto start = Clock::now();
+        bool dispatched = false;
         auto finish = [&](bool failed)
         {
             std::lock_guard g(lock);
             pending.erase(key);
+            if (!dispatched) return;
             auto& count = counters[method];
             ++count.calls;
             count.errors += failed;
@@ -155,6 +160,10 @@ public:
         try
         {
             auto client = clients.at(responseLimitMiB(method, params));
+            // Only the owner of the in-flight request reserves units. Failures after
+            // this point can still be billable, so the charge is not refunded.
+            if (budget) budget->charge(method);
+            dispatched = true;
             auto response = asio::co_spawn(io,
                                            client->call(method, params.is_null() ? J::array() : params, false),
                                            asio::use_future)
@@ -165,8 +174,8 @@ public:
                 if (e.code)
                 {
                     Error rejected(422, method + ": " + e.message.substr(0, 512), "rpc_rejected", e.code);
-                    rejected.retryProvider = e.retryable() || e.kind == rpc::RpcError::Kind::QUOTA ||
-                                             e.kind == rpc::RpcError::Kind::LIMIT;
+                    rejected.retryProvider =
+                        e.retryable() || e.kind == rpc::RpcError::Kind::QUOTA || e.kind == rpc::RpcError::Kind::LIMIT;
                     throw rejected;
                 }
                 if (e.kind == rpc::RpcError::Kind::PROTOCOL) fail(502, "Invalid RPC response", "rpc_protocol");
@@ -186,9 +195,9 @@ public:
     }
 };
 } // namespace
-Provider makeProvider(const std::string& url)
+Provider makeProvider(const std::string& url, std::shared_ptr<RpcBudget> budget)
 {
-    auto state = std::make_shared<Network>(url);
+    auto state = std::make_shared<Network>(url, std::move(budget));
     return {[state](const std::string& m, const J& p) { return state->invoke(m, p); },
             [state](const std::string& to, const J& b) { return state->code(to, b); },
             [state] { return state->snapshot(); }};

@@ -1,6 +1,8 @@
+#include "demand.hpp"
 #include "graph.hpp"
 #include "history_internal.hpp"
 #include "tx.hpp"
+#include "tx_internal.hpp"
 #include "unified.hpp"
 
 #include <chrono>
@@ -147,6 +149,10 @@ J Stats::snapshot(const Settings& s, Context& c, int active)
         const auto& jobs = result.at("jobs");
         result["queue"][name + "_running"] = jobs.contains(name) && jobs.at(name).contains("running_since");
     }
+    result["rpc_budget"] = s.rpcBudget ? s.rpcBudget->snapshot() : J(nullptr);
+    result["demand"] = demandStats(c);
+    result["demand"]["only"] = s.onDemand;
+    result["demand"]["max_scopes"] = s.demandScopes;
     result["rpc"] = s.primary.snapshot();
     if (s.control.snapshot)
     {
@@ -206,17 +212,29 @@ J Stats::ready(const Settings& s, Context& c, int active)
            {"capabilities", {{"read", false}, {"compile", s.mode != "off"}, {"relay", false}, {"analysis", false}}}};
     try
     {
-        verifyChain(c);
-        int64_t head = tip(c).at("number");
+        int64_t head = tx::verifyChain(c, true);
         r["tip"] = head;
         auto& features = r["capabilities"];
         features["read"] = true;
         features["relay"] = c.relay;
         auto probes = c.receiptsOnly ? J {{"analysis", false}} : probe(c, s.profile);
         features["live_calls"] = true;
+        features["demand"] = bool(s.rpcBudget) && !s.readOnly;
+        r["on_demand"] = s.onDemand;
         features["analysis"] = probes.at("analysis");
         probes.erase("analysis");
         r["probes"] = s.profile.is_null() || c.receiptsOnly ? J(nullptr) : probes;
+        if (s.onDemand)
+        {
+            auto metrics = snapshot(s, c, active);
+            r["queue"] = metrics.at("queue");
+            r["alerts"] = J::array();
+            if (s.readOnly || !row(c.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null())
+                r["alerts"].push_back("recovery_blocked");
+            if (metrics["disk"]["free_bytes"] < 64 * 1024 * 1024) r["alerts"].push_back("disk_low");
+            r["ready"] = r.at("alerts").empty();
+            return r;
+        }
         auto idx = historyStatus(c), watch = graphStatus(c);
         r["index"] = idx;
         r["watch"] = watch;

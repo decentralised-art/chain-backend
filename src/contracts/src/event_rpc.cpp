@@ -10,7 +10,8 @@
 
 namespace dcn::contracts
 {
-std::vector<Provider> eventSpares(const std::string& primary, const std::string& reference, const J& urls)
+std::vector<Provider> eventSpares(const std::string& primary, const std::string& reference, const J& urls,
+                                  std::shared_ptr<RpcBudget> budget)
 {
     check(urls.is_array() && urls.size() <= 4, "Expected at most four standby event RPCs");
     if (urls.empty()) return {};
@@ -36,7 +37,7 @@ std::vector<Provider> eventSpares(const std::string& primary, const std::string&
         reserve(value.get_ref<const std::string&>());
     }
     std::vector<Provider> out;
-    for (const auto& url : urls) out.push_back(makeProvider(url.get_ref<const std::string&>()));
+    for (const auto& url : urls) out.push_back(makeProvider(url.get_ref<const std::string&>(), budget));
     return out;
 }
 

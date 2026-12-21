@@ -5,10 +5,12 @@
 #include "crypto.hpp"
 #include "event_admission.hpp"
 #include "event_service.hpp"
+#include "demand.hpp"
 #include "graph.hpp"
 #include "history.hpp"
 #include "live_calls.hpp"
 #include "tx.hpp"
+#include "tx_internal.hpp"
 
 #include <charconv>
 #include <condition_variable>
@@ -95,7 +97,7 @@ class Service
     int remaining, units, operators = 60;
     Clock::time_point window = Clock::now();
     EventAdmission admission;
-    std::mutex budget, writes, indexing, compileLock;
+    std::mutex budget, writes, indexing, compileLock, demandWriter;
     Connection initial;
     std::vector<std::unique_ptr<Connection>> connections;
     std::mutex freeLock;
@@ -126,7 +128,9 @@ class Service
         const auto op = path.substr(1, path.find('/', 1) - 1);
         const bool post = req.getMethod() == http::Method::POST;
         if (!post && req.getMethod() != http::Method::GET) fail(405, "Unsupported method", "bad_method");
-        static const std::set<std::string> posts = {"compile",
+        static const std::set<std::string> posts = {"demand",
+                                                    "watch-refresh",
+                                                    "compile",
                                                     "watch",
                                                     "status",
                                                     "prepare",
@@ -139,7 +143,8 @@ class Service
                                                     "event-index",
                                                     "live-calls",
                                                     "index"};
-        static const std::set<std::string> gets = {"health",
+        static const std::set<std::string> gets = {"demand",
+                                                   "health",
                                                    "ready",
                                                    "metrics",
                                                    "watch",
@@ -160,7 +165,9 @@ class Service
         const auto has = [&](const std::string& permission)
         { return std::find(scopes->begin(), scopes->end(), permission) != scopes->end(); };
         const bool monitor = !post && (op == "metrics" || op == "ready") && has("admin");
-        static const std::map<std::string, std::string> names = {{"live-calls", "admin"},
+        static const std::map<std::string, std::string> names = {{"demand", "follow"},
+                                                                 {"watch-refresh", "follow"},
+                                                                 {"live-calls", "admin"},
                                                                  {"index", "admin"},
                                                                  {"event-index", "admin"},
                                                                  {"watch", "follow"},
@@ -171,8 +178,11 @@ class Service
                                   : !post              ? (op == "metrics" ? "admin" : "read")
                                   : names.contains(op) ? names.at(op)
                                                        : op;
-        if (!has(scope)) fail(403, "Missing project scope", "forbidden");
-        static const std::map<std::string, int> costs = {{"compile", 20},
+        if (!has(scope) && !(post && (op == "demand" || op == "watch-refresh") && has("admin")))
+            fail(403, "Missing project scope", "forbidden");
+        static const std::map<std::string, int> costs = {{"demand", 5},
+                                                         {"watch-refresh", 5},
+                                                         {"compile", 20},
                                                          {"live-calls", 10},
                                                          {"index", 10},
                                                          {"event-index", 10},
@@ -228,6 +238,27 @@ class Service
         const auto& method = input.method;
         const bool post = method == "POST";
         J body = parameters(input);
+        if (settings.onDemand && settings.readOnly &&
+            (post || (op != "health" && op != "metrics" && op != "demand")))
+            fail(503, "Only offline reads are available during on-demand recovery", "recovery_blocked");
+        if (op == "demand")
+        {
+            if (!post) return demandIndex(c, method, body, settings.demandScopes);
+            if (!settings.rpcBudget) fail(503, "Configure RPC cost limits before indexing", "budget_required");
+            std::lock_guard writer(demandWriter);
+            return demandIndex(c, method, body, settings.demandScopes);
+        }
+        if (op == "watch-refresh")
+        {
+            fields(body, {"chain_id", "address"});
+            check(body.at("chain_id") == c.chainId, "Wrong chain");
+            auto owner = address(body.at("address"));
+            if (!settings.rpcBudget) fail(503, "Configure RPC cost limits before indexing", "budget_required");
+            std::lock_guard writer(writes);
+            const auto head = tx::verifyChain(c, true);
+            syncGraph(c, head, owner);
+            return graphStatus(c, owner);
+        }
         if (op == "live-calls")
         {
             if (!post) return liveCalls(c, method, body);
@@ -254,7 +285,7 @@ class Service
                 result["queue"]["event_backlog"] = load.eventBacklog;
                 result["queue"]["outstanding"] = load.outstanding;
                 auto status = events->run(false, "/event-index", J::object());
-                if (op == "ready" && (status.at("sync").at("phase") == "degraded" ||
+                if (op == "ready" && !settings.onDemand && (status.at("sync").at("phase") == "degraded" ||
                                       status.at("sync").at("phase") == "pending" ||
                                       status.at("sync").at("phase") == "catching_up"))
                 {
