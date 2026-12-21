@@ -129,6 +129,7 @@ add_executable("${UNIT_TEST_TARGET}"
     "src/contracts/event_pages.cpp"
     "src/contracts/graph_tests.cpp"
     "src/contracts/history.cpp"
+    "src/contracts/live_calls.cpp"
     "src/contracts/tx_tests.cpp"
 
     # --- pt module test files ---

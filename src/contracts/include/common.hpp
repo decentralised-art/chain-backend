@@ -29,7 +29,7 @@ struct Context
     int64_t chainId = 31337;
     Rpc rpc, reference;
     std::function<J(const std::string&, const J&)> callCode;
-    bool relay = false, profileEnabled = false;
+    bool relay = false, profileEnabled = false, receiptsOnly = false;
     std::string project, genesisHash;
     int64_t startBlock = 0;
     int confirmations = 0;

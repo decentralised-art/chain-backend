@@ -89,3 +89,53 @@ Full transaction blocks and block receipt batches have a 32 MiB response limit. 
 GET /index reports receipt progress separately from selection.through and selection.complete. Global complete remains false, and exhaustive indexed_through, block_hash and frame/access coverage are null. Filtered results support positive evidence only. Strict completeness and negative usage searches are rejected. An unknown usage flag is null. GET /execution with receipt_only=true exposes trace_state and trace_error. Without receipt_only an unselected transaction returns HTTP 409 trace_not_selected and an unresolved one returns HTTP 409 trace_pending.
 
 Monitor trace_queue in /metrics and the selected_trace_failed and selected_trace_pending alerts in /ready. The retry_after_ms field is an absolute Unix time in milliseconds for the whole queue, or zero. Pending or failed entries prevent a healthy readiness result even when the receipt and event indexes follow the chain. Budget persistent storage for receipt summaries and all selected entries as well as verified observations.
+
+## Geth live calls in the native C++ server
+
+From the repository root, build the pinned Geth v1.17.11 with the DCN hooks, then test them on a peerless development chain. Use Go 1.25 or newer and Python 3 on POSIX. The first build may download modules. The development test needs a short, fresh path for Unix IPC.
+
+```sh
+root="$PWD"
+mkdir -p "$root/build-agent"
+(
+  cd contracts/geth-live || exit 1
+  sh build-geth.sh "$root/build-agent/geth-dcn"
+  go build -mod=readonly -o "$root/build-agent/dcn-geth-replay" ./cmd/replay
+  go test ./...
+  python3 -B -m unittest test_ship.py
+)
+(
+  cd "$(mktemp -d /tmp/dcn.XXXXXXXX)" || exit 1
+  python3 "$root/contracts/geth-live/test_dev.py" dev --binary "$root/build-agent/geth-dcn"
+)
+```
+
+For Ethereum mainnet, add these flags to the existing execution client's launch arguments when running `build-agent/geth-dcn` with its consensus client. Use an absolute, private spool directory (mode 0700) for this network and source.
+
+```sh
+--vmtrace dcn --vmtrace.jsonconfig '{"chain_id":1,"dir":"/private/dcn/live"}'
+```
+
+Start the C++ backend with a fresh project database, the usual inventory, two independent loopback RPCs and positive confirmations. Set `DCN_CONTRACTS_INDEX_FROM` to the first height you will actually capture. To collect receipts without debug RPC trace probes, set these variables before starting the server.
+
+```sh
+export DCN_CONTRACTS_CHAIN_ID=1 DCN_RELAY=off
+unset DCN_CONTRACTS_TRACE_ADDRESSES
+export DCN_TRACE_PROFILE='{"format":"receipts-v1","genesis":"0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"}'
+```
+
+Give only the shipper an admin credential via `DCN_LIVE_KEY`. From the repository root, set `PORT` to the local listener port and run
+
+```sh
+python3 contracts/geth-live/ship.py --spool /private/dcn/live --project "$DCN_PROJECT" --port "$PORT"
+```
+
+Add `--once` for one pass. Exit 2 means work remains pending, for example until the receipts arrive. Inspect `orphaned/` and `rejected/` on errors. Imports are idempotent. Requeue a newly canonical block by moving its file back into the inbox. Rotate archived files in `sent/` and monitor Geth for `DCN trace not published`. Reports exceeding 2 MiB leave a gap.
+
+Check `GET /chain/contracts/ready` with admin access. Under `receipts-v1`, expect `capabilities.analysis=false`, `capabilities.live_calls=true` and null probes. The alert `live_calls_incomplete` indicates missing live coverage. With read access query `GET /chain/contracts/live-calls?chain_id=1&height=HEIGHT` and inspect each source's `block_complete`. Address queries support `direction=in` and `direction=out`. These frames carry `operator_reported` evidence. Receipt checks cannot verify internal calls or establish the absence of a dependency.
+
+For a separate read-only mainnet replay, run `build-agent/dcn-geth-replay -rpc "$RPC" -height "$HEIGHT" -prefix 1 -out /private/dcn/replay` against an RPC with the required historical state. Use `-prefix 0` for a whole block within the read budget. Ship the replay spool separately. Even a complete `geth_replay` report cannot satisfy `geth_live` readiness.
+
+Use `-receipt-rpc "$RECEIPT_RPC"` if another provider supplies block receipts. For a complete block add `-validate-block` to collect state proofs and rerun the block in Geth's in-memory `ProcessBlock`. This checks the state and receipt roots and compares the registered live tracer to the replay before publishing. The result remains labelled `geth_replay`. When deleting a storage slot needs an extra trie node, the tool can fetch post-state proofs and recheck up to eight missing nodes using Geth. Missing historical proofs or other unavailable nodes can prevent validation. Failed checks publish no report. This test assumes the supplied parent header and cannot substitute for a synchronized consensus client.
+
+The Geth hook records transaction calls and creations, plus SELFDESTRUCT frames. It skips system calls and does not record storage reads or per-opcode state. It writes one file synchronously per block. Benchmark block processing, disk use, archive rotation, missed block recovery and reorgs on the intended node before enabling it continuously.

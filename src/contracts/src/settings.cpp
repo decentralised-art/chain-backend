@@ -1,6 +1,7 @@
 #include "event_rpc.hpp"
 #include "graph.hpp"
 #include "history.hpp"
+#include "live_calls.hpp"
 #include "private_sqlite.hpp"
 #include "tx.hpp"
 #include "tx_recovery.hpp"
@@ -188,8 +189,17 @@ Settings::Settings(uint64_t chain, unsigned port)
     if (!env("DCN_TRACE_PROFILE").empty()) profile = J::parse(env("DCN_TRACE_PROFILE"));
     c.genesisHash = profile.is_null() ? header(c.rpc, 0).at("hash").get<std::string>() : lower(profile.at("genesis"));
     verifyChain(c);
-    c.profileEnabled = probe(c, profile).at("analysis");
-    check(c.profileEnabled, "Execution profile could not be verified");
+    c.receiptsOnly = profile.is_object() && profile.value("format", "") == "receipts-v1";
+    if (c.receiptsOnly)
+    {
+        fields(profile, {"format", "genesis"});
+        check(!c.relay && c.traceAddresses.empty(), "Receipts profile requires disabled relay and no trace selection");
+    }
+    else
+    {
+        c.profileEnabled = probe(c, profile).at("analysis");
+        check(c.profileEnabled, "Execution profile could not be verified");
+    }
     dbPath = (dir / "contracts.sqlite").string();
     eventsEnabled = configInt("DCN_CONTRACTS_EVENTS", 0, 0, 1);
     if (eventsEnabled)
@@ -274,6 +284,7 @@ Connection::Connection(const Settings& s, bool startup) : ctx(s.base), db(openDB
             initTransactions(ctx);
             initGraph(ctx);
             initHistory(ctx);
+            initLiveCalls(ctx);
         }
     }
     if (s.readOnly)

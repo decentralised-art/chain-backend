@@ -651,7 +651,7 @@ J captureBlock(Context& c, int64_t height, const J& parent, const J& expectedHas
         {
             txs = captureReceipts(c, block, raw.at("transactions"), bulkReceipts);
             block["receipts"] = true;
-            if (c.traceAddresses.empty()) captureTraces(c, block, txs, heavy);
+            if (c.traceAddresses.empty() && !c.receiptsOnly) captureTraces(c, block, txs, heavy);
             if (c.reference)
             {
                 auto other = c.reference("eth_getBlockByNumber", {quantity(height), false});

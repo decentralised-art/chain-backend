@@ -44,7 +44,13 @@ J executionByHash(Context& c, const J& q, int64_t last, const J& coverage)
                       {c.chainId, hash, last});
     if (result.is_null()) fail(404, "Transaction absent from verified index. Check coverage.", "not_indexed");
     bool available = result.at("trace_available") != 0;
-    if (!c.traceAddresses.empty())
+    if (c.receiptsOnly)
+    {
+        if (!receiptOnly) fail(409, "Receipts profile does not request verified traces", "trace_not_selected");
+        result["trace_state"] = "not_requested";
+        available = false;
+    }
+    else if (!c.traceAddresses.empty())
     {
         auto selected = row(c.db,
                             "SELECT state,error FROM evm_trace_selection WHERE chain_id=? AND height=? AND tx_index=?",

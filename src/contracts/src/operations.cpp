@@ -212,20 +212,36 @@ J Stats::ready(const Settings& s, Context& c, int active)
         auto& features = r["capabilities"];
         features["read"] = true;
         features["relay"] = c.relay;
-        auto probes = probe(c, s.profile);
+        auto probes = c.receiptsOnly ? J {{"analysis", false}} : probe(c, s.profile);
+        features["live_calls"] = true;
         features["analysis"] = probes.at("analysis");
         probes.erase("analysis");
-        r["probes"] = s.profile.is_null() ? J(nullptr) : probes;
+        r["probes"] = s.profile.is_null() || c.receiptsOnly ? J(nullptr) : probes;
         auto idx = historyStatus(c), watch = graphStatus(c);
         r["index"] = idx;
         r["watch"] = watch;
-        auto n = c.traceAddresses.empty() ? idx.at("indexed_through") : idx.at("verified_through").at("receipts");
+        auto n = c.traceAddresses.empty() && !c.receiptsOnly ? idx.at("indexed_through")
+                                                             : idx.at("verified_through").at("receipts");
         const auto covered = n.is_null() ? c.startBlock - 1 : n.get<int64_t>();
         int64_t lag = std::max<int64_t>(0, head - covered);
         r["lag"] = lag;
         auto metrics = snapshot(s, c, active);
         auto& alerts = r["alerts"] = J::array();
-        if (features.at("analysis") == false)
+        if (c.receiptsOnly)
+        {
+            // An operator-supplied prefix or replay never establishes full live coverage.
+            if (n.is_null() || !row(c.db,
+                                    R"SQL(
+                SELECT 1 FROM evm_history_blocks b LEFT JOIN evm_geth_blocks g
+                  ON g.chain_id=b.chain_id AND g.height=b.height AND g.source='geth_live'
+                WHERE b.chain_id=? AND b.height<=? AND
+                      (g.height IS NULL OR g.covered_transactions!=b.tx_count) LIMIT 1
+            )SQL",
+                                    {c.chainId, n})
+                                    .is_null())
+                alerts.push_back("live_calls_incomplete");
+        }
+        else if (features.at("analysis") == false)
         {
             alerts.push_back("trace_unavailable");
             r["reason"] = "trace_unavailable";

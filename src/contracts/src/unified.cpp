@@ -7,6 +7,7 @@
 #include "event_service.hpp"
 #include "graph.hpp"
 #include "history.hpp"
+#include "live_calls.hpp"
 #include "tx.hpp"
 
 #include <charconv>
@@ -136,6 +137,7 @@ class Service
                                                     "simulate",
                                                     "discover",
                                                     "event-index",
+                                                    "live-calls",
                                                     "index"};
         static const std::set<std::string> gets = {"health",
                                                    "ready",
@@ -146,6 +148,7 @@ class Service
                                                    "event-index",
                                                    "event-changes",
                                                    "execution",
+                                                   "live-calls",
                                                    "creations",
                                                    "observations",
                                                    "deployments",
@@ -157,15 +160,26 @@ class Service
         const auto has = [&](const std::string& permission)
         { return std::find(scopes->begin(), scopes->end(), permission) != scopes->end(); };
         const bool monitor = !post && (op == "metrics" || op == "ready") && has("admin");
-        static const std::map<std::string, std::string> names = {
-            {"index", "admin"}, {"event-index", "admin"}, {"watch", "follow"}, {"status", "confirm"}, {"call", "read"}, {"discover", "read"}};
+        static const std::map<std::string, std::string> names = {{"live-calls", "admin"},
+                                                                 {"index", "admin"},
+                                                                 {"event-index", "admin"},
+                                                                 {"watch", "follow"},
+                                                                 {"status", "confirm"},
+                                                                 {"call", "read"},
+                                                                 {"discover", "read"}};
         const std::string scope = monitor              ? "admin"
                                   : !post              ? (op == "metrics" ? "admin" : "read")
                                   : names.contains(op) ? names.at(op)
                                                        : op;
         if (!has(scope)) fail(403, "Missing project scope", "forbidden");
-        static const std::map<std::string, int> costs = {
-            {"compile", 20}, {"index", 10}, {"event-index", 10}, {"simulate", 4}, {"discover", 3}, {"follow", 5}, {"watch", 3}};
+        static const std::map<std::string, int> costs = {{"compile", 20},
+                                                         {"live-calls", 10},
+                                                         {"index", 10},
+                                                         {"event-index", 10},
+                                                         {"simulate", 4},
+                                                         {"discover", 3},
+                                                         {"follow", 5},
+                                                         {"watch", 3}};
         const int cost = monitor ? 0 : post && costs.contains(op) ? costs.at(op) : 1;
         const bool feed = settings.eventsEnabled && EventAdmission::isFeed(post, path);
         if (feed) check(req.getBody().empty(), "Event feed GET requests cannot contain a body");
@@ -214,6 +228,12 @@ class Service
         const auto& method = input.method;
         const bool post = method == "POST";
         J body = parameters(input);
+        if (op == "live-calls")
+        {
+            if (!post) return liveCalls(c, method, body);
+            std::lock_guard writer(indexing);
+            return liveCalls(c, method, body);
+        }
         if (op == "events" || op == "event-index" || op == "event-changes")
         {
             if (!events) fail(404, "Event index is disabled", "not_found");
@@ -364,7 +384,7 @@ class Service
                     });
                 next = Clock::now() + std::chrono::milliseconds(settings.interval);
             }
-            if (c.profileEnabled)
+            if (c.profileEnabled || c.receiptsOnly)
                 job("history",
                     [&]
                     {

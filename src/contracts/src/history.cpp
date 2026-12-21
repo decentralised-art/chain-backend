@@ -28,6 +28,12 @@ CREATE TABLE IF NOT EXISTS evm_executions (
   PRIMARY KEY(chain_id,height,tx_index), UNIQUE(chain_id,tx_hash),
   FOREIGN KEY(chain_id,height) REFERENCES evm_history_blocks(chain_id,height) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS evm_receipt_roots (
+  chain_id INTEGER NOT NULL,height INTEGER NOT NULL,tx_index INTEGER NOT NULL,
+  sender TEXT NOT NULL, target TEXT, creation TEXT,
+  PRIMARY KEY(chain_id,height,tx_index),
+  FOREIGN KEY(chain_id,height,tx_index) REFERENCES evm_executions(chain_id,height,tx_index) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS evm_trace_policy (
   chain_id INTEGER PRIMARY KEY, addresses TEXT NOT NULL, retry_after INTEGER NOT NULL DEFAULT 0
 );
@@ -96,6 +102,11 @@ int64_t nowMs()
 
 J counts(Context& c, int64_t last)
 {
+    if (c.receiptsOnly)
+        return row(c.db,
+                   "SELECT 0 transactions, coalesce(sum(tx_count),0) receipt_count FROM evm_history_blocks "
+                   "WHERE chain_id=? AND height<=?",
+                   {c.chainId, last});
     if (!c.traceAddresses.empty())
         return row(c.db,
                    R"SQL(
@@ -123,7 +134,10 @@ void recount(Context& c)
 }
 
 // Profiles 3 and 4 deliberately cannot be opened as an exhaustive history.
-int profile(const Context& c) { return (c.reference ? 2 : 1) + (c.traceAddresses.empty() ? 0 : 2); }
+int profile(const Context& c)
+{
+    return (c.reference ? 2 : 1) + (c.receiptsOnly ? 4 : c.traceAddresses.empty() ? 0 : 2);
+}
 
 void checkPolicy(Context& c)
 {
@@ -163,6 +177,14 @@ void setup(Context& c)
                const bool fresh = sqlite3_changes(db) != 0;
                auto policy = row(db, "SELECT profile FROM evm_history_evidence WHERE chain_id=?", {id});
                const int before = policy.is_null() ? 0 : policy.at("profile").get<int>();
+               if (c.receiptsOnly)
+               {
+                   if (before == profile(c)) return;
+                   if (!fresh || !policy.is_null())
+                       fail(409, "Choose a separate database for receipt-only history", "index_profile");
+                   sql(db, "INSERT INTO evm_history_evidence VALUES (?,?)", {id, profile(c)});
+                   return;
+               }
                if (!c.traceAddresses.empty())
                {
                    if (before == profile(c))
@@ -332,7 +354,11 @@ J coverage(Context& c, const View& v, const J& p)
         selected["through"] = verified(bound);
         selected["complete"] = out.at("complete") == true && bound == v.head;
         out["selection"] = std::move(selected);
-        // No chain-wide negative claims can be made from selected execution paths.
+    }
+    if (c.receiptsOnly) out["receipt_only"] = true;
+    if (c.receiptsOnly || !c.traceAddresses.empty())
+    {
+        // No chain-wide negative claims can be made from partial execution paths.
         out["complete"] = false;
         out["indexed_through"] = out["block_hash"] = nullptr;
         out["verified_through"]["frames"] = out["verified_through"]["accesses"] = nullptr;
@@ -436,6 +462,7 @@ void publishTransactions(Context& c, const J& block, bool evidenceOnly = false)
         INSERT INTO evm_executions(chain_id,height,tx_index,tx_hash,success,data,value,return_data,gas_used)
         VALUES(?,?,?,?,?,?,?,?,?)
     )SQL");
+    const Statement root(c.db, "INSERT INTO evm_receipt_roots VALUES(?,?,?,?,?,?)");
     const Statement observation(c.db, R"SQL(
         INSERT INTO evm_observations(chain_id,height,tx_index,step,ordinal,kind,sender,target,body)
         VALUES(?,?,?,?,?,?,?,?,?)
@@ -459,6 +486,7 @@ void publishTransactions(Context& c, const J& block, bool evidenceOnly = false)
                     tx.at("value"),
                     tx.at("rawOutput"),
                     tx.at("gas")});
+            if (c.receiptsOnly) insert(root, {id, height, i, tx.at("from"), tx.at("to"), tx.at("contractAddress")});
             if (!c.traceAddresses.empty() && block.at("failure").is_null() && tx.at("selected") == true)
                 sql(c.db,
                     R"SQL(
@@ -499,17 +527,44 @@ void publish(Context& c, const J& block, const J& previous)
     const int64_t count = static_cast<int64_t>(block.at("txs").size());
     if (!keep)
     {
-        if (replacing) sql(db, "DELETE FROM evm_history_blocks WHERE chain_id=? AND height=?", {id, height});
-        sql(db,
-            "INSERT INTO evm_history_blocks(chain_id,height,hash,parent,tx_count,timestamp) VALUES(?,?,?,?,?,?)",
-            {id, height, block.at("hash"), block.at("parent"), count, block.at("timestamp")});
+        if (replacing)
+        {
+            // Repairing evidence for the same block must preserve independently imported call frames.
+            if (previous.at("hash") != block.at("hash") || previous.at("parent") != block.at("parent") ||
+                (previous.at("receipts") != 0 && previous.at("tx_count") != count))
+                fail(409, "Repair changed block identity", "reorg");
+            if (previous.at("receipts") != 0)
+            {
+                const auto old = rows(db,
+                                      "SELECT tx_hash,success,gas_used,data,value FROM evm_executions "
+                                      "WHERE chain_id=? AND height=? ORDER BY tx_index",
+                                      {id, height});
+                if (old.size() != block.at("txs").size()) fail(409, "Receipt set changed during repair", "reorg");
+                for (size_t i = 0; i < old.size(); ++i)
+                {
+                    const auto& tx = block.at("txs").at(i);
+                    if (old[i].at("tx_hash") != tx.at("txHash") || old[i].at("data") != tx.at("data") ||
+                        old[i].at("value") != tx.at("value") ||
+                        (old[i].at("success") != 0) != tx.at("success").get<bool>() ||
+                        old[i].at("gas_used") != std::to_string(tx.at("gas").get<uint64_t>()))
+                        fail(409, "Transaction changed during repair", "reorg");
+                }
+            }
+            sql(db, "DELETE FROM evm_history_gaps WHERE chain_id=? AND height=?", {id, height});
+            sql(db, "DELETE FROM evm_executions WHERE chain_id=? AND height=?", {id, height});
+            sql(db, "UPDATE evm_history_blocks SET tx_count=? WHERE chain_id=? AND height=?", {count, id, height});
+        }
+        else
+            sql(db,
+                "INSERT INTO evm_history_blocks(chain_id,height,hash,parent,tx_count,timestamp) VALUES(?,?,?,?,?,?)",
+                {id, height, block.at("hash"), block.at("parent"), count, block.at("timestamp")});
         publishTransactions(c, block);
         sql(db,
             R"SQL(
                 UPDATE evm_history_progress SET transactions=transactions+?,receipt_count=receipt_count+?,
                     revision=revision+? WHERE chain_id=?
             )SQL",
-            {failure.is_null() && c.traceAddresses.empty() ? count : 0,
+            {failure.is_null() && c.traceAddresses.empty() && !c.receiptsOnly ? count : 0,
              count - (replacing ? previous.at("tx_count").get<int64_t>() : 0),
              replacing,
              id});
@@ -815,13 +870,13 @@ void assertProfile(Context& c)
 
 J historyStatus(Context& c)
 {
-    assertProfile(c);
+    if (!c.receiptsOnly) assertProfile(c);
     return execution::read(c, "/index", J::object());
 }
 
 J history(Context& c, const std::string& method, const std::string& path, const J& body)
 {
-    assertProfile(c);
+    if (!c.receiptsOnly || (path != "/index" && path != "/execution")) assertProfile(c);
     check(body.is_object(), "Expected an object");
     if (method == "GET")
     {
