@@ -1,0 +1,266 @@
+#include "graph.hpp"
+#include "history.hpp"
+#include "private_sqlite.hpp"
+#include "tx.hpp"
+#include "tx_recovery.hpp"
+#include "unified.hpp"
+
+#include <charconv>
+#include <fstream>
+#include <regex>
+#include <sstream>
+
+namespace dcn::contracts
+{
+namespace fs = std::filesystem;
+namespace
+{
+std::string env(const char* name, const std::string& def = "")
+{
+    const auto* v = std::getenv(name);
+    return v ? v : def;
+}
+int configInt(const char* key, int def, int min = 0, int max = 2147483647)
+{
+    auto x = env(key, std::to_string(def));
+    int value = 0;
+    auto [p, ec] = std::from_chars(x.data(), x.data() + x.size(), value);
+    check(ec == std::errc {} && p == x.data() + x.size() && value >= min && value <= max, "Invalid setting");
+    return value;
+}
+void makeRoot(const fs::path& dir)
+{
+    if (fs::create_directories(dir)) fs::permissions(dir, fs::perms::owner_all);
+    check(!fs::is_symlink(dir) && fs::is_directory(dir), "Invalid state directory");
+}
+void selectProject(Settings& opts, unsigned port, const fs::path& dir)
+{
+    auto& c = opts.base;
+    const auto inventory = J::parse(env("DCN_PROJECTS"));
+    check(inventory.at("chain_id") == c.chainId && inventory.at("projects").is_array(), "Invalid inventory");
+    std::set<std::string> names, wallets, secrets;
+    std::set<unsigned> ports;
+    for (auto& raw : inventory.value("pt_senders", J::array()))
+    {
+        const auto w = address(raw);
+        check(wallets.insert(w).second, "Duplicate PT sender");
+        opts.pt.insert(w);
+    }
+    J entries = J::array();
+    for (auto& item : inventory.at("projects"))
+    {
+        const auto name = item.at("project").get<std::string>();
+        const auto p = item.at("port");
+        check(std::regex_match(name, std::regex("[A-Za-z0-9_-]{1,48}")) && names.insert(lower(name)).second &&
+                  p.is_number_integer() && p > 0 && p < 65536 && ports.insert(p.get<unsigned>()).second,
+              "Invalid project");
+        std::set<std::string> senders;
+        for (auto& raw : item.at("senders"))
+        {
+            auto w = address(raw);
+            check(wallets.insert(w).second, "Dedicated sender required");
+            senders.insert(w);
+        }
+        entries.push_back({{"project", name}, {"port", p}, {"senders", senders}});
+        for (auto& grant : item.at("access"))
+        {
+            auto key = grant.at("secret").get<std::string>();
+            check(std::regex_match(key, std::regex("DCN_KEY_[A-Z0-9_]+")) && secrets.insert(key).second,
+                  "Invalid secret reference");
+            if (name == c.project) opts.grants.push_back({{"key", env(key.c_str())}, {"scopes", grant.at("scopes")}});
+        }
+        if (name == c.project)
+        {
+            check(p == port, "Wrong project port");
+            c.allowlist = senders;
+        }
+    }
+    check(!c.relay || !c.allowlist.empty(), "An inventoried relay requires dedicated senders");
+    std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) { return a.at("project") < b.at("project"); });
+    J assignment = {{"projects", entries}, {"pt_senders", opts.pt}, {"chain_id", c.chainId}};
+    const auto file = dir / (".dcn-wallets-" + std::to_string(c.chainId) + ".json");
+    if (!opts.readOnly)
+    {
+        if (auto f = std::fopen(file.string().c_str(), "wx"))
+        {
+            auto s = assignment.dump() + "\n";
+            std::fwrite(s.data(), 1, s.size(), f);
+            std::fclose(f);
+        }
+    }
+    std::ifstream in(file);
+    check(!fs::is_symlink(file) && in && J::parse(in) == assignment, "Wallet assignment mismatch");
+}
+} // namespace
+Database openDB(const std::string& path, bool ro)
+{
+    sqlite3* ptr = nullptr;
+    int flags = ro ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+    int rc = sqlite3_open_v2(path.c_str(), &ptr, flags | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_FULLMUTEX, nullptr);
+    Database db(ptr, &sqlite3_close_v2);
+    check(rc == SQLITE_OK, "Unable to open database", 503);
+    if (!ro) fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    sql(ptr, "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+    return db;
+}
+Settings::Settings(uint64_t chain, unsigned port)
+{
+    auto& c = base;
+    c.chainId = configInt("DCN_CONTRACTS_CHAIN_ID", static_cast<int>(chain), 1);
+    check(static_cast<uint64_t>(c.chainId) == chain, "PT and contracts must use the same chain");
+    c.project = env("DCN_PROJECT", "local");
+    check(std::regex_match(c.project, std::regex("[A-Za-z0-9_-]{1,48}")), "Invalid project");
+    c.confirmations = configInt("DCN_CONTRACTS_CONFIRMATIONS", 0, 0, 10000);
+    c.startBlock = configInt("DCN_CONTRACTS_INDEX_FROM", 0);
+    c.parallelRpc = true;
+    readOnly = configInt("DCN_RECOVERY_READ_ONLY", 0, 0, 1);
+    mode = readOnly ? "off" : env("DCN_COMPILER", "off");
+    check(mode == "off" || mode == "container" || (mode == "local" && chain == 31337), "Invalid compiler");
+    interval = readOnly ? 0 : configInt("DCN_CONTRACTS_POLL_MS", 5000, 0, 3600000);
+    check(interval == 0 || interval >= 200, "Invalid index interval");
+    rpm = configInt("DCN_RPM", 300, 1);
+    units = configInt("DCN_UNITS", 3000, 1);
+    maxLag = configInt("DCN_MAX_LAG", 16);
+    c.relay = env("DCN_RELAY", chain == 31337 ? "enabled" : "off") == "enabled";
+    check(!readOnly || !c.relay, "Disable relay for recovery");
+    stopFile = env("DCN_RELAY_FILE");
+    const auto rpc = env("DCN_CONTRACTS_RPC"), ref = env("DCN_REFERENCE_RPC");
+    const bool inventory = !env("DCN_PROJECTS").empty();
+    check(chain == 31337 || (!ref.empty() && inventory && c.confirmations > 0 && !env("DCN_TRACE_PROFILE").empty()),
+          "Pinned profile, independent reference, inventory and confirmations required");
+    auto dir = fs::absolute(env("DCN_CONTRACTS_DIR", "data"));
+    dir = fs::weakly_canonical(dir.parent_path()) / dir.filename();
+    if (!readOnly) makeRoot(dir);
+    const J scopes = {"read", "compile", "simulate", "follow", "prepare", "send", "confirm", "admin"};
+    if (inventory)
+    {
+        selectProject(*this, port, dir);
+        dir /= c.project;
+        if (!readOnly) makeRoot(dir);
+    }
+    else
+    {
+        if (!env("DCN_ACCESS_JSON").empty())
+            grants = J::parse(env("DCN_ACCESS_JSON"));
+        else
+            grants.push_back({{"key", env("DCN_CONTRACTS_API_KEY")}, {"scopes", scopes}});
+        std::istringstream senders(env("DCN_EVM_SENDERS"));
+        for (std::string s; std::getline(senders, s, ',');)
+            c.allowlist.insert(address(s));
+    }
+    std::set<std::string> keys;
+    check(grants.is_array() && !grants.empty() && grants.size() <= 32, "Invalid grants");
+    for (auto& group : grants)
+    {
+        const auto k = group.at("key").get<std::string>();
+        check(k.size() >= 24 && k.size() <= 256 &&
+                  std::ranges::all_of(k, [](unsigned char ch) { return ch >= 33 && ch <= 126; }) &&
+                  keys.insert(k).second && group.at("scopes").is_array(),
+              "Invalid credential");
+        for (auto& scope : group.at("scopes"))
+            check(std::ranges::find(scopes, scope) != scopes.end(), "Invalid permission");
+    }
+    primary = makeProvider(rpc);
+    c.rpc = primary.call;
+    c.callCode = primary.callCode;
+    if (!ref.empty())
+    {
+        check(ref != rpc && ref + "/" != rpc && rpc + "/" != ref, "Distinct reference required");
+        control = makeProvider(ref);
+        c.reference = control.call;
+    }
+    if (interval)
+    {
+        indexPrimary = makeProvider(rpc);
+        if (c.reference) indexControl = makeProvider(ref);
+    }
+    if (!env("DCN_TRACE_PROFILE").empty()) profile = J::parse(env("DCN_TRACE_PROFILE"));
+    c.genesisHash = profile.is_null() ? header(c.rpc, 0).at("hash").get<std::string>() : lower(profile.at("genesis"));
+    verifyChain(c);
+    c.profileEnabled = probe(c, profile).at("analysis");
+    check(c.profileEnabled, "Execution profile could not be verified");
+    dbPath = (dir / "contracts.sqlite").string();
+    auto journal = fs::path(env("DCN_JOURNAL_DIR", (dir / "journal").string()));
+    journal = fs::weakly_canonical(journal.parent_path()) / journal.filename();
+    journalPath = (journal / (".dcn-" + c.project + "-" + std::to_string(chain) + ".sqlite")).string();
+    if (readOnly) return;
+    makeRoot(journal);
+    auto lease = [&](const std::string& p)
+    {
+        auto handle = openDB(p + ".writer.sqlite");
+        sql(handle.get(), "PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+        leases.push_back(std::move(handle));
+    };
+    lease(dbPath);
+    lease(journalPath);
+    if (!c.allowlist.empty() || !pt.empty())
+    {
+        const auto root = native::walletLeaseDirectory();
+        for (auto& list : {pt, c.allowlist})
+            for (auto& sender : list)
+                lease((root / (std::to_string(chain) + "-" + sender)).string());
+    }
+    if (!env("DCN_METADATA_DB").empty())
+    {
+        auto db = openDB(env("DCN_METADATA_DB"), true);
+        c.metadataDb = db.get();
+        check(!row(c.metadataDb, "SELECT 1 FROM metadata_scope WHERE project=? AND chain_id=?", {c.project, c.chainId})
+                   .is_null(),
+              "Wrong metadata project");
+        leases.push_back(std::move(db));
+    }
+}
+bool Settings::relayAllowed() const
+{
+    if (!base.relay || readOnly) return false;
+    if (stopFile.empty()) return true;
+    std::string value, extra;
+    std::ifstream f(stopFile);
+    return (f >> value) && value == "enabled" && !(f >> extra);
+}
+Connection::Connection(const Settings& s, bool startup) : ctx(s.base), db(openDB(s.dbPath, s.readOnly))
+{
+    ctx.db = db.get();
+    if (startup && !s.readOnly)
+    {
+        sql(ctx.db,
+            "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS evm_project(id INTEGER PRIMARY KEY "
+            "CHECK(id=1),project TEXT,chain INTEGER)");
+        sql(ctx.db, "INSERT OR IGNORE INTO evm_project VALUES(1,?,?)", {ctx.project, ctx.chainId});
+    }
+    if (startup)
+    {
+        auto owner = row(ctx.db, "SELECT * FROM evm_project");
+        check(owner.at("project") == ctx.project && owner.at("chain") == ctx.chainId, "Wrong project or chain");
+        if (s.readOnly)
+        {
+            auto cfg = row(ctx.db, "SELECT * FROM evm_history_config WHERE chain_id=?", {ctx.chainId});
+            check(cfg.at("genesis") == ctx.genesisHash &&
+                      row(ctx.db, "PRAGMA integrity_check").at("integrity_check") == "ok" &&
+                      row(ctx.db, "PRAGMA foreign_key_check").is_null(),
+                  "Invalid snapshot");
+        }
+        else
+        {
+            initTransactions(ctx);
+            initGraph(ctx);
+            initHistory(ctx);
+        }
+    }
+    if (s.readOnly)
+    {
+        ctx.relay = false;
+        sql(ctx.db, "PRAGMA query_only=ON");
+    }
+    else
+    {
+        attachRecovery(ctx, s.journalPath, startup);
+        if (startup && (!s.interval || (!ctx.relay && s.base.relay)))
+        {
+            const auto head = syncLedger(ctx);
+            syncGraph(ctx, head);
+            if (!ctx.relay && s.base.relay) reconcileRestore(ctx, s.pt, J::parse(env("DCN_RESTORE_ACK", "null")));
+        }
+    }
+}
+} // namespace dcn::contracts

@@ -1,0 +1,45 @@
+#pragma once
+#include "common.hpp"
+#include "contracts_rpc.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+namespace dcn::contracts
+{
+using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)>;
+struct Settings
+{
+    Context base;
+    Provider primary, control, indexPrimary, indexControl;
+    J grants = J::array(), profile = nullptr;
+    std::string mode, stopFile, dbPath, journalPath;
+    bool readOnly = false;
+    int interval = 5000, maxLag = 16, rpm = 300, units = 3000;
+    std::vector<Database> leases;
+    std::set<std::string> pt;
+    Settings(uint64_t chain, unsigned port);
+    bool relayAllowed() const;
+};
+Database openDB(const std::string& path, bool readOnly = false);
+struct Connection
+{
+    Context ctx;
+    Database db;
+    Connection(const Settings&, bool startup = false);
+};
+J probe(Context&, const J&);
+struct Stats
+{
+    std::mutex guard;
+    J totals;
+    int64_t lastProgress = 0, lastRevision = -1;
+    explicit Stats(const Settings&);
+    void track(const std::string&, int status, int cost, int64_t duration);
+    void startJob(const std::string&);
+    void job(const std::string&, bool);
+    J snapshot(const Settings&, Context&, int active);
+    J ready(const Settings&, Context&, int active);
+};
+} // namespace dcn::contracts

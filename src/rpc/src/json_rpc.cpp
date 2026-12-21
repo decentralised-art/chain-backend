@@ -222,6 +222,7 @@ namespace dcn::rpc
             co_return std::unexpected(body.error());
         }
 
+        if(_config.on_response) _config.on_response(method, body->size());
         const json response = json::parse(*body, nullptr, false);
         if(response.is_discarded() || !response.is_object())
         {

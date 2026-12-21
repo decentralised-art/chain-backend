@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { nativeServer } from './native-server.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -163,6 +164,11 @@ test(
       DCN_RELAY: 'disabled',
       DCN_RPM: '16',
     };
+    if(process.env.DCN_NATIVE_TEST_BINARY) {
+      env.DCN_COMPILER='off';
+      const native=await nativeServer(dir,primary.url,secret,{port,chainId,env});
+      child=native.proc;
+    } else {
     child = spawn(process.execPath, ['src/server.mjs'], {
       cwd: new URL('../', import.meta.url),
       env,
@@ -183,6 +189,7 @@ test(
     )
       await delay(25);
     assert.ok(stdout.includes('on port ' + port), stderr.slice(-500));
+    }
     async function request(route, body) {
       const r = await fetch(endpoint(port) + '/chain/contracts/' + route, {
         method: body ? 'POST' : 'GET',

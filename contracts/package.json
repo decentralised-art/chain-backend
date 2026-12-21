@@ -8,6 +8,8 @@
   },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "test:native": "DCN_NATIVE_TEST_BINARY=../build-agent/DecentralisedArtServer node --test --test-concurrency=1 test/api.test.mjs test/cli.test.mjs",
+    "bench:native": "node scripts/native-performance.mjs",
     "test:replay": "node scripts/replay.mjs 10000",
     "test:soak": "node scripts/soak.mjs",
     "storage": "node src/storage.mjs",

@@ -1,4 +1,6 @@
 #include "decentralised_art.hpp"
+#include "contracts.hpp"
+#include "common.hpp"
 #include "feed_projector.hpp"
 #include "feed_runtime.hpp"
 #include "registry_projector.hpp"
@@ -918,7 +920,26 @@ int main(int argc, char* argv[])
     }
     dcn::auth::AuthManager & auth_manager = *auth_manager_storage;
 
-    dcn::server::Server server(io_context, {asio::ip::tcp::v4(), asio::ip::port_type(cfg.port)});
+    const bool unified = dcn::contracts::enabled();
+    const auto bind_address = unified ? asio::ip::address_v4::loopback() : asio::ip::address_v4::any();
+    dcn::server::Server server(io_context, {bind_address, asio::ip::port_type(cfg.port)});
+    if(unified)
+    {
+        try
+        {
+            dcn::contracts::mount(server, cfg.events_chain_id, cfg.port);
+        }
+        catch(const dcn::contracts::Error & error)
+        {
+            spdlog::error("Contracts setup error [{}] {}", error.code, error.what());
+            return 1;
+        }
+        catch(const std::exception &)
+        {
+            spdlog::error("Contracts initialization failed. Check project, local database and RPC settings.");
+            return 1;
+        }
+    }
 
     server.setIdleInterval(5000ms);
     server.setMaxBodySize(cfg.max_request_body_size);

@@ -62,7 +62,12 @@ namespace dcn::http
         // LEVEL 500
         InternalServerError = 500,
         BadGateway = 502,
-        ServiceUnavailable = 503
+        ServiceUnavailable = 503,
+        MethodNotAllowed = 405,
+        UnsupportedMediaType = 415,
+        UnprocessableEntity = 422,
+        TooManyRequests = 429,
+        GatewayTimeout = 504,
     };
 }
 
@@ -93,6 +98,11 @@ struct std::formatter<dcn::http::Code> : std::formatter<std::string> {
         case dcn::http::Code::ServiceUnavailable:  return formatter<string>::format("503 Service Unavailable", ctx);
 
         // Unknown
+        case dcn::http::Code::MethodNotAllowed: return formatter<string>::format("405 Method Not Allowed", ctx);
+        case dcn::http::Code::UnsupportedMediaType: return formatter<string>::format("415 Unsupported Media Type", ctx);
+        case dcn::http::Code::UnprocessableEntity: return formatter<string>::format("422 Unprocessable Entity", ctx);
+        case dcn::http::Code::TooManyRequests: return formatter<string>::format("429 Too Many Requests", ctx);
+        case dcn::http::Code::GatewayTimeout: return formatter<string>::format("504 Gateway Timeout", ctx);
         case dcn::http::Code::Unknown:      return formatter<string>::format("Unknown", ctx);
     }
     return formatter<string>::format("Unknown", ctx);

@@ -19,6 +19,10 @@ namespace dcn::parse
         if (utils::equalsIgnoreCase(header_str, std::format("{}", http::Header::Expect)))return http::Header::Expect;
         if (utils::equalsIgnoreCase(header_str, std::format("{}", http::Header::Origin)))return http::Header::Origin;
 
+        if (utils::equalsIgnoreCase(header_str, "X-DCN-Contracts-Key")) return http::Header::ContractsKey;
+        if (utils::equalsIgnoreCase(header_str, "X-DCN-Project")) return http::Header::Project;
+        if (utils::equalsIgnoreCase(header_str, "X-Content-Type-Options")) return http::Header::NoSniff;
+        if (utils::equalsIgnoreCase(header_str, "Transfer-Encoding")) return http::Header::TransferEncoding;
         return http::Header::Unknown;
     }
 }

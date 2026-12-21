@@ -1,7 +1,8 @@
 import test from 'node:test';
+import { nativeServer } from './native-server.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
@@ -10,6 +11,7 @@ import { chainId, nodeHTTP } from './node.mjs';
 import { rpcFor, localURL, pinned } from '../src/rpc.mjs';
 import { serverFor } from '../src/server.mjs';
 
+const native = Boolean(process.env.DCN_NATIVE_TEST_BINARY);
 const key = hexlify(randomBytes(32));
 const version = '0.8.29';
 const source = `// SPDX-License-Identifier: MIT
@@ -43,6 +45,11 @@ async function fixture(t, config = {}) {
   let app, root;
   const restart = async () => {
     if (app) await app.close();
+    if (native) {
+      app = await nativeServer(dir, network.url, key, config);
+      root = app.root;
+      return;
+    }
     app = await serverFor({ chainId, rpc, key, dbPath: join(dir, 'local.sqlite'), interval: 0, ...config });
     root = await listen(app.server);
   };
@@ -109,6 +116,12 @@ test('loopback gateway keeps existing PT route, strips service key, rejects bad 
   const ptURL = await listen(pt);
   t.after(() => pt.close());
   const { request, root } = await fixture(t, { ptURL });
+  if (native) {
+    const normal = await fetch(root + '/version');
+    const alias = await fetch(root + '/chain/version');
+    assert.equal(normal.status, 200);
+    assert.deepEqual(await normal.json(), await alias.json());
+  } else {
   const old = await fetch(root + '/chain/execute?mode=1', {
     method: 'POST',
     headers: { Authorization: 'Bearer pt-test', 'X-DCN-Contracts-Key': key },
@@ -116,6 +129,7 @@ test('loopback gateway keeps existing PT route, strips service key, rejects bad 
   });
   assert.equal(old.status, 202);
   assert.deepEqual(await old.json(), { example: true });
+  }
   await request('/health', undefined, 401, { 'X-DCN-Contracts-Key': 'wrong' });
   assert.equal((await request('/health')).chain_id, chainId);
   await request('/compile', {}, 415, { 'Content-Type': 'text/plain' });
@@ -462,3 +476,61 @@ test('timer indexes third-party transactions without any manual indexing or conf
   }
   assert.equal((await request(path)).frames[0].to, to.toLowerCase());
 });
+
+if (native) {
+  test('C++ reopens a Node ledger and recovery journal without reserving a second nonce', async (t) => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dcn-resume-')));
+    const network = await nodeHTTP();
+    let app;
+    t.after(async () => {
+      await app?.close();
+      await network.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const from = Wallet.createRandom().address;
+    const rpc = rpcFor(network.url);
+    await rpc('hardhat_setBalance', [from, toQuantity(10n ** 20n)]);
+    const db = join(dir, 'db');
+    mkdirSync(db, { mode: 0o700 });
+    const opts = {
+      key, rpc, chainId, dbPath: join(db, 'contracts.sqlite'), journalDir: join(db, 'journal'), interval: 0,
+    };
+    const intent = {
+      kind: 'deploy', chain_id: chainId, name: 'Resume', from, bytecode: '0x60006000f3', abi: [],
+      idempotency_key: 'resume-existing-001',
+    };
+    app = await serverFor(opts);
+    const proposal = await app.svc.prepare(intent);
+    await app.close();
+    app = undefined;
+    app = await nativeServer(dir, network.url, key);
+    const prepare = async (tx) => {
+      const response = await fetch(app.root + '/chain/contracts/prepare', {
+        headers: { 'X-DCN-Contracts-Key': key, 'Content-Type': 'application/json' },
+        method: 'POST', body: JSON.stringify(tx),
+      });
+      const result = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(result).slice(0, 320));
+      return result;
+    };
+    assert.deepEqual(await prepare(intent), proposal);
+    const second = { ...intent, from: Wallet.createRandom().address, idempotency_key: 'resume-existing-002' };
+    await rpc('hardhat_setBalance', [second.from, toQuantity(10n ** 20n)]);
+    const nativeProposal = await prepare(second);
+    await app.close();
+    app = undefined;
+    app = await serverFor(opts);
+    assert.deepEqual(await app.svc.prepare(second), nativeProposal);
+  });
+
+  test('C++ and the reference compiler return the same four Solidity artifacts', async (t) => {
+    const { request } = await fixture(t);
+    const { compile } = await import('../src/compile.mjs');
+    for (const compiler of ['0.8.26', '0.8.28', '0.8.29', '0.8.30']) {
+      const input = { ...build, sources: { 'Store.sol': source.replace(version, compiler) }, compiler };
+      // Compare wire values. JSON does not retain the prototype of the source map.
+      const expected = JSON.parse(JSON.stringify(await compile(input)));
+      assert.deepEqual(await request('/compile', input), expected);
+    }
+  });
+}

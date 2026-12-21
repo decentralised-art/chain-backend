@@ -1,0 +1,588 @@
+#include "history.hpp"
+
+#include "tx.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <gtest/gtest.h>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace dcn::contracts
+{
+namespace
+{
+using std::string;
+const string sender = "0x" + string(40, 'a');
+const string contract = "0x" + string(40, 'b');
+const string other = "0x" + string(40, 'c');
+
+string hashOf(size_t n)
+{
+    auto digits = quantity(n).substr(2);
+    return "0x" + string(64 - digits.size(), '0') + digits;
+}
+
+J step(int pc, const string& op, J stack = J::array(), int depth = 1)
+{
+    return {{"pc", pc}, {"op", op}, {"stack", std::move(stack)}, {"depth", depth}};
+}
+
+J trace(J logs, bool failed = false)
+{
+    return {{"structLogs", std::move(logs)}, {"gas", 30000}, {"returnValue", ""}, {"failed", failed}};
+}
+
+J writeTrace()
+{
+    return trace({step(0, "PUSH1"), step(2, "PUSH0", {"2a"}), step(3, "SSTORE", {"2a", "0"}), step(4, "STOP")});
+}
+
+template<typename F>
+void rejects(const string& code, F action)
+{
+    try
+    {
+        action();
+        FAIL() << "Expected error " << code;
+    }
+    catch (const Error& e)
+    {
+        EXPECT_EQ(e.code, code) << e.what();
+    }
+}
+
+class ContractHistory : public ::testing::Test
+{
+protected:
+    Context c;
+    std::vector<J> blocks;
+    std::map<string, J> receipts, traces;
+    J simulated = writeTrace();
+    J balance = "0xffffffffffffffff", nonce = "0x0", code = "0x600100", output = "0x";
+    std::atomic_int blockReceipts = 0, singleReceipts = 0;
+    size_t height = 0, serial = 1;
+
+    void SetUp() override
+    {
+        ASSERT_EQ(sqlite3_open(":memory:", &c.db), SQLITE_OK);
+        c.profileEnabled = true;
+        append();
+        c.genesisHash = blocks[0].at("hash");
+        c.rpc = [this](const string& method, const J& params) { return respond(method, params); };
+        initTransactions(c);
+        initHistory(c);
+    }
+
+    void TearDown() override { ASSERT_EQ(sqlite3_close(c.db), SQLITE_OK); }
+
+    void append()
+    {
+        height = blocks.size();
+        auto parent = blocks.empty() ? J(hashOf(0)) : blocks.back().at("hash");
+        blocks.push_back({{"number", quantity(height)},
+                          {"hash", hashOf(serial++)},
+                          {"parentHash", parent},
+                          {"timestamp", quantity(1000 + height)},
+                          {"transactions", J::array()},
+                          {"baseFeePerGas", "0x7"}});
+    }
+
+    string submit(J result = writeTrace(), J to = contract, const string& data = "0xabcd1234", J created = nullptr)
+    {
+        auto& current = blocks.back();
+        auto& txs = current.at("transactions");
+        const auto id = hashOf(serial++);
+        J common = {{"from", sender},
+                    {"to", to},
+                    {"blockNumber", current.at("number")},
+                    {"transactionIndex", quantity(txs.size())},
+                    {"blockHash", current.at("hash")}};
+        J tx = common;
+        tx.update({{"hash", id}, {"input", data}, {"value", "0x1"}});
+        txs.push_back(std::move(tx));
+        common.update({{"transactionHash", id},
+                       {"status", result.at("failed") == true ? "0x0" : "0x1"},
+                       {"gasUsed", quantity(30000)},
+                       {"contractAddress", created}});
+        receipts.emplace(id, std::move(common));
+        traces.emplace(id, std::move(result));
+        return id;
+    }
+
+    J respond(const string& method, const J& params)
+    {
+        if (method == "eth_chainId") return quantity(c.chainId);
+        if (method == "eth_getBlockByNumber")
+        {
+            auto n = params[0] == "latest" ? height : number(params[0]);
+            if (n > height) return nullptr;
+            auto block = blocks.at(n);
+            if (params[1] == false)
+                for (auto& tx : block.at("transactions"))
+                    tx = J(tx.at("hash"));
+            return block;
+        }
+        if (method == "eth_getBlockTransactionCountByHash")
+        {
+            for (const auto& block : blocks)
+                if (block.at("hash") == params[0]) return quantity(block.at("transactions").size());
+            return nullptr;
+        }
+        if (method == "eth_getTransactionReceipt")
+        {
+            ++singleReceipts;
+            return receipts.at(params[0].get<string>());
+        }
+        if (method == "eth_getBlockReceipts")
+        {
+            ++blockReceipts;
+            J result = J::array();
+            for (const auto& tx : blocks.at(number(params[0])).at("transactions"))
+                result.push_back(receipts.at(tx.at("hash").get<string>()));
+            return result;
+        }
+        if (method == "debug_traceTransaction") return traces.at(params[0].get<string>());
+        if (method == "debug_traceCall") return simulated;
+        if (method == "eth_getCode") return code;
+        if (method == "eth_call") return output;
+        if (method == "eth_getBalance") return balance;
+        if (method == "eth_getTransactionCount") return nonce;
+        throw Error(502, method, "node_unavailable");
+    }
+
+    J advance(int limit = 16, bool force = false)
+    {
+        return history(c, "POST", "/index", {{"chain_id", c.chainId}, {"max_blocks", limit}, {"retry_heavy", force}});
+    }
+
+    J get(const string& path, J args = J::object())
+    {
+        args["chain_id"] = std::to_string(c.chainId);
+        return history(c, "GET", path, args);
+    }
+
+    J byHash(const string& id, bool receiptOnly = false)
+    {
+        return get("/execution", {{"tx_hash", id}, {"receipt_only", receiptOnly ? "true" : "false"}});
+    }
+
+    J simulate(J body)
+    {
+        body["chain_id"] = c.chainId;
+        return history(c, "POST", "/simulate", body);
+    }
+};
+
+TEST_F(ContractHistory, MissingTraceRetainsWholeReceiptSetAndLaterHistory)
+{
+    append();
+    auto first = submit(), second = submit();
+    traces[second] = nullptr;
+    append();
+    auto later = submit();
+    auto partial = advance();
+    EXPECT_EQ(partial.at("gap_count"), 1);
+    EXPECT_EQ(partial.at("verified_through").at("receipts"), 2);
+    EXPECT_EQ(partial.at("verified_through").at("frames"), 0);
+    EXPECT_EQ(partial.at("indexed_through"), 0);
+    EXPECT_EQ(partial.at("transactions"), 1);
+    EXPECT_EQ(partial.at("receipt_count"), 3);
+    EXPECT_EQ(partial.at("error"), "incomplete_evidence");
+    rejects("trace_pending", [&] { byHash(first); });
+    auto receipt = byHash(second, true);
+    EXPECT_FALSE(receipt.contains("return_data"));
+    EXPECT_EQ(receipt.at("trace_available"), false);
+    EXPECT_EQ(byHash(later).at("accesses")[0].at("value"), J(hashOf(42)));
+    auto path = "/observations/" + contract;
+    rejects("incomplete_range", [&] { get(path, {{"kind", "access"}, {"strict", "true"}}); });
+    auto known = get(path, {{"kind", "access"}, {"strict", "true"}, {"from_block", "2"}});
+    EXPECT_EQ(known.at("total"), 1);
+    EXPECT_EQ(known.at("items")[0].at("tx_hash"), J(later));
+    initHistory(c);
+    traces[second] = writeTrace();
+    auto repaired = advance();
+    EXPECT_EQ(repaired.at("complete"), true);
+    EXPECT_EQ(repaired.at("transactions"), 3);
+    EXPECT_EQ(repaired.at("receipt_count"), 3);
+    EXPECT_GT(repaired.at("revision"), partial.at("revision"));
+    EXPECT_EQ(get(path, {{"kind", "access"}}).at("total"), 3);
+    EXPECT_EQ(byHash(second).at("tx_index"), 1);
+}
+
+TEST_F(ContractHistory, ReceiptMismatchIsAGapAndDoesNotMaskLaterBlocks)
+{
+    append();
+    auto bad = submit();
+    auto receipt = receipts.at(bad);
+    receipts[bad]["transactionIndex"] = "0x1";
+    append();
+    auto good = submit();
+    auto incomplete = advance();
+    EXPECT_EQ(incomplete.at("verified_through").at("headers"), 2);
+    EXPECT_EQ(incomplete.at("verified_through").at("receipts"), 0);
+    EXPECT_EQ(incomplete.at("receipt_count"), 1);
+    EXPECT_EQ(incomplete.at("gaps")[0].at("receipts"), false);
+    rejects("not_indexed", [&] { byHash(bad, true); });
+    EXPECT_EQ(byHash(good).at("success"), true);
+    receipts[bad] = receipt;
+    EXPECT_EQ(advance().at("complete"), true);
+    EXPECT_EQ(byHash(bad).at("block_number"), 1);
+}
+
+TEST_F(ContractHistory, RetreatKeepsStoredSuffixAndConfirmedReorgRewindsOnce)
+{
+    append();
+    auto first = submit();
+    append();
+    auto orphan = submit();
+    append();
+    EXPECT_EQ(advance().at("complete"), true);
+    auto page = get("/observations/" + sender, {{"limit", "1"}});
+    EXPECT_EQ(page.at("total"), 2);
+    height = 1;
+    auto stale = advance();
+    EXPECT_EQ(stale.at("source_state"), "provider_behind");
+    EXPECT_EQ(stale.at("transactions"), 1);
+    EXPECT_EQ(byHash(first).at("stale"), true);
+    rejects("not_indexed", [&] { byHash(orphan); });
+    height = 3;
+    EXPECT_EQ(byHash(orphan).at("stale"), false);
+    blocks.resize(2);
+    append();
+    auto replacement = submit();
+    auto branch = get("/index");
+    EXPECT_EQ(branch.at("source_state"), "reorg_pending");
+    EXPECT_EQ(branch.at("indexed_through"), 1);
+    rejects("not_indexed", [&] { byHash(orphan); });
+    auto fresh = advance();
+    EXPECT_EQ(fresh.at("complete"), true);
+    EXPECT_GT(fresh.at("revision"), branch.at("revision"));
+    EXPECT_EQ(byHash(replacement).at("success"), true);
+    rejects("not_indexed", [&] { byHash(orphan); });
+    rejects("stale_cursor", [&] { get("/observations/" + sender, {{"cursor", page.at("next_cursor")}}); });
+}
+
+TEST_F(ContractHistory, PagesRemainPinnedAcrossAppendsAndRespectSelectorLifetime)
+{
+    const auto factory = trace({step(0, "PUSH0"),
+                                step(1, "PUSH0", {"0"}),
+                                step(2, "PUSH0", {"0", "0"}),
+                                step(3, "CREATE", {"0", "0", "0"}),
+                                step(4, "STOP", {other})});
+    append();
+    auto first = submit(factory);
+    append();
+    submit(writeTrace(), other, "0x12345678");
+    append();
+    auto second = submit(factory);
+    auto status = advance();
+    ASSERT_EQ(status.at("complete"), true) << status;
+    const auto page = get("/creations", {{"creator", contract}, {"limit", "1"}});
+    ASSERT_EQ(page.at("items").size(), 1u);
+    EXPECT_EQ(page.at("items")[0].at("tx_hash"), J(first));
+    EXPECT_EQ(page.at("items")[0].at("used"), true);
+    const auto obs = get("/observations/" + contract, {{"limit", "1"}});
+    append();
+    submit(factory);
+    EXPECT_EQ(advance().at("complete"), true);
+    const auto next = get("/creations", {{"creator", contract}, {"cursor", page.at("next_cursor")}});
+    ASSERT_EQ(next.at("items").size(), 1u);
+    EXPECT_EQ(next.at("items")[0].at("tx_hash"), J(second));
+    EXPECT_EQ(next.at("items")[0].at("used"), false);
+    EXPECT_EQ(next.at("truncated"), false);
+    EXPECT_EQ(get("/observations/" + contract, {{"cursor", obs.at("next_cursor")}}).at("total"), 2);
+    rejects("invalid_request", [&] { get("/creations", {{"creator", sender}, {"cursor", page.at("next_cursor")}}); });
+    auto uses = get("/creations", {{"selector", "0x12345678"}, {"selector_scope", "usage"}, {"strict", "true"}});
+    ASSERT_EQ(uses.at("items").size(), 1u);
+    EXPECT_EQ(uses.at("items")[0].at("matched_usage"), true);
+    EXPECT_EQ(uses.at("items")[0].at("selector"), "0xabcd1234");
+    EXPECT_EQ(get("/creations", {{"selector", "0x12345678"}, {"selector_scope", "creation"}}).at("items").size(), 0u);
+    EXPECT_EQ(get("/creations", {{"selector", "0xabcd1234"}, {"used", "false"}}).at("items").size(), 2u);
+    EXPECT_EQ(get("/observations/" + other, {{"direction", "in"}, {"offset", "2"}}).at("items").size(), 2u);
+}
+
+TEST_F(ContractHistory, ComparisonRequiresReplayAndChecksControlFlow)
+{
+    append();
+    const auto id = submit();
+    auto initial = advance();
+    ASSERT_EQ(initial.at("complete"), true);
+    c.reference = [this](const string& method, const J& args)
+    {
+        auto result = respond(method, args);
+        if (method == "debug_traceTransaction") result["structLogs"][1]["op"] = "CALLVALUE";
+        return result;
+    };
+    rejects("index_profile", [&] { get("/index"); });
+    initHistory(c);
+    EXPECT_EQ(get("/index").at("gap_count"), 1);
+    auto mismatch = advance();
+    EXPECT_EQ(mismatch.at("error"), "incomplete_evidence");
+    EXPECT_EQ(mismatch.at("evidence_source"), "compared");
+    EXPECT_EQ(byHash(id, true).at("trace_available"), false);
+    c.reference = c.rpc;
+    EXPECT_EQ(advance(1, true).at("complete"), true);
+    EXPECT_EQ(byHash(id).at("trace_available"), true);
+    c.reference = {};
+    initHistory(c);
+    EXPECT_EQ(get("/index").at("complete"), true);
+}
+TEST_F(ContractHistory, ExploratorySimulationDoesNotPublishAndChecksPinnedOutput)
+{
+    append();
+    ASSERT_EQ(advance().at("complete"), true);
+    const auto status = get("/index");
+    J request = {{"from", sender}, {"to", contract}, {"data", "0x01"}, {"value", "15"}};
+    const auto result = simulate(request);
+    EXPECT_EQ(result.at("mode"), "exploratory");
+    EXPECT_EQ(result.at("assumptions").at("value"), "15");
+    EXPECT_EQ(result.at("success"), true);
+    EXPECT_EQ(result.at("accesses")[0].at("value"), J(hashOf(42)));
+    EXPECT_EQ(result.at("accesses")[0].at("to"), J(contract));
+    EXPECT_EQ(result.at("return_data"), "0x");
+    output = "0xdead";
+    rejects("incomplete_evidence", [&] { simulate(request); });
+    simulated = trace({step(0, "PUSH0"), step(1, "PUSH0", {"0"}), step(2, "REVERT", {"0", "0"})}, true);
+    const auto reverted = simulate(request);
+    EXPECT_EQ(reverted.at("success"), false);
+    EXPECT_EQ(reverted.at("frames")[0].at("reverted"), true);
+    EXPECT_EQ(reverted.at("result"), J::array());
+    EXPECT_EQ(get("/index"), status);
+    simulated = writeTrace();
+    simulated["structLogs"].erase(1);
+    rejects("incomplete_evidence", [&] { simulate(request); });
+    simulated = trace(J::array());
+    rejects("incomplete_evidence", [&] { simulate(request); });
+}
+
+TEST_F(ContractHistory, PreparedSimulationBindsFeesBalanceNonceAndCreation)
+{
+    J t = {{"to", nullptr},
+           {"from", sender},
+           {"value", "9"},
+           {"data", "0x600100"},
+           {"nonce", 0},
+           {"gas_limit", "50000"},
+           {"max_fee_per_gas", "12"},
+           {"max_priority_fee_per_gas", "2"}};
+    const auto id = hashOf(990);
+    const J payload = {{"transaction", t}};
+    sql(c.db,
+        "INSERT INTO evm_intents(id,chain_id,expires_at,payload) VALUES(?,?,?,?)",
+        {id, c.chainId, 4102444800LL, payload.dump()});
+    const J request = {{"intent_id", id}};
+    nonce = "0x1";
+    rejects("nonce_context", [&] { simulate(request); });
+    nonce = "0x0";
+    balance = "0x10";
+    rejects("insufficient_funds", [&] { simulate(request); });
+    balance = "0x100000";
+    simulated = trace({step(0, "GASPRICE"), step(1, "BASEFEE", {"9"}), step(2, "STOP", {"9", "0"})});
+    rejects("incomplete_evidence", [&] { simulate(request); });
+    simulated["structLogs"][2]["stack"][1] = "7";
+    const auto result = simulate(request);
+    EXPECT_EQ(result.at("mode"), "prepared");
+    EXPECT_EQ(result.at("predicted_address"), J(createAddress(sender, 0)));
+    EXPECT_EQ(result.at("frames")[0].at("to"), result.at("predicted_address"));
+    EXPECT_EQ(result.at("to"), nullptr);
+    EXPECT_EQ(result.at("assumptions").at("max_total_cost"), "600009");
+    EXPECT_EQ(result.at("assumptions").at("effective_gas_price"), "9");
+    blocks[0]["baseFeePerGas"] = "0xd";
+    rejects("fee_context", [&] { simulate(request); });
+    sql(c.db, "UPDATE evm_intents SET expires_at=1");
+    rejects("expired", [&] { simulate(request); });
+}
+
+TEST_F(ContractHistory, HeavyRetryBudgetIsScopedAndRateLimited)
+{
+    append();
+    auto id = submit();
+    append();
+    auto later = submit();
+    bool blocked = true;
+    std::vector<int> budgets;
+    c.rpc = [&](const string& method, const J& params)
+    {
+        if (method == "debug_traceTransaction" && params[0] == J(id))
+        {
+            budgets.push_back(traceBudgetMiB);
+            if (blocked) fail(502, "Response too large", "too_large");
+        }
+        return respond(method, params);
+    };
+    const auto partial = advance();
+    EXPECT_EQ(partial.at("gaps")[0].at("category"), "limit");
+    EXPECT_EQ(byHash(id, true).at("trace_available"), false);
+    EXPECT_EQ(byHash(later).at("trace_available"), true);
+    EXPECT_EQ(advance().at("gaps")[0].at("attempts"), 2);
+    EXPECT_EQ(traceBudgetMiB, 32);
+    blocked = false;
+    EXPECT_EQ(advance().at("gap_count"), 1);
+    EXPECT_EQ(advance(1, true).at("complete"), true);
+    EXPECT_EQ(traceBudgetMiB, 32);
+    EXPECT_EQ(budgets, (std::vector<int> {32, 64, 64}));
+}
+
+TEST_F(ContractHistory, BulkReceiptsAndBoundedParallelTracesPreserveOrder)
+{
+    append();
+    std::vector<string> hashes;
+    for (int i = 0; i < 9; ++i)
+        hashes.push_back(submit());
+    c.parallelRpc = true;
+    std::atomic_int peak = 0, active = 0;
+    std::atomic_bool wrongBudget = false;
+    c.rpc = [&](const string& method, const J& args)
+    {
+        if (method == "debug_traceTransaction")
+        {
+            const auto running = ++active;
+            int previous = peak;
+            while (previous < running && !peak.compare_exchange_weak(previous, running))
+            {
+            }
+            if (traceBudgetMiB != 8 && args[0] != J(hashes.back())) wrongBudget = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            --active;
+        }
+        return respond(method, args);
+    };
+    const auto status = advance();
+    EXPECT_EQ(status.at("complete"), true);
+    EXPECT_EQ(blockReceipts.load(), 1);
+    EXPECT_EQ(singleReceipts.load(), 0);
+    EXPECT_FALSE(wrongBudget);
+    EXPECT_EQ(active.load(), 0);
+    EXPECT_GE(peak.load(), 1);
+    EXPECT_LE(peak.load(), 4);
+    const auto items = get("/observations/" + sender).at("items");
+    ASSERT_EQ(items.size(), hashes.size());
+    for (size_t i = 0; i < hashes.size(); ++i)
+        EXPECT_EQ(items[i].at("tx_hash"), J(hashes[i]));
+}
+
+TEST_F(ContractHistory, InvalidFlagsRangesAndProfileAreRejected)
+{
+    advance();
+    rejects("invalid_request", [&] { get("/observations/" + sender, {{"limit", "01"}}); });
+    rejects("invalid_request", [&] { get("/observations/" + sender, {{"strict", "yes"}}); });
+    rejects("invalid_request", [&] { get("/observations/" + sender, {{"from_block", "2"}, {"to_block", "1"}}); });
+    rejects("invalid_request", [&] { get("/creations", {{"selector_scope", "creation"}}); });
+    rejects("invalid_request", [&] { get("/creations", {{"used", "1"}}); });
+    rejects("invalid_request", [&] { get("/creations", {{"cursor", "-invalid-"}}); });
+    rejects("invalid_request", [&] { advance(129); });
+    c.startBlock = 1;
+    rejects("index_identity", [&] { get("/index"); });
+    c.profileEnabled = false;
+    rejects("unsupported_chain", [&] { advance(); });
+}
+
+TEST(ContractTrace, HandlesDelegationPendingCallsAndAncestorRollback)
+{
+    const J tx = {{"from", sender}, {"to", contract}};
+    auto result = decodeTrace(trace({step(0, "DELEGATECALL", {other, "ffff"}),
+                                     step(0, "TSTORE", {"123", "1"}, 2),
+                                     step(1, "STATICCALL", {"1", "ffff"}, 2),
+                                     step(2, "STOP", {"1"}, 2),
+                                     step(1, "REVERT", {"0", "1"})},
+                                    true),
+                              tx);
+    const auto& frames = result.at("frames");
+    ASSERT_EQ(frames.size(), 3u);
+    EXPECT_EQ(frames[1].at("to"), J(other));
+    EXPECT_EQ(frames[1].at("context"), J(contract));
+    EXPECT_EQ(frames[2].at("from"), J(contract));
+    EXPECT_EQ(frames[2].at("entered"), false);
+    EXPECT_EQ(frames[2].at("path"), J::array({0, 0}));
+    EXPECT_EQ(frames[2].at("success"), true);
+    EXPECT_EQ(frames[2].at("reverted"), true);
+    EXPECT_EQ(result.at("accesses")[0].at("to"), J(contract));
+    EXPECT_EQ(result.at("accesses")[0].at("value"), J(hashOf(0x123)));
+    EXPECT_EQ(result.at("accesses")[0].at("reverted"), true);
+}
+
+TEST(ContractTrace, FailedCreationUnknownContextAndTruncatedContinuations)
+{
+    const J tx = {{"from", sender}, {"to", contract}};
+    const auto create = step(0, "CREATE2", {"1", "1", "0", "0"});
+    const auto store = step(0, "SSTORE", {"1", "4"}, 2);
+    const auto revert = step(1, "REVERT", {"0", "0"}, 2);
+    const auto stop = step(1, "STOP", {"0"});
+    const auto decoded = decodeTrace(trace({create, store, revert, stop}), tx);
+    EXPECT_EQ(decoded.at("frames")[1].at("to"), nullptr);
+    EXPECT_EQ(decoded.at("accesses")[0].at("from"), nullptr);
+    EXPECT_EQ(decoded.at("accesses")[0].at("reverted"), true);
+    rejects("invalid_trace", [&] { decodeTrace(trace({create, store, stop}), tx); });
+    rejects("invalid_trace", [&] { decodeTrace(trace({create, store, revert, step(2, "STOP", {"0"})}), tx); });
+    rejects("invalid_trace", [&] { decodeTrace(trace({step(0, "SSTORE", {"0"}), stop}), tx); });
+    rejects("invalid_trace", [&] { decodeTrace(trace({step(0, "CALL", {other, "1"}), step(1, "STOP", {"2"})}), tx); });
+    rejects("invalid_trace", [&] { decodeTrace(trace({step(0, "SLOAD", {"0"})}, true), tx); });
+}
+
+TEST_F(ContractHistory, BatchesAdjacentHeadersAndRejectsChangedEndpoint)
+{
+    c.parallelRpc = true;
+    for (int i = 1; i <= 8; ++i)
+    {
+        append();
+        submit();
+    }
+    int checks = 0;
+    c.rpc = [&](const string& method, const J& params)
+    {
+        auto result = respond(method, params);
+        if (method == "eth_getBlockByNumber" && params[0] != "latest" && params[1] == false) ++checks;
+        return result;
+    };
+    EXPECT_EQ(advance().at("complete"), true);
+    EXPECT_EQ(checks, 2);
+    append();
+    const auto good = submit();
+    append();
+    const auto disputed = submit();
+    c.rpc = [&](const string& method, const J& params)
+    {
+        auto result = respond(method, params);
+        if (method == "eth_getBlockByNumber" && params[0] == "0xa" && params[1] == false) result["hash"] = hashOf(911);
+        return result;
+    };
+    const auto fork = advance();
+    EXPECT_EQ(fork.at("failed_block"), 10);
+    EXPECT_EQ(fork.at("error"), "reorg");
+    EXPECT_EQ(fork.at("indexed_through"), 9);
+    EXPECT_EQ(byHash(good).at("success"), true);
+    rejects("not_indexed", [&] { byHash(disputed); });
+}
+
+TEST_F(ContractHistory, UnsupportedBulkReceiptsAreProbedOncePerAdvance)
+{
+    c.parallelRpc = true;
+    for (int i = 0; i < 4; ++i)
+    {
+        append();
+        for (int j = 0; j < 4; ++j)
+            submit();
+    }
+    int probes = 0;
+    c.rpc = [&](const string& method, const J& args)
+    {
+        if (method == "eth_getBlockReceipts")
+        {
+            ++probes;
+            throw Error(422, "Method unavailable", "rpc_rejected", -32601);
+        }
+        return respond(method, args);
+    };
+    EXPECT_EQ(advance(4).at("transactions"), 12);
+    EXPECT_EQ(probes, 1);
+    EXPECT_EQ(singleReceipts.load(), 12);
+    c.rpc = [this](const string& method, const J& args) { return respond(method, args); };
+    EXPECT_EQ(advance().at("complete"), true);
+    EXPECT_EQ(blockReceipts.load(), 1);
+    EXPECT_EQ(singleReceipts.load(), 12);
+}
+} // namespace
+} // namespace dcn::contracts

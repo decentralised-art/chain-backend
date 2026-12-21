@@ -124,6 +124,9 @@ endfunction()
 
 add_executable("${UNIT_TEST_TARGET}"    
     "src/tests.cpp"
+    "src/contracts/graph_tests.cpp"
+    "src/contracts/history.cpp"
+    "src/contracts/tx_tests.cpp"
 
     # --- pt module test files ---
     "src/pt/transformation.cpp"

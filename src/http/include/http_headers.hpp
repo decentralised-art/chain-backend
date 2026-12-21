@@ -40,7 +40,12 @@ namespace dcn::http
         Date,
         Expect,
 
-        Origin
+        Origin,
+        ContractsKey,
+        Project,
+        NoSniff,
+        TransferEncoding,
+        RequestId
     };
 
     /**
@@ -92,6 +97,11 @@ struct std::formatter<dcn::http::Header> : std::formatter<std::string> {
         // O
         case dcn::http::Header::Origin: return formatter<string>::format("Origin", ctx);
 
+        case dcn::http::Header::RequestId: return formatter<string>::format("X-Request-Id", ctx);
+        case dcn::http::Header::ContractsKey: return formatter<string>::format("X-DCN-Contracts-Key", ctx);
+        case dcn::http::Header::Project: return formatter<string>::format("X-DCN-Project", ctx);
+        case dcn::http::Header::NoSniff: return formatter<string>::format("X-Content-Type-Options", ctx);
+        case dcn::http::Header::TransferEncoding: return formatter<string>::format("Transfer-Encoding", ctx);
         // Unknown
         case dcn::http::Header::Unknown:    return formatter<string>::format("Unknown", ctx);
     }

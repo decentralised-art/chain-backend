@@ -1,0 +1,276 @@
+#include "graph.hpp"
+#include "history_internal.hpp"
+#include "tx.hpp"
+#include "unified.hpp"
+
+#include <chrono>
+namespace dcn::contracts
+{
+namespace
+{
+int64_t nowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+} // namespace
+J probe(Context& c, const J& profile)
+{
+    if (profile.is_null()) return {{"analysis", c.chainId == 31337}};
+    check(profile.at("format") == "structLogs-v1" && lower(profile.at("genesis")) == c.genesisHash, "Wrong profile");
+    const auto h = profile.at("block");
+    check(h.is_number_integer() && h >= 0 && h <= tip(c).at("number"), "Invalid probe height");
+    auto block = header(c.rpc, h);
+    block["parent"] = block.at("parentHash");
+    check(block.at("hash") == lower(profile.at("block_hash")), "Probe block changed");
+    const auto to = address(profile.at("to")), hash = lower(profile.at("tx_hash"));
+    check(execution::hexData(hash, 32) && execution::hexData(profile.at("data")), "Invalid profile transaction");
+    J call = {{"to", to}, {"data", profile.at("data")}, {"gas", quantity(3000000)}};
+    check(pinned(c.rpc, "eth_getCode", {to}, block) != "0x", "Probe code missing");
+    const auto output = pinned(c.rpc, "eth_call", J::array({call}), block);
+    check(output == profile.at("output"), "Unexpected historical call result");
+    auto tx = call;
+    tx["success"] = true;
+    bool tracedCall = false, tracedTx = false;
+    try
+    {
+        auto result = execution::traceEvidence(c, block, tx, false, call);
+        tracedCall = result.at("steps") > 0 && result.at("success") == true && result.at("raw") == output;
+    }
+    catch (const Error&)
+    {
+    }
+    try
+    {
+        auto r = c.rpc("eth_getTransactionReceipt", {hash});
+        check(r.at("blockHash") == block.at("hash") && r.at("transactionHash") == hash && number(r.at("status")) == 1,
+              "Probe receipt mismatch");
+        tx = {{"txHash", hash},
+              {"from", lower(r.at("from"))},
+              {"to", r.at("to")},
+              {"contractAddress", r.at("contractAddress")},
+              {"txIndex", number(r.at("transactionIndex"))},
+              {"success", true},
+              {"gas", number(r.at("gasUsed"))}};
+        auto result = execution::traceEvidence(c, block, tx, false);
+        tracedTx = result.at("steps") > 0 && result.at("gas") == tx.at("gas");
+    }
+    catch (const Error&)
+    {
+    }
+    check(header(c.rpc, h).at("hash") == block.at("hash"), "Historical probe block changed");
+    return {{"analysis", tracedCall && tracedTx},
+            {"historical_call", true},
+            {"trace_call", tracedCall},
+            {"trace_transaction", tracedTx}};
+}
+Stats::Stats(const Settings& s)
+    : totals({{"project", s.base.project},
+              {"started_at", nowMs()},
+              {"requests", 0},
+              {"errors", 0},
+              {"units", 0},
+              {"operations", J::object()},
+              {"jobs", J::object()},
+              {"status", J::object()}})
+{
+}
+void Stats::track(const std::string& op, int status, int cost, int64_t ms)
+{
+    std::lock_guard g(guard);
+    auto& count = totals["operations"][op];
+    if (count.is_null()) count = J::object();
+    auto add = [](J& v, const std::string& k, int64_t n) { v[k] = v.value(k, int64_t {}) + n; };
+    add(totals, "requests", 1);
+    add(totals, "errors", status >= 400);
+    add(totals, "units", cost);
+    add(totals["status"], std::to_string(status), 1);
+    add(count, "calls", 1);
+    add(count, "errors", status >= 400);
+    add(count, "ms", ms);
+    count["max_ms"] = std::max(ms, count.value("max_ms", int64_t {}));
+    if (!count.contains("latency_ms")) count["latency_ms"] = J::object();
+    add(count["latency_ms"],
+        ms <= 50     ? "le_50"
+        : ms <= 250  ? "le_250"
+        : ms <= 1000 ? "le_1000"
+        : ms <= 5000 ? "le_5000"
+                     : "gt_5000",
+        1);
+}
+void Stats::startJob(const std::string& name)
+{
+    std::lock_guard g(guard);
+    totals["jobs"][name]["running_since"] = nowMs();
+}
+void Stats::job(const std::string& name, bool success)
+{
+    std::lock_guard g(guard);
+    auto& j = totals["jobs"][name];
+    if (j.is_null()) j = J::object();
+    j.erase("running_since");
+    j[success ? "last_success" : "last_error"] = nowMs();
+    j["calls"] = j.value("calls", 0) + 1;
+    j["errors"] = j.value("errors", 0) + !success;
+}
+J Stats::snapshot(const Settings& s, Context& c, int active)
+{
+    auto state = row(c.db,
+                     "SELECT revision,(SELECT min(height) FROM evm_history_gaps WHERE chain_id=?) first_gap FROM "
+                     "evm_history_progress WHERE chain_id=?",
+                     {c.chainId, c.chainId});
+    J pending = row(c.db, "SELECT count(*) n FROM evm_recovery WHERE chain_id=?", {c.chainId}).at("n");
+    int64_t revision = state.is_null() ? 0 : state.at("revision").get<int64_t>();
+    J result;
+    {
+        std::lock_guard g(guard);
+        result = totals;
+        if (lastRevision != revision)
+        {
+            lastProgress = nowMs();
+            lastRevision = revision;
+        }
+        const int64_t sec = (nowMs() - lastProgress) / 1000;
+        J gap = state.is_null() ? J(nullptr) : state.at("first_gap");
+        result["queue"] = {{"active", active},
+                           {"oldest_gap", gap},
+                           {"ledger_pending", pending},
+                           {"index_unchanged_seconds", sec},
+                           {"stalled", sec > 300 && !gap.is_null()}};
+    }
+    for (const std::string name : {"ledger", "graph", "history"})
+    {
+        const auto& jobs = result.at("jobs");
+        result["queue"][name + "_running"] = jobs.contains(name) && jobs.at(name).contains("running_since");
+    }
+    result["rpc"] = s.primary.snapshot();
+    if (s.control.snapshot)
+    {
+        auto other = s.control.snapshot();
+        for (auto& [key, v] : other.items())
+            result["rpc"]["control:" + key] = v;
+    }
+    auto sum = [](const J& values)
+    {
+        J out = J::object();
+        for (auto key : {"calls", "bytes", "ms", "errors"})
+        {
+            uint64_t n = 0;
+            for (auto& v : values)
+                n += v.value(key, uint64_t {});
+            out[key] = n;
+        }
+        return out;
+    };
+    auto primary = s.indexPrimary.snapshot ? sum(s.indexPrimary.snapshot()) : sum(J::object());
+    auto control = s.indexControl.snapshot ? sum(s.indexControl.snapshot()) : sum(J::object());
+    auto worker = sum(J::array({primary, control}));
+    result["rpc_total"] = sum(J::array({sum(result.at("rpc")), worker}));
+    worker["primary"] = primary;
+    worker["control"] = control;
+    result["index_worker"] = worker;
+    auto free = std::filesystem::space(s.dbPath).available;
+    std::error_code ec;
+    auto wal = std::filesystem::file_size(s.dbPath + "-wal", ec);
+    result["disk"] = {{"free_bytes", free}, {"db_bytes", std::filesystem::file_size(s.dbPath) + (ec ? 0 : wal)}};
+    return result;
+}
+J Stats::ready(const Settings& s, Context& c, int active)
+{
+    J r = {{"ready", false},
+           {"chain_id", c.chainId},
+           {"version", "0.4.0"},
+           {"project", c.project},
+           {"profile", s.profile.is_null() ? J("hardhat-31337") : s.profile.at("format")},
+           {"control_node", bool(c.reference)},
+           {"confirmations", c.confirmations},
+           {"limits",
+            {{"trace_steps", 100000},
+             {"heavy_trace_steps", 250000},
+             {"heavy_trace_bytes", 64 << 20},
+             {"trace_bytes", 32 << 20},
+             {"index_batch", 128},
+             {"graph_page", 500},
+             {"max_lag", s.maxLag}}},
+           {"capabilities", {{"read", false}, {"compile", s.mode != "off"}, {"relay", false}, {"analysis", false}}}};
+    try
+    {
+        verifyChain(c);
+        int64_t head = tip(c).at("number");
+        r["tip"] = head;
+        auto& features = r["capabilities"];
+        features["read"] = true;
+        features["relay"] = c.relay;
+        auto probes = probe(c, s.profile);
+        features["analysis"] = probes.at("analysis");
+        probes.erase("analysis");
+        r["probes"] = s.profile.is_null() ? J(nullptr) : probes;
+        auto idx = historyStatus(c), watch = graphStatus(c);
+        r["index"] = idx;
+        r["watch"] = watch;
+        auto n = idx.at("indexed_through");
+        int64_t lag = n.is_null() ? head + 1 : std::max<int64_t>(0, head - n.get<int64_t>());
+        r["lag"] = lag;
+        auto metrics = snapshot(s, c, active);
+        auto& alerts = r["alerts"] = J::array();
+        if (features.at("analysis") == false)
+        {
+            alerts.push_back("trace_unavailable");
+            r["reason"] = "trace_unavailable";
+        }
+        if (s.readOnly || !row(c.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null())
+            alerts.push_back("recovery_blocked");
+        try
+        {
+            r["catalogue_anchor"] = assertCatalogue(c);
+        }
+        catch (...)
+        {
+            alerts.push_back("catalogue_stale");
+        }
+        if (watch.contains("anchor") && !watch.at("anchor").is_null())
+        {
+            auto& a = watch.at("anchor");
+            if (a.at("number") > head || header(c.rpc, a.at("number")).at("hash") != a.at("hash"))
+                alerts.push_back("graph_stale");
+        }
+        auto& queue = r["queue"] = metrics.at("queue");
+        if (lag && queue.at("index_unchanged_seconds") > 300) queue["stalled"] = true;
+        if (queue.at("stalled") == true) alerts.push_back("history_stalled");
+        if (!idx.at("failed_block").is_null() || idx.at("gap_count") > 0 || idx.at("stale") == true)
+            alerts.push_back("history_incomplete");
+        if (lag > s.maxLag) alerts.push_back("history_lag");
+        if (watch.value("failed", 0) > 0) alerts.push_back("watch_failed");
+        auto oldest = row(c.db,
+                          "SELECT min(coalesce(cursor,start_block-1)) height FROM evm_dependency_watches w WHERE "
+                          "chain_id=? AND NOT EXISTS (SELECT 1 FROM evm_disabled_roles d WHERE d.chain_id=w.chain_id "
+                          "AND d.owner=w.owner AND d.role=w.role)",
+                          {c.chainId})
+                          .at("height");
+        r["watch_lag"] = oldest.is_null() ? 0 : std::max<int64_t>(0, head - oldest.get<int64_t>());
+        if (r["watch_lag"] > s.maxLag) alerts.push_back("watch_lag");
+        if (watch.value("tracked", 0) > 0 && watch.at("tip") > head) alerts.push_back("provider_behind");
+        auto unknown =
+            row(c.db,
+                "SELECT count(*) n,coalesce(max(unixepoch()-coalesce(a.started_at,o.updated_at)),0) age FROM "
+                "evm_outcomes o LEFT JOIN evm_attempts a ON a.id=o.id AND a.ordinal=1 WHERE o.state='unknown'");
+        r["unknown_submissions"] = unknown.at("n");
+        r["oldest_unknown_seconds"] = unknown.at("age");
+        if (unknown.at("age") > 300) alerts.push_back("unknown_submission");
+        for (auto& [name, j] : metrics.at("jobs").items())
+            if (j.value("last_error", int64_t {}) > j.value("last_success", int64_t {}))
+                alerts.push_back(name + "_error");
+        if (metrics["disk"]["free_bytes"] < 64 * 1024 * 1024) alerts.push_back("disk_low");
+        r["ready"] = alerts.empty();
+    }
+    catch (const Error& e)
+    {
+        r["reason"] = e.code;
+    }
+    catch (...)
+    {
+        r["reason"] = "upstream_or_storage_unavailable";
+    }
+    return r;
+}
+} // namespace dcn::contracts
