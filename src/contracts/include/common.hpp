@@ -15,6 +15,7 @@ struct Error : std::runtime_error
     int status;
     std::string code;
     int rpcCode;
+    bool retryProvider = false;
     Error(int s, const std::string& msg, std::string k = "invalid_request", int r = 0)
         : std::runtime_error(msg), status(s), code(std::move(k)), rpcCode(r)
     {

@@ -125,6 +125,7 @@ endfunction()
 add_executable("${UNIT_TEST_TARGET}"    
     "src/tests.cpp"
     "src/contracts/event_sync.cpp"
+    "src/contracts/event_admission.cpp"
     "src/contracts/event_pages.cpp"
     "src/contracts/graph_tests.cpp"
     "src/contracts/history.cpp"

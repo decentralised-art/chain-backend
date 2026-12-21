@@ -14,6 +14,7 @@ EventService::EventService(const Settings& s, Stats& metrics)
     , stats(metrics)
     , db(openDB(s.eventPath, s.readOnly))
     , source(s.base)
+    , providers(source, s.eventStandbys, std::chrono::milliseconds(s.eventCooldownMs))
     , state({{"phase", s.readOnly ? "snapshot" : "pending"},
              {"poll_ms", s.eventInterval},
              {"batch_blocks", s.eventBatch},
@@ -35,7 +36,7 @@ EventService::EventService(const Settings& s, Stats& metrics)
         {
             check(!s.readOnly, "Event state is missing in snapshot");
             source.startBlock = s.eventRetention
-                                    ? std::max<int64_t>(0, header(source.rpc, "latest").at("number").get<int64_t>()
+                                    ? std::max<int64_t>(0, providers.recent(source)
                                                                - s.eventRetention + 1)
                                     : 0;
         }
@@ -71,6 +72,10 @@ void EventService::report(const std::string& code, bool more)
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::system_clock::now().time_since_epoch()).count();
     stats.job("events", success);
+    {
+        std::lock_guard lock(stats.guard);
+        stats.totals["jobs"]["events"]["providers"] = providers.snapshot();
+    }
     std::lock_guard g(health);
     state[success ? "last_success_ms" : "last_failure_ms"] = now;
     state["failure_code"] = success ? J(nullptr) : J(code);
@@ -84,7 +89,7 @@ J EventService::step(int64_t blocks)
     stats.startJob("events");
     try
     {
-        J result = syncEventIndex(source, blocks, settings.eventRetention);
+        J result = providers.sync(source, blocks, settings.eventRetention);
         report({}, result.at("more").get<bool>());
         return result;
     }

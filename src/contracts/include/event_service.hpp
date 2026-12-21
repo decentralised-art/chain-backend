@@ -1,6 +1,7 @@
 #pragma once
 
 #include "unified.hpp"
+#include "event_rpc.hpp"
 
 #include <condition_variable>
 #include <thread>
@@ -14,6 +15,7 @@ class EventService final
     Stats& stats;
     Database db;
     Context source;
+    EventRpcPool providers;
     std::mutex writer, health;
     std::condition_variable_any wake;
     J state;

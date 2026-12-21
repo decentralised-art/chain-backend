@@ -1,3 +1,4 @@
+#include "event_rpc.hpp"
 #include "graph.hpp"
 #include "history.hpp"
 #include "private_sqlite.hpp"
@@ -190,6 +191,12 @@ Settings::Settings(uint64_t chain, unsigned port)
         const auto first = env("DCN_CONTRACTS_EVENT_FROM", env("DCN_CONTRACTS_INDEX_FROM", "recent"));
         eventStart = first == "recent" ? -1 : configInt("DCN_CONTRACTS_EVENT_FROM", static_cast<int>(c.startBlock));
         eventBatch = configInt("DCN_CONTRACTS_EVENT_BATCH", 8, 1, 128);
+        if (!readOnly)
+        {
+            eventCooldownMs = configInt("DCN_CONTRACTS_EVENT_COOLDOWN_MS", 30000, 200, 300000);
+            eventStandbys = eventSpares(rpc, ref, J::parse(env("DCN_CONTRACTS_EVENT_FALLBACK_RPCS", "[]"),
+                                                        nullptr, false));
+        }
     }
     auto journal = fs::path(env("DCN_JOURNAL_DIR", (dir / "journal").string()));
     journal = fs::weakly_canonical(journal.parent_path()) / journal.filename();

@@ -43,19 +43,21 @@ function compileEmitters() {
 
 // Only requests made by the C++ application cross this boundary. Test transactions go
 // directly to the private in-memory chain, so RPC counts exclude the test harness.
-async function localChain() {
-  const rpc = await nodeFixture();
-  const stats = { offline: false, failures: 0, filters: [], traces: 0 };
+async function localChain(rpc) {
+  rpc ??= await nodeFixture();
+  const stats = { offline: false, failures: 0, requests: 0, filters: [], headers: [], traces: 0 };
   const server = createServer(async (req, res) => {
     const reply = { jsonrpc: '2.0', id: null };
     try {
       const body = JSON.parse(await boundedBody(req, 4 * 1024 * 1024, 413));
       reply.id = body.id;
+      ++stats.requests;
       if (stats.offline) {
         ++stats.failures;
         throw Error('Fixture RPC unavailable');
       }
       if (body.method === 'eth_getLogs') stats.filters.push(body.params[0]);
+      if (body.method === 'eth_getBlockByNumber') stats.headers.push(body.params[0]);
       if (body.method.startsWith('debug_trace')) ++stats.traces;
       // Exercise the configured confirmation depth on providers without a finalized tag.
       if (body.method === 'eth_getBlockByNumber' && body.params[0] === 'finalized')
@@ -81,6 +83,39 @@ async function until(get, valid, label) {
     await sleep(100);
   } while (Date.now() < deadline);
   assert.fail(label + ' timed out: ' + JSON.stringify(result).slice(0, 600));
+}
+
+function eventClient(getRoot) {
+  async function request(path, { body, token = read, expected = 200 } = {}) {
+    const req = {
+      headers: { ...(token ? { 'X-DCN-Contracts-Key': token } : {}), 'content-type': 'application/json' },
+      ...(body && { method: 'POST', body: JSON.stringify(body) }),
+      redirect: 'error',
+    };
+    const response = await fetch(getRoot() + path, { ...req, signal: AbortSignal.timeout(6000) });
+    const data = await response.json();
+    if (response.status === 409 && data.code === 'index_busy' && body && token === admin) return null;
+    assert.equal(response.status, expected, path + ' ' + JSON.stringify(data).slice(0, 300));
+    return data;
+  }
+  return request;
+}
+
+async function localSender(rpc) {
+  const wallet = Wallet.createRandom();
+  await rpc('hardhat_setBalance', [wallet.address, toQuantity(10n ** 20n)]);
+  async function send(to, data) {
+    const nonce = Number(await rpc('eth_getTransactionCount', [wallet.address, 'pending']));
+    const raw = await wallet.signTransaction({
+      chainId, nonce, type: 2, to, data, gasLimit: 1000000,
+      maxPriorityFeePerGas: 1000000000n, maxFeePerGas: 10000000000n,
+    });
+    const hash = await rpc('eth_sendRawTransaction', [raw]);
+    const receipt = await rpc('eth_getTransactionReceipt', [hash]);
+    assert.equal(Number(receipt.status), 1);
+    return receipt;
+  }
+  return send;
 }
 
 test('native event index follows arbitrary local contracts independently of PT and execution tracing', async (t) => {
@@ -109,18 +144,7 @@ test('native event index follows arbitrary local contracts independently of PT a
       DCN_CONTRACTS_EVENT_KEEP_BLOCKS: '16',
     },
   });
-  async function request(path, { body, token = read, expected = 200 } = {}) {
-    const req = {
-      headers: { ...(token ? { 'X-DCN-Contracts-Key': token } : {}), 'content-type': 'application/json' },
-      ...(body && { method: 'POST', body: JSON.stringify(body) }),
-      redirect: 'error',
-    };
-    const response = await fetch(app.root + path, { ...req, signal: AbortSignal.timeout(6000) });
-    const data = await response.json();
-    if (response.status === 409 && data.code === 'index_busy' && body && token === admin) return null;
-    assert.equal(response.status, expected, path + ' ' + JSON.stringify(data).slice(0, 300));
-    return data;
-  }
+  const request = eventClient(() => app.root);
   const get = (path, opts) => request('/chain/contracts' + path, opts);
   const state = () => get('/event-index');
   const advance = () => until(
@@ -128,19 +152,7 @@ test('native event index follows arbitrary local contracts independently of PT a
     (result) => result !== null, 'Admin step'
   );
   const pt = () => request('/chain/feed?limit=10&include_unfinalized=1', { token: null });
-  const wallet = Wallet.createRandom();
-  await rpc('hardhat_setBalance', [wallet.address, toQuantity(10n ** 20n)]);
-  async function send(to, data) {
-    const nonce = Number(await rpc('eth_getTransactionCount', [wallet.address, 'pending']));
-    const raw = await wallet.signTransaction({
-      chainId, nonce, type: 2, to, data, gasLimit: 1000000,
-      maxPriorityFeePerGas: 1000000000n, maxFeePerGas: 10000000000n,
-    });
-    const hash = await rpc('eth_sendRawTransaction', [raw]);
-    const receipt = await rpc('eth_getTransactionReceipt', [hash]);
-    assert.equal(Number(receipt.status), 1);
-    return receipt;
-  }
+  const send = await localSender(rpc);
   const deploy = async (fixture) =>
     (await send(null, '0x' + fixture.evm.bytecode.object)).contractAddress.toLowerCase();
   const a = await deploy(fixtures.Channel);
@@ -254,4 +266,99 @@ test('native event index follows arbitrary local contracts independently of PT a
   assert.equal((await state()).start, current - 3);
   assert.equal((await step()).indexed, 5, 'Restart must not skip the first missed block');
   t.diagnostic('Verified two deployments, anonymous and typed events, cursors, reorg, restart, RPC outage, finality, retention and PT isolation.');
+});
+
+test('event index keeps data and control independent during RPC failover and parallel feed reads', async (t) => {
+  const scratch = fileURLToPath(new URL('../../.agent/tmp/', import.meta.url));
+  mkdirSync(scratch, { recursive: true });
+  const dir = mkdtempSync(join(scratch, 'native-events-pool-'));
+  const rpc = await nodeFixture();
+  const previous = process.env.DCN_NATIVE_TEST_BINARY;
+  const endpoints = [];
+  let app;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.DCN_NATIVE_TEST_BINARY;
+    else process.env.DCN_NATIVE_TEST_BINARY = previous;
+    await app?.close();
+    await Promise.all(endpoints.map(({ server }) => new Promise((ok) => server.close(ok))));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  // Independent HTTP failure domains over the same private chain and identical genesis.
+  for (let i = 0; i < 3; ++i) endpoints.push(await localChain(rpc));
+  const [primary, control, spare] = endpoints;
+  process.env.DCN_NATIVE_TEST_BINARY = driver;
+  const start = (rpm = 10000) => nativeServer(dir, primary.url, admin, {
+    credentials: [{ key: read, scopes: ['read'] }, { key: admin, scopes: ['admin', 'read'] }],
+    confirmations: 1, interval: 0, rpm,
+    env: {
+      DCN_COMPILER: 'off', DCN_RELAY: 'off', DCN_UNITS: '10000',
+      DCN_REFERENCE_RPC: control.url,
+      DCN_CONTRACTS_EVENTS: '1', DCN_CONTRACTS_EVENT_FROM: '1', DCN_CONTRACTS_EVENT_POLL_MS: '0',
+      DCN_CONTRACTS_EVENT_FALLBACK_RPCS: JSON.stringify([spare.url]),
+      DCN_CONTRACTS_EVENT_COOLDOWN_MS: '300',
+    },
+  });
+  const request = eventClient(() => app.root);
+  const get = (path, opts) => request('/chain/contracts' + path, opts);
+  const advance = () => get('/event-index', { token: admin, body: { max_blocks: 8 } });
+  const send = await localSender(rpc);
+  const deploy = await send(null, '0x' + compileEmitters().Channel.evm.bytecode.object);
+  const contract = deploy.contractAddress.toLowerCase();
+  app = await start();
+  await get('/event-index', { body: { max_blocks: 8 }, expected: 403 });
+  assert.equal((await advance()).indexed, 1);
+  assert.deepEqual((await get('/events')).items, []);
+
+  const note = await send(contract, toBeHex(120, 32));
+  const firstScan = spare.stats.filters.length;
+  const firstCheck = control.stats.headers.length;
+  primary.stats.offline = true;
+  assert.equal((await advance()).indexed, 1);
+  assert.ok(primary.stats.failures > 0, 'Primary must have failed before the spare took over');
+  assert.ok(spare.stats.filters.slice(firstScan).some((q) =>
+    q.fromBlock === note.blockNumber && q.toBlock === note.blockNumber));
+  assert.ok(control.stats.headers.slice(firstCheck).includes(note.blockNumber), 'Control must pin replacement data');
+  assert.equal(control.stats.filters.length, 0, 'Control endpoint must stay independent');
+  const first = await get('/events');
+  assert.deepEqual(first.items.map((row) => row.transaction_hash), [note.transactionHash, note.transactionHash]);
+  assert.ok(first.changes_cursor);
+
+  const requestCounts = () => endpoints.map((endpoint) => endpoint.stats.requests);
+  const before = requestCounts();
+  const pages = await Promise.all(Array.from({ length: 128 }, () => get('/events')));
+  for (const page of pages) assert.deepEqual(page.items, first.items);
+  assert.deepEqual(requestCounts(), before, 'Parallel feed reads must be served from the index');
+
+  // Reset the pool's cooldown state, keeping the on-disk checkpoint and cursor.
+  await app.close();
+  primary.stats.offline = false;
+  app = await start();
+  const next = await send(contract, toBeHex(130, 32));
+  const dataScans = primary.stats.filters.length;
+  const spareScans = spare.stats.filters.length;
+  const spareHeaders = spare.stats.headers.length;
+  control.stats.offline = true;
+  assert.equal((await advance()).indexed, 1);
+  assert.ok(control.stats.failures > 0, 'Original control must have failed');
+  assert.ok(primary.stats.filters.slice(dataScans).some((q) =>
+    q.fromBlock === next.blockNumber && q.toBlock === next.blockNumber));
+  assert.ok(spare.stats.headers.slice(spareHeaders).includes(next.blockNumber), 'Spare must pin the new range');
+  assert.equal(spare.stats.filters.length, spareScans, 'Control replacement must not fetch data logs');
+  const changes = await get('/event-changes?cursor=' + encodeURIComponent(first.changes_cursor));
+  assert.deepEqual(changes.items.map((row) => row.transaction_hash), [next.transactionHash, next.transactionHash]);
+  const feed = await get('/events?include_data=true');
+  assert.deepEqual(feed.items.map((row) => row.data), [131, 130, 121, 120].map((n) => toBeHex(n, 32)));
+  assert.equal((await get('/event-index')).tip, Number(next.blockNumber));
+  assert.ok(endpoints.every(({ stats }) => !stats.traces));
+  const metrics = await get('/metrics', { token: admin });
+  assert.equal(metrics.jobs.events.providers.reference_slot, 2);
+  assert.equal(metrics.jobs.events.providers.switches, 1);
+  assert.equal(metrics.queue.event_outstanding, 0);
+  assert.equal(metrics.queue.event_backlog, 0);
+  await app.close();
+  control.stats.offline = false;
+  app = await start(2);
+  await Promise.all([get('/events'), get('/events')]);
+  await get('/events', { expected: 429 });
+  t.diagnostic('Verified independent primary and control failover, 128 concurrent reads without RPC, restart continuity and quota enforcement.');
 });

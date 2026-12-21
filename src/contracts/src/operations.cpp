@@ -151,6 +151,12 @@ J Stats::snapshot(const Settings& s, Context& c, int active)
         for (auto& [key, v] : other.items())
             result["rpc"]["control:" + key] = v;
     }
+    for (size_t i = 0; i < s.eventStandbys.size(); ++i)
+    {
+        auto standby = s.eventStandbys[i].snapshot();
+        for (auto& [key, v] : standby.items())
+            result["rpc"]["event_spare_" + std::to_string(i + 2) + ":" + key] = v;
+    }
     auto sum = [](const J& values)
     {
         J out = J::object();

@@ -1,4 +1,5 @@
 #include "event_index.hpp"
+#include "event_rpc.hpp"
 
 #include <gtest/gtest.h>
 #include <vector>
@@ -301,6 +302,234 @@ TEST_F(EventSync, MismatchedGenesisOrStartingPointDoesNotOverwriteState)
     c.genesisHash = id(10000);
     EXPECT_THROW(initEventIndex(c), Error);
     EXPECT_EQ(state(), saved);
+}
+
+TEST_F(EventSync, PublicRangeRestrictionFallsBackToSingleBlocks)
+{
+    append(1);
+    c.rpc = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getLogs" && params[0]["fromBlock"] != params[0]["toBlock"])
+            throw Error(422, "Please specify an address", "rpc_rejected", -32701);
+        return respond(method, params);
+    };
+    EXPECT_EQ(sync().at("indexed"), 1);
+    EXPECT_EQ(sync().at("tip"), 1);
+    EXPECT_EQ(records().size(), 1u);
+}
+
+TEST_F(EventSync, RetryRestartsAnEntireBatchAndUsesOriginalPairAfterCooldown)
+{
+    append(2);
+    c.reference = c.rpc;
+    bool failing = true;
+    int dataCalls = 0, spareIdentity = 0;
+    c.rpc = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getLogs")
+        {
+            ++dataCalls;
+            if (failing) throw Error(502, "timeout", "node_unavailable");
+        }
+        return respond(method, params);
+    };
+    Provider spare;
+    spare.call = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_chainId") ++spareIdentity;
+        return respond(method, params);
+    };
+    EventRpcPool pool(c, {spare}, std::chrono::milliseconds(0));
+    EXPECT_EQ(pool.sync(c, 8, 0).at("logs"), 2);
+    EXPECT_EQ(pool.snapshot().at("primary_slot"), 2);
+    EXPECT_EQ(pool.snapshot().at("reference_slot"), 1);
+    EXPECT_EQ(spareIdentity, 1);
+    failing = false;
+    append(1);
+    EXPECT_EQ(pool.sync(c, 8, 0).at("logs"), 1);
+    EXPECT_EQ(pool.snapshot().at("primary_slot"), 0);
+    EXPECT_EQ(pool.snapshot().at("switches"), 2);
+    EXPECT_EQ(dataCalls, 2);
+    EXPECT_EQ(records().size(), 3u);
+}
+
+TEST_F(EventSync, ControlFailureAtLastCheckReplaysAndNeverDuplicates)
+{
+    append(1);
+    int attempts = 0;
+    c.reference = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getBlockByNumber" && params[0] == "0x1")
+        {
+            ++attempts;
+            throw Error(422, "Service unavailable", "rpc_rejected", -32603);
+        }
+        return respond(method, params);
+    };
+    EventRpcPool pool(c, {{c.rpc, {}, {}}}, std::chrono::minutes(1));
+    EXPECT_EQ(pool.sync(c, 8, 0).at("tip"), 1);
+    EXPECT_EQ(pool.snapshot().at("reference_slot"), 2);
+    EXPECT_EQ(pool.snapshot().at("primary_slot"), 0);
+    EXPECT_EQ(filters.size(), 2u);
+    EXPECT_EQ(records().size(), 1u);
+    append(2);
+    EXPECT_EQ(pool.sync(c, 8, 0).at("logs"), 2);
+    EXPECT_EQ(attempts, 1);
+    EXPECT_EQ(records().size(), 3u);
+}
+
+TEST_F(EventSync, BothUnavailableCannotShareOneSpare)
+{
+    append(1);
+    const auto saved = state();
+    Provider spare{c.rpc, {}, {}};
+    c.rpc = c.reference = [](const auto&, const J&) -> J { throw Error(502, "timeout", "node_unavailable"); };
+    EventRpcPool pool(c, {spare}, std::chrono::minutes(1));
+    EXPECT_THROW(pool.sync(c, 8, 0), Error);
+    EXPECT_THROW(pool.sync(c, 8, 0), Error);
+    EXPECT_EQ(pool.snapshot().at("failures"), 2);
+    EXPECT_EQ(state(), saved);
+    EXPECT_TRUE(records().empty());
+    EventRpcPool two(c, {spare, spare}, std::chrono::minutes(1));
+    EXPECT_EQ(two.sync(c, 8, 0).at("tip"), 1);
+    EXPECT_EQ(two.snapshot().at("primary_slot"), 2);
+    EXPECT_EQ(two.snapshot().at("reference_slot"), 3);
+}
+TEST_F(EventSync, ConflictingHashAndInvalidDataDoNotRotate)
+{
+    append(1);
+    int contacted = 0;
+    Provider spare;
+    spare.call = [&](const std::string& method, const J& params)
+    {
+        ++contacted;
+        return respond(method, params);
+    };
+    const auto saved = state();
+    c.reference = [&](const std::string& method, const J& params)
+    {
+        auto result = respond(method, params);
+        if (method == "eth_getBlockByNumber" && params[0] == "latest") result["hash"] = id(999);
+        return result;
+    };
+    EventRpcPool conflict(c, {spare}, std::chrono::minutes(1));
+    EXPECT_THROW(conflict.sync(c, 8, 0), Error);
+    c.reference = c.rpc;
+    logs.back()[0]["blockHash"] = id(1234);
+    EventRpcPool invalid(c, {spare}, std::chrono::minutes(1));
+    EXPECT_THROW(invalid.sync(c, 8, 0), Error);
+    EXPECT_EQ(contacted, 0);
+    EXPECT_EQ(state(), saved);
+}
+
+TEST_F(EventSync, WrongNetworkOrGenesisOnSpareStopsWithoutCyclingThroughOtherNodes)
+{
+    append(1);
+    const auto saved = state();
+    Provider good{c.rpc, {}, {}};
+    c.reference = c.rpc;
+    c.rpc = [](const auto&, const J&) -> J { throw Error(502, "timeout", "node_unavailable"); };
+    for (bool wrongChain : {true, false})
+    {
+        Provider bad;
+        bad.call = [&](const std::string& method, const J& params) -> J
+        {
+            if (wrongChain && method == "eth_chainId") return "0x1";
+            auto r = respond(method, params);
+            if (method == "eth_getBlockByNumber" && params[0] == "0x0") r["hash"] = id(340);
+            return r;
+        };
+        EventRpcPool pool(c, {bad, good}, std::chrono::minutes(1));
+        EXPECT_THROW(pool.sync(c, 8, 0), Error);
+        EXPECT_EQ(pool.snapshot().at("failures"), 1);
+        EXPECT_EQ(state(), saved);
+    }
+}
+
+TEST_F(EventSync, TransientHeadRaceGetsOneFreshSampleAndPersistentLagRequiresCommonHash)
+{
+    append(1);
+    int reads = 0;
+    bool persistent = false, conflict = false;
+    c.reference = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getBlockByNumber" && params[0] == "latest" && (++reads == 1 || persistent))
+            return chain.at(chain.size() - 2);
+        auto block = respond(method, params);
+        if (conflict && method == "eth_getBlockByNumber" && params[0] == "0x1") block["hash"] = id(500);
+        return block;
+    };
+    EventRpcPool pool(c, {{c.rpc, {}, {}}}, std::chrono::minutes(1));
+    EXPECT_EQ(pool.sync(c, 8, 0).at("tip"), 1);
+    EXPECT_EQ(pool.snapshot().at("head_retries"), 1);
+    EXPECT_EQ(pool.snapshot().at("switches"), 0);
+    persistent = conflict = true;
+    append(2);
+    EXPECT_THROW(pool.sync(c, 8, 0), Error);
+    EXPECT_EQ(pool.snapshot().at("switches"), 0);
+    EXPECT_EQ(state().at("tip"), 1);
+    conflict = false;
+    EXPECT_EQ(pool.sync(c, 8, 0).at("tip"), 2);
+    EXPECT_EQ(pool.snapshot().at("reference_slot"), 2);
+    EXPECT_EQ(records().size(), 3u);
+}
+
+TEST_F(EventSync, RejectedConfigurationAndSingleSourceLocalRecovery)
+{
+    const std::string a = "http://127.0.0.1:8501", b = "http://127.0.0.1:8502";
+    for (auto list : {J("bad"), J::array({a + "/"}), J::array({b}), J::array({"http://127.0.0.1:8503/?token=x"}),
+                      J::array({"https://example.org"}), J::array({1}), J::array({b, b, b, b, b})})
+        EXPECT_THROW(eventSpares(a, b, list), Error);
+    Provider spare{c.rpc, {}, {}};
+    c.rpc = [](const auto&, const J&) -> J { throw Error(502, "timeout", "node_unavailable"); };
+    EventRpcPool pool(c, {spare}, std::chrono::minutes(1));
+    append(1);
+    EXPECT_EQ(pool.recent(c), 1);
+    EXPECT_EQ(pool.sync(c, 8, 0).at("logs"), 1);
+    EXPECT_TRUE(pool.snapshot().at("reference_slot").is_null());
+}
+
+TEST_F(EventSync, MissingHistoricalBlockRestartsAtUnchangedCursorButNullFinalityIsValid)
+{
+    append(2);
+    append(1);
+    const auto original = c.rpc;
+    c.reference = original;
+    const auto before = state();
+    Provider archive;
+    archive.call = [&](const std::string& method, const J& params)
+    {
+        EXPECT_EQ(state(), before);
+        return respond(method, params);
+    };
+    c.rpc = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getBlockByNumber" && params[0] == "0x1") return J(nullptr);
+        return respond(method, params);
+    };
+    EventRpcPool pool(c, {archive}, std::chrono::minutes(1));
+    const auto result = pool.sync(c, 8, 0);
+    EXPECT_EQ(result.at("tip"), 2);
+    EXPECT_EQ(result.at("finalized"), -1);
+    EXPECT_EQ(pool.snapshot().at("primary_slot"), 2);
+    EXPECT_EQ(filters.size(), 2u);
+    EXPECT_EQ(records().size(), 3u);
+}
+
+TEST_F(EventSync, PrunedLogsAreRecoveredFromArchive)
+{
+    append(1);
+    Provider archive{c.rpc, {}, {}};
+    c.reference = c.rpc;
+    c.rpc = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getLogs") throw Error(422, "History has been pruned", "rpc_rejected", -32000);
+        return respond(method, params);
+    };
+    EventRpcPool pool(c, {archive}, std::chrono::minutes(1));
+    EXPECT_EQ(pool.sync(c, 8, 0).at("logs"), 1);
+    EXPECT_EQ(pool.snapshot().at("primary_slot"), 2);
+    EXPECT_EQ(records().size(), 1u);
 }
 } // namespace
 } // namespace dcn::contracts

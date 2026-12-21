@@ -155,7 +155,14 @@ public:
             if (!response)
             {
                 auto& e = response.error();
-                if (e.code) throw Error(422, method + ": " + e.message.substr(0, 512), "rpc_rejected", e.code);
+                if (e.code)
+                {
+                    Error rejected(422, method + ": " + e.message.substr(0, 512), "rpc_rejected", e.code);
+                    rejected.retryProvider = e.retryable() || e.kind == rpc::RpcError::Kind::QUOTA ||
+                                             e.kind == rpc::RpcError::Kind::LIMIT;
+                    throw rejected;
+                }
+                if (e.kind == rpc::RpcError::Kind::PROTOCOL) fail(502, "Invalid RPC response", "rpc_protocol");
                 if (e.kind == rpc::RpcError::Kind::LIMIT) fail(502, "Response exceeds limit", "too_large");
                 fail(502, "RPC failed or timed out: " + method, "node_unavailable");
             }

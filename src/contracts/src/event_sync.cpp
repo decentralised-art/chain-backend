@@ -177,7 +177,8 @@ EventBatch fetchBatch(Context& c, const EventBlock& head, int64_t first, int64_t
         catch (const Error& e)
         {
             const auto msg = lower(e.what());
-            const bool narrow = e.code == "too_large" || e.rpcCode == -32005 || msg.contains("block range") ||
+            const bool narrow = (e.rpcCode == -32701 && msg.contains("specify an address")) ||
+                                e.code == "too_large" || e.rpcCode == -32005 || msg.contains("block range") ||
                                 msg.contains("too many logs") || msg.contains("too many results") ||
                                 (msg.contains("more than ") && msg.contains("results"));
             if (first == last || !narrow) throw;

@@ -3,6 +3,7 @@
 #include "compiler.hpp"
 #include "contracts.hpp"
 #include "crypto.hpp"
+#include "event_admission.hpp"
 #include "event_service.hpp"
 #include "graph.hpp"
 #include "history.hpp"
@@ -92,8 +93,8 @@ class Service
     Stats stats;
     int remaining, units, operators = 60;
     Clock::time_point window = Clock::now();
-    std::shared_ptr<std::atomic_int> active = std::make_shared<std::atomic_int>(0);
-    std::mutex writes, indexing, compileLock;
+    EventAdmission admission;
+    std::mutex budget, writes, indexing, compileLock;
     Connection initial;
     std::vector<std::unique_ptr<Connection>> connections;
     std::mutex freeLock;
@@ -102,7 +103,7 @@ class Service
     std::condition_variable_any wake;
     std::jthread scanner;
     std::unique_ptr<EventService> events;
-    Input authorize(const http::Request& req)
+    Input authorize(const http::Request& req, EventAdmission::Ticket& ticket)
     {
         auto single = [&](Header h)
         {
@@ -163,26 +164,36 @@ class Service
                                   : names.contains(op) ? names.at(op)
                                                        : op;
         if (!has(scope)) fail(403, "Missing project scope", "forbidden");
-        if (Clock::now() - window >= 60s)
-        {
-            remaining = settings.rpm;
-            units = settings.units;
-            operators = 60;
-            window = Clock::now();
-        }
         static const std::map<std::string, int> costs = {
             {"compile", 20}, {"index", 10}, {"event-index", 10}, {"simulate", 4}, {"discover", 3}, {"follow", 5}, {"watch", 3}};
         const int cost = monitor ? 0 : post && costs.contains(op) ? costs.at(op) : 1;
-        if (monitor)
+        const bool feed = settings.eventsEnabled && EventAdmission::isFeed(post, path);
+        if (feed) check(req.getBody().empty(), "Event feed GET requests cannot contain a body");
         {
-            if (operators <= 0 || *active >= 20) fail(429, "Monitoring budget exceeded", "busy");
-            --operators;
-        }
-        else
-        {
-            if (*active >= 16 || remaining <= 0 || units < cost) fail(429, "Project request budget exceeded", "busy");
-            units -= cost;
-            --remaining;
+            // HTTP handlers may run on different IO threads. Reserve capacity and
+            // debit the shared window together, without holding a lock across IO.
+            std::lock_guard lock(budget);
+            const auto now = Clock::now();
+            if (now - window >= 60s)
+            {
+                remaining = settings.rpm;
+                units = settings.units;
+                operators = 60;
+                window = now;
+            }
+            if (monitor)
+            {
+                if (operators <= 0 || !(ticket = admission.tryAcquire(false, true)))
+                    fail(429, "Monitoring budget exceeded", "busy");
+                --operators;
+            }
+            else
+            {
+                if (remaining <= 0 || units < cost || !(ticket = admission.tryAcquire(feed)))
+                    fail(429, "Project request budget exceeded", "busy");
+                units -= cost;
+                --remaining;
+            }
         }
         if (post)
         {
@@ -214,9 +225,14 @@ class Service
         {
             fields(body, {});
             if (op == "health") return {{"status", "ok"}, {"chain_id", c.chainId}, {"compilers", compilers}};
-            J result = op == "metrics" ? stats.snapshot(settings, c, *active) : stats.ready(settings, c, *active);
+            const auto load = admission.snapshot();
+            J result = op == "metrics" ? stats.snapshot(settings, c, load.active) : stats.ready(settings, c, load.active);
             if (events)
             {
+                result["queue"]["active"] = load.active;
+                result["queue"]["event_outstanding"] = load.eventOutstanding;
+                result["queue"]["event_backlog"] = load.eventBacklog;
+                result["queue"]["outstanding"] = load.outstanding;
                 auto status = events->run(false, "/event-index", J::object());
                 if (op == "ready" && (status.at("sync").at("phase") == "degraded" ||
                                       status.at("sync").at("phase") == "pending" ||
@@ -393,22 +409,16 @@ public:
     asio::awaitable<http::Response> handle(const http::Request& request)
     {
         Input input;
+        EventAdmission::Ticket ticket;
         try
         {
-            input = authorize(request);
+            input = authorize(request, ticket);
         }
         catch (const Error& e)
         {
             stats.track("denied", e.status, 0, 0);
             co_return problem(e);
         }
-        ++*active;
-        // The IO context can release outstanding coroutine frames after service shutdown.
-        struct Pending
-        {
-            std::shared_ptr<std::atomic_int> n;
-            ~Pending() { --*n; }
-        } pending {active};
         co_return co_await asio::co_spawn(workers, run(std::move(input)), asio::use_awaitable);
     }
 };

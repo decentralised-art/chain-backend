@@ -18,6 +18,8 @@ struct Settings
     bool readOnly = false;
     bool eventsEnabled = false;
     std::string eventPath;
+    std::vector<Provider> eventStandbys;
+    int eventCooldownMs = 30000;
     int eventInterval = 0, eventStart = 0, eventBatch = 8, eventRetention = 7200;
     int interval = 5000, maxLag = 16, rpm = 300, units = 3000;
     std::vector<Database> leases;
