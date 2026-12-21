@@ -102,12 +102,44 @@ def install_runtime(build, dest):
     return (binary / "DecentralisedArtServer").resolve(strict=True)
 
 
+def check_event_index(env, rpc):
+    height = int(request_rpc(rpc, "eth_blockNumber", []), 16)
+    logs = request_rpc(rpc, "eth_getLogs", [{"fromBlock": "0x0", "toBlock": hex(height)}])
+    expected = [(item["blockHash"], int(item["logIndex"], 16), item["transactionHash"],
+                 item["address"], item["topics"], item["data"]) for item in reversed(logs)]
+    assert len({item[3] for item in expected}) >= 2
+    with requests.Session() as session:
+        session.trust_env = False
+        session.headers.update({"X-DCN-Contracts-Key": env["DCN_CONTRACTS_API_KEY"]})
+        def get(path, params=None):
+            response = session.get(env["DCN_CONTRACTS_URL"] + path, params=params,
+                                   timeout=5, allow_redirects=False)
+            assert response.status_code == 200, (path, response.status_code)
+            return response.json()
+        deadline = time.monotonic() + 15
+        while get("/event-index")["tip"] < height:
+            assert time.monotonic() < deadline, "Event index stalled"
+            time.sleep(0.1)
+        actual = []
+        params = {"include_data": "true", "limit": 2}
+        for _ in range(len(expected) + 1):
+            page = get("/events", params)
+            actual.extend((item["block_hash"], item["log_index"], item["transaction_hash"],
+                           item["address"], item["topics"], item["data"]) for item in page["items"])
+            if not page["has_more"]:
+                break
+            params["cursor"] = page["next_cursor"]
+        assert actual == expected
+        print(json.dumps({"logs_equal_rpc": len(actual), "indexed_through": height}), flush=True)
+
+
 def run():
     if not __debug__:
         raise RuntimeError("Run the integration exercise with assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mcp", type=Path, default=ROOT.parent / "mcp")
     parser.add_argument("--build", type=Path, default=ROOT / "build-agent")
+    parser.add_argument("--events", action="store_true", help="Compare the universal feed with all local RPC logs")
     args = parser.parse_args()
     mcp = args.mcp.resolve(strict=True)
     build = args.build.resolve(strict=True)
@@ -161,6 +193,8 @@ def run():
                 "DCN_SOLC_30": str(solc.resolve(strict=True)), "DCN_NODE": node,
                 "DCN_RELAY": "enabled", "DCN_TEST_DEPLOY_KEY": key,
             }
+            if args.events:
+                server_env.update(DCN_CONTRACTS_EVENTS="1", DCN_CONTRACTS_EVENT_POLL_MS="250")
             command = [
                 str(binary), "--port", str(port), "--chain-local-source", "--chain-rpc", url,
                 "--events-chain-id", "31337", "--chain-confirmations", "0", "--execute-block-tag", "latest",
@@ -172,6 +206,8 @@ def run():
                                                  stdout=console, stderr=subprocess.STDOUT) as proc:
                 wait_for_backend(proc, env, log, key)
                 anyio.run(test, env, mcp, url, approver)
+                if args.events:
+                    check_event_index(env, url)
                 assert proc.poll() is None
             # Opening the disposable WAL database may recreate its sidecars.
             # Restrict queries to reads before checking it against the journal.

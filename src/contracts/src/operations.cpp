@@ -138,8 +138,9 @@ J Stats::snapshot(const Settings& s, Context& c, int active)
                            {"index_unchanged_seconds", sec},
                            {"stalled", sec > 300 && !gap.is_null()}};
     }
-    for (const std::string name : {"ledger", "graph", "history"})
+    for (const std::string name : {"ledger", "graph", "history", "events"})
     {
+        if (name == "events" && !s.eventsEnabled) continue;
         const auto& jobs = result.at("jobs");
         result["queue"][name + "_running"] = jobs.contains(name) && jobs.at(name).contains("running_since");
     }

@@ -180,6 +180,17 @@ Settings::Settings(uint64_t chain, unsigned port)
     c.profileEnabled = probe(c, profile).at("analysis");
     check(c.profileEnabled, "Execution profile could not be verified");
     dbPath = (dir / "contracts.sqlite").string();
+    eventsEnabled = configInt("DCN_CONTRACTS_EVENTS", 0, 0, 1);
+    if (eventsEnabled)
+    {
+        eventPath = (dir / "contract-events.sqlite").string();
+        eventInterval = readOnly ? 0 : configInt("DCN_CONTRACTS_EVENT_POLL_MS", 2000, 0, 3600000);
+        check(!eventInterval || eventInterval >= 200, "Event poll interval must be zero or at least 200 ms");
+        eventRetention = configInt("DCN_CONTRACTS_EVENT_KEEP_BLOCKS", 7200);
+        const auto first = env("DCN_CONTRACTS_EVENT_FROM", env("DCN_CONTRACTS_INDEX_FROM", "recent"));
+        eventStart = first == "recent" ? -1 : configInt("DCN_CONTRACTS_EVENT_FROM", static_cast<int>(c.startBlock));
+        eventBatch = configInt("DCN_CONTRACTS_EVENT_BATCH", 8, 1, 128);
+    }
     auto journal = fs::path(env("DCN_JOURNAL_DIR", (dir / "journal").string()));
     journal = fs::weakly_canonical(journal.parent_path()) / journal.filename();
     journalPath = (journal / (".dcn-" + c.project + "-" + std::to_string(chain) + ".sqlite")).string();

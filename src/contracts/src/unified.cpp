@@ -3,6 +3,7 @@
 #include "compiler.hpp"
 #include "contracts.hpp"
 #include "crypto.hpp"
+#include "event_service.hpp"
 #include "graph.hpp"
 #include "history.hpp"
 #include "tx.hpp"
@@ -100,6 +101,7 @@ class Service
     asio::thread_pool workers {6};
     std::condition_variable_any wake;
     std::jthread scanner;
+    std::unique_ptr<EventService> events;
     Input authorize(const http::Request& req)
     {
         auto single = [&](Header h)
@@ -132,12 +134,16 @@ class Service
                                                     "follow",
                                                     "simulate",
                                                     "discover",
+                                                    "event-index",
                                                     "index"};
         static const std::set<std::string> gets = {"health",
                                                    "ready",
                                                    "metrics",
                                                    "watch",
                                                    "index",
+                                                   "events",
+                                                   "event-index",
+                                                   "event-changes",
                                                    "execution",
                                                    "creations",
                                                    "observations",
@@ -151,7 +157,7 @@ class Service
         { return std::find(scopes->begin(), scopes->end(), permission) != scopes->end(); };
         const bool monitor = !post && (op == "metrics" || op == "ready") && has("admin");
         static const std::map<std::string, std::string> names = {
-            {"index", "admin"}, {"watch", "follow"}, {"status", "confirm"}, {"call", "read"}, {"discover", "read"}};
+            {"index", "admin"}, {"event-index", "admin"}, {"watch", "follow"}, {"status", "confirm"}, {"call", "read"}, {"discover", "read"}};
         const std::string scope = monitor              ? "admin"
                                   : !post              ? (op == "metrics" ? "admin" : "read")
                                   : names.contains(op) ? names.at(op)
@@ -165,7 +171,7 @@ class Service
             window = Clock::now();
         }
         static const std::map<std::string, int> costs = {
-            {"compile", 20}, {"index", 10}, {"simulate", 4}, {"discover", 3}, {"follow", 5}, {"watch", 3}};
+            {"compile", 20}, {"index", 10}, {"event-index", 10}, {"simulate", 4}, {"discover", 3}, {"follow", 5}, {"watch", 3}};
         const int cost = monitor ? 0 : post && costs.contains(op) ? costs.at(op) : 1;
         if (monitor)
         {
@@ -197,14 +203,31 @@ class Service
         const auto& method = input.method;
         const bool post = method == "POST";
         J body = parameters(input);
+        if (op == "events" || op == "event-index" || op == "event-changes")
+        {
+            if (!events) fail(404, "Event index is disabled", "not_found");
+            return events->run(post, path, body);
+        }
         c.relay = settings.relayAllowed() && !settings.readOnly &&
                   row(c.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null();
         if (op == "health" || op == "metrics" || op == "ready")
         {
             fields(body, {});
             if (op == "health") return {{"status", "ok"}, {"chain_id", c.chainId}, {"compilers", compilers}};
-            if (op == "metrics") return stats.snapshot(settings, c, *active);
-            return stats.ready(settings, c, *active);
+            J result = op == "metrics" ? stats.snapshot(settings, c, *active) : stats.ready(settings, c, *active);
+            if (events)
+            {
+                auto status = events->run(false, "/event-index", J::object());
+                if (op == "ready" && (status.at("sync").at("phase") == "degraded" ||
+                                      status.at("sync").at("phase") == "pending" ||
+                                      status.at("sync").at("phase") == "catching_up"))
+                {
+                    result["ready"] = false;
+                    result["alerts"].push_back("events_incomplete");
+                }
+                result["events"] = std::move(status);
+            }
+            return result;
         }
         if (op == "compile")
         {
@@ -357,6 +380,7 @@ public:
             connections.push_back(std::make_unique<Connection>(settings));
             available.push_back(&connections.back()->ctx);
         }
+        if (settings.eventsEnabled) events = std::make_unique<EventService>(settings, stats);
         if (settings.interval) scanner = std::jthread([this](std::stop_token t) { poll(t); });
     }
     ~Service()

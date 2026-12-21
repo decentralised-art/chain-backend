@@ -16,6 +16,9 @@ struct Settings
     J grants = J::array(), profile = nullptr;
     std::string mode, stopFile, dbPath, journalPath;
     bool readOnly = false;
+    bool eventsEnabled = false;
+    std::string eventPath;
+    int eventInterval = 0, eventStart = 0, eventBatch = 8, eventRetention = 7200;
     int interval = 5000, maxLag = 16, rpm = 300, units = 3000;
     std::vector<Database> leases;
     std::set<std::string> pt;

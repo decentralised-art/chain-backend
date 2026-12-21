@@ -145,7 +145,7 @@ public:
         try
         {
             const int budget = method == "debug_traceTransaction" ? traceBudgetMiB
-                               : method == "debug_traceCall"      ? 32
+                               : method == "debug_traceCall" || method == "eth_getLogs" ? 32
                                                                   : 4;
             auto client = clients.at(budget);
             auto response = asio::co_spawn(io,
