@@ -35,6 +35,9 @@ struct Context
     int confirmations = 0;
     uint64_t maxGas = 30000000, ttl = 900;
     std::set<std::string> allowlist;
+    // Empty selects the full execution profile. Explicit empty lists are rejected.
+    std::set<std::string> traceAddresses;
+    int traceBatchSize = 8;
 };
 void check(bool, const std::string&, int code = 400);
 [[noreturn]] void fail(int status, const std::string&, const std::string& code = "invalid_request");

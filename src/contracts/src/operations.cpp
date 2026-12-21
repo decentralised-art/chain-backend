@@ -116,8 +116,9 @@ void Stats::job(const std::string& name, bool success)
 J Stats::snapshot(const Settings& s, Context& c, int active)
 {
     auto state = row(c.db,
-                     "SELECT revision,(SELECT min(height) FROM evm_history_gaps WHERE chain_id=?) first_gap FROM "
-                     "evm_history_progress WHERE chain_id=?",
+                     "SELECT revision,(SELECT min(height) FROM evm_history_gaps WHERE chain_id=?) first_gap,"
+                     "(SELECT coalesce(max(height),-1) FROM evm_history_blocks WHERE "
+                     "chain_id=evm_history_progress.chain_id) latest FROM evm_history_progress WHERE chain_id=?",
                      {c.chainId, c.chainId});
     J pending = row(c.db, "SELECT count(*) n FROM evm_recovery WHERE chain_id=?", {c.chainId}).at("n");
     int64_t revision = state.is_null() ? 0 : state.at("revision").get<int64_t>();
@@ -125,8 +126,10 @@ J Stats::snapshot(const Settings& s, Context& c, int active)
     {
         std::lock_guard g(guard);
         result = totals;
-        if (lastRevision != revision)
+        const int64_t latest = state.is_null() ? -1 : state.at("latest").get<int64_t>();
+        if (lastRevision != revision || latest != lastHeight)
         {
+            lastHeight = latest;
             lastProgress = nowMs();
             lastRevision = revision;
         }
@@ -179,6 +182,7 @@ J Stats::snapshot(const Settings& s, Context& c, int active)
     auto free = std::filesystem::space(s.dbPath).available;
     std::error_code ec;
     auto wal = std::filesystem::file_size(s.dbPath + "-wal", ec);
+    if (!c.traceAddresses.empty()) result["trace_queue"] = selectionStatus(c, 9007199254740991LL);
     result["disk"] = {{"free_bytes", free}, {"db_bytes", std::filesystem::file_size(s.dbPath) + (ec ? 0 : wal)}};
     return result;
 }
@@ -215,8 +219,9 @@ J Stats::ready(const Settings& s, Context& c, int active)
         auto idx = historyStatus(c), watch = graphStatus(c);
         r["index"] = idx;
         r["watch"] = watch;
-        auto n = idx.at("indexed_through");
-        int64_t lag = n.is_null() ? head + 1 : std::max<int64_t>(0, head - n.get<int64_t>());
+        auto n = c.traceAddresses.empty() ? idx.at("indexed_through") : idx.at("verified_through").at("receipts");
+        const auto covered = n.is_null() ? c.startBlock - 1 : n.get<int64_t>();
+        int64_t lag = std::max<int64_t>(0, head - covered);
         r["lag"] = lag;
         auto metrics = snapshot(s, c, active);
         auto& alerts = r["alerts"] = J::array();
@@ -247,6 +252,12 @@ J Stats::ready(const Settings& s, Context& c, int active)
         if (!idx.at("failed_block").is_null() || idx.at("gap_count") > 0 || idx.at("stale") == true)
             alerts.push_back("history_incomplete");
         if (lag > s.maxLag) alerts.push_back("history_lag");
+        if (!c.traceAddresses.empty())
+        {
+            const auto& selection = idx.at("selection");
+            if (selection.at("failed") != 0) alerts.push_back("selected_trace_failed");
+            if (selection.at("pending") != 0) alerts.push_back("selected_trace_pending");
+        }
         if (watch.value("failed", 0) > 0) alerts.push_back("watch_failed");
         auto oldest = row(c.db,
                           "SELECT min(coalesce(cursor,start_block-1)) height FROM evm_dependency_watches w WHERE "

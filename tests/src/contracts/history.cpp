@@ -106,6 +106,7 @@ protected:
         common.update({{"transactionHash", id},
                        {"status", result.at("failed") == true ? "0x0" : "0x1"},
                        {"gasUsed", quantity(30000)},
+                       {"logs", J::array()},
                        {"contractAddress", created}});
         receipts.emplace(id, std::move(common));
         traces.emplace(id, std::move(result));
@@ -583,6 +584,274 @@ TEST_F(ContractHistory, UnsupportedBulkReceiptsAreProbedOncePerAdvance)
     EXPECT_EQ(advance().at("complete"), true);
     EXPECT_EQ(blockReceipts.load(), 1);
     EXPECT_EQ(singleReceipts.load(), 12);
+}
+
+TEST_F(ContractHistory, SelectiveDirectCreationAndEmitterMatchesAreDeduplicated)
+{
+    c.traceAddresses = {contract};
+    c.parallelRpc = true;
+    initHistory(c);
+    append();
+    const auto direct = submit();
+    const auto creation = submit(writeTrace(), nullptr, "0x6000", contract);
+    const auto emitted = submit(writeTrace(), other);
+    const auto skipped = submit(writeTrace(), other);
+    for (const auto& id : {direct, emitted})
+    {
+        auto& receipt = receipts.at(id);
+        receipt["logs"] = J::array({{{"address", contract},
+                                     {"transactionHash", id},
+                                     {"transactionIndex", receipt.at("transactionIndex")},
+                                     {"blockNumber", receipt.at("blockNumber")},
+                                     {"blockHash", receipt.at("blockHash")},
+                                     {"logIndex", id == direct ? "0x0" : "0x1"},
+                                     {"removed", false},
+                                     {"topics", J::array()},
+                                     {"data", "0x"}}});
+    }
+    std::atomic_int calls = 0;
+    c.rpc = [&](const string& method, const J& params)
+    {
+        if (method == "debug_traceTransaction") ++calls;
+        return respond(method, params);
+    };
+    const auto status = advance();
+    ASSERT_TRUE(status.contains("selection")) << status;
+    const auto& selection = status.at("selection");
+    EXPECT_EQ(selection.at("addresses"), J::array({contract}));
+    EXPECT_EQ(selection.at("candidates"), 3);
+    EXPECT_EQ(selection.at("verified"), 3);
+    EXPECT_EQ(selection.at("complete"), true);
+    EXPECT_EQ(selection.at("through"), 1);
+    EXPECT_EQ(status.at("complete"), false);
+    EXPECT_EQ(status.at("indexed_through"), nullptr);
+    EXPECT_EQ(status.at("verified_through").at("receipts"), 1);
+    EXPECT_EQ(status.at("receipt_count"), 4);
+    EXPECT_EQ(status.at("transactions"), 3);
+    EXPECT_EQ(status.at("gap_count"), 0);
+    EXPECT_EQ(calls.load(), 3);
+    EXPECT_EQ(blockReceipts.load(), 1);
+    EXPECT_EQ(singleReceipts.load(), 0);
+    for (const auto& id : {direct, creation, emitted})
+    {
+        const auto tx = byHash(id);
+        EXPECT_EQ(tx.at("trace_available"), true);
+        EXPECT_EQ(byHash(id, true).at("trace_state"), "verified");
+        ASSERT_EQ(tx.at("accesses").size(), 1u);
+    }
+    const auto receipt = byHash(skipped, true);
+    EXPECT_EQ(receipt.at("trace_state"), "unselected");
+    EXPECT_EQ(receipt.at("trace_available"), false);
+    EXPECT_FALSE(receipt.contains("return_data"));
+    rejects("trace_not_selected", [&] { byHash(skipped); });
+    const auto page = get("/observations/" + sender);
+    EXPECT_EQ(page.at("complete"), false);
+    EXPECT_EQ(page.at("total"), 3);
+    rejects("incomplete_range", [&] { get("/observations/" + sender, {{"strict", "true"}}); });
+    rejects("incomplete_range", [&] { get("/creations", {{"strict", "true"}}); });
+}
+
+TEST_F(ContractHistory, SelectiveReceiptLogIdentityMustMatchBeforeEnqueue)
+{
+    c.traceAddresses = {contract};
+    initHistory(c);
+    append();
+    const auto id = submit(writeTrace(), other);
+    auto& receipt = receipts.at(id);
+    receipt["logs"] = J::array({{{"address", contract},
+                                 {"transactionHash", hashOf(992)},
+                                 {"transactionIndex", "0x0"},
+                                 {"blockNumber", receipt.at("blockNumber")},
+                                 {"blockHash", receipt.at("blockHash")},
+                                 {"logIndex", "0x0"},
+                                 {"removed", false},
+                                 {"topics", J::array()},
+                                 {"data", "0x"}}});
+    const auto invalid = advance();
+    EXPECT_EQ(invalid.at("gap_count"), 1);
+    EXPECT_EQ(invalid.at("receipt_count"), 0);
+    EXPECT_EQ(invalid.at("selection").at("candidates"), 0);
+    EXPECT_EQ(invalid.at("selection").at("complete"), false);
+    rejects("not_indexed", [&] { byHash(id, true); });
+    receipt["logs"][0]["transactionHash"] = id;
+    const auto repaired = advance(16, true);
+    EXPECT_EQ(repaired.at("gap_count"), 0);
+    EXPECT_EQ(repaired.at("selection").at("verified"), 1);
+    EXPECT_EQ(byHash(id, true).at("trace_state"), "verified");
+}
+
+TEST_F(ContractHistory, SelectiveBatchResumesWithoutLosingReceiptsOrRepeatingTraces)
+{
+    c.traceAddresses = {contract};
+    c.traceBatchSize = 1;
+    initHistory(c);
+    append();
+    const auto first = submit();
+    const auto second = submit();
+    const auto third = submit();
+    std::atomic_int calls = 0;
+    c.rpc = [&](const string& method, const J& params)
+    {
+        if (method == "debug_traceTransaction") ++calls;
+        return respond(method, params);
+    };
+    const auto partial = advance();
+    EXPECT_EQ(partial.at("selection").at("verified"), 1);
+    EXPECT_EQ(partial.at("selection").at("pending"), 2);
+    EXPECT_EQ(partial.at("selection").at("complete"), false);
+    EXPECT_EQ(partial.at("receipt_count"), 3);
+    EXPECT_EQ(partial.at("gap_count"), 0);
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(byHash(first, true).at("trace_state"), "verified");
+    EXPECT_EQ(byHash(third, true).at("trace_state"), "pending");
+    rejects("trace_pending", [&] { byHash(third); });
+    initHistory(c);
+    EXPECT_EQ(advance().at("selection").at("verified"), 2);
+    EXPECT_EQ(byHash(second).at("trace_available"), true);
+    const auto finished = advance();
+    EXPECT_EQ(finished.at("selection").at("verified"), 3);
+    EXPECT_EQ(finished.at("selection").at("pending"), 0);
+    EXPECT_EQ(finished.at("selection").at("complete"), true);
+    EXPECT_EQ(finished.at("transactions"), 3);
+    EXPECT_EQ(byHash(third).at("trace_available"), true);
+    advance();
+    EXPECT_EQ(calls.load(), 3);
+    EXPECT_EQ(singleReceipts.load(), 3);
+}
+
+TEST_F(ContractHistory, SelectiveUnavailableMethodPausesAndRetriesFromStoredReceipts)
+{
+    c.traceAddresses = {contract};
+    initHistory(c);
+    std::atomic_int fullBlocks = 0, calls = 0;
+    int unavailable = -32601;
+    c.rpc = [&](const string& method, const J& params)
+    {
+        if (method == "eth_getBlockByNumber" && params[1] == true) ++fullBlocks;
+        if (method == "debug_traceTransaction")
+        {
+            ++calls;
+            if (unavailable) throw Error(422, "Unsupported", "rpc_rejected", unavailable);
+        }
+        return respond(method, params);
+    };
+    append();
+    const auto first = submit();
+    const auto blocked = advance();
+    EXPECT_EQ(blocked.at("selection").at("failed"), 1);
+    EXPECT_EQ(blocked.at("gap_count"), 0);
+    EXPECT_EQ(byHash(first, true).at("trace_state"), "failed");
+    rejects("trace_pending", [&] { byHash(first); });
+    append();
+    const auto later = submit();
+    const auto paused = advance();
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(paused.at("scanned_through"), 2);
+    EXPECT_EQ(paused.at("receipt_count"), 2);
+    EXPECT_EQ(byHash(later, true).at("trace_state"), "pending");
+    const auto fullBeforeRetry = fullBlocks.load();
+    const auto receiptsBeforeRetry = singleReceipts.load();
+    unavailable = -32004;
+    advance(16, true);
+    EXPECT_EQ(calls.load(), 2);
+    advance();
+    EXPECT_EQ(calls.load(), 2);
+    unavailable = 0;
+    const auto recovered = advance(16, true);
+    EXPECT_EQ(recovered.at("selection").at("verified"), 2);
+    EXPECT_EQ(recovered.at("selection").at("failed"), 0);
+    EXPECT_EQ(recovered.at("selection").at("complete"), true);
+    EXPECT_EQ(recovered.at("receipt_count"), 2);
+    EXPECT_EQ(fullBlocks.load(), fullBeforeRetry);
+    EXPECT_EQ(singleReceipts.load(), receiptsBeforeRetry);
+    EXPECT_EQ(calls.load(), 4);
+}
+
+TEST_F(ContractHistory, SelectiveComparedEvidenceIsIndependentWithinOneBlock)
+{
+    c.traceAddresses = {contract};
+    c.reference = [this](const string& method, const J& args) { return respond(method, args); };
+    initHistory(c);
+    append();
+    const auto first = submit();
+    const auto broken = submit();
+    const auto last = submit();
+    c.reference = [&](const string& method, const J& args)
+    {
+        auto result = respond(method, args);
+        if (method == "debug_traceTransaction" && args[0] == J(broken)) result["structLogs"][1]["op"] = "CALLVALUE";
+        return result;
+    };
+    const auto partial = advance();
+    EXPECT_EQ(partial.at("selection").at("verified"), 2);
+    EXPECT_EQ(partial.at("selection").at("failed"), 1);
+    EXPECT_EQ(partial.at("selection").at("complete"), false);
+    EXPECT_EQ(partial.at("transactions"), 2);
+    EXPECT_EQ(partial.at("gap_count"), 0);
+    EXPECT_EQ(byHash(first).at("trace_available"), true);
+    EXPECT_EQ(byHash(last).at("trace_available"), true);
+    EXPECT_EQ(byHash(broken, true).at("trace_state"), "failed");
+    rejects("trace_pending", [&] { byHash(broken); });
+    const auto path = "/observations/" + sender;
+    const auto page = get(path, {{"limit", "1"}});
+    ASSERT_EQ(page.at("total"), 2);
+    c.reference = c.rpc;
+    const auto healed = advance(16, true);
+    EXPECT_EQ(healed.at("selection").at("verified"), 3);
+    EXPECT_EQ(healed.at("selection").at("complete"), true);
+    EXPECT_EQ(healed.at("transactions"), 3);
+    EXPECT_EQ(get(path).at("total"), 3);
+    rejects("stale_cursor", [&] { get(path, {{"cursor", page.at("next_cursor")}}); });
+}
+
+TEST_F(ContractHistory, SelectiveReorgDropsVerifiedAndQueuedOrphans)
+{
+    c.traceAddresses = {contract};
+    c.traceBatchSize = 1;
+    initHistory(c);
+    append();
+    const auto verified = submit();
+    const auto queued = submit();
+    ASSERT_EQ(advance().at("selection").at("pending"), 1);
+    EXPECT_EQ(byHash(verified).at("trace_available"), true);
+    blocks.resize(1);
+    append();
+    const auto replacement = submit(writeTrace(), other);
+    const auto state = advance();
+    EXPECT_EQ(state.at("selection").at("candidates"), 0);
+    EXPECT_EQ(state.at("selection").at("verified"), 0);
+    EXPECT_EQ(state.at("transactions"), 0);
+    EXPECT_EQ(state.at("receipt_count"), 1);
+    EXPECT_EQ(byHash(replacement, true).at("trace_state"), "unselected");
+    rejects("not_indexed", [&] { byHash(verified, true); });
+    rejects("not_indexed", [&] { byHash(queued, true); });
+    EXPECT_EQ(get("/observations/" + sender).at("total"), 0);
+    EXPECT_TRUE(row(c.db, "PRAGMA foreign_key_check").is_null());
+}
+
+TEST_F(ContractHistory, SelectivePolicyCannotRelabelPreviouslyIndexedHistory)
+{
+    c.traceAddresses = {contract};
+    initHistory(c);
+    append();
+    const auto id = submit();
+    ASSERT_EQ(advance().at("selection").at("verified"), 1);
+    c.traceAddresses = {other};
+    rejects("index_profile", [&] { initHistory(c); });
+    c.traceAddresses.clear();
+    rejects("index_profile", [&] { initHistory(c); });
+    c.traceAddresses = {contract};
+    initHistory(c);
+    EXPECT_EQ(byHash(id).at("trace_available"), true);
+}
+
+TEST_F(ContractHistory, SelectivePolicyRejectsPopulatedFullIndex)
+{
+    append();
+    submit();
+    ASSERT_EQ(advance().at("complete"), true);
+    c.traceAddresses = {contract};
+    rejects("index_profile", [&] { initHistory(c); });
 }
 } // namespace
 } // namespace dcn::contracts

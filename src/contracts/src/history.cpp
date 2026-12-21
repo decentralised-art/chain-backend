@@ -28,6 +28,20 @@ CREATE TABLE IF NOT EXISTS evm_executions (
   PRIMARY KEY(chain_id,height,tx_index), UNIQUE(chain_id,tx_hash),
   FOREIGN KEY(chain_id,height) REFERENCES evm_history_blocks(chain_id,height) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS evm_trace_policy (
+  chain_id INTEGER PRIMARY KEY, addresses TEXT NOT NULL, retry_after INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS evm_trace_selection (
+  chain_id INTEGER NOT NULL, height INTEGER NOT NULL, tx_index INTEGER NOT NULL,
+  sender TEXT NOT NULL, target TEXT, creation TEXT,
+  state TEXT NOT NULL CHECK(state IN ('pending','verified','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0, error TEXT, next_retry INTEGER NOT NULL,
+  PRIMARY KEY(chain_id,height,tx_index),
+  FOREIGN KEY(chain_id,height,tx_index) REFERENCES evm_executions(chain_id,height,tx_index) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS evm_trace_work ON evm_trace_selection(chain_id,next_retry,height,tx_index)
+    WHERE state!='verified';
+CREATE INDEX IF NOT EXISTS evm_trace_totals ON evm_trace_selection(chain_id,state,height);
 CREATE TABLE IF NOT EXISTS evm_observations (
   chain_id INTEGER NOT NULL, height INTEGER NOT NULL, tx_index INTEGER NOT NULL,
   step INTEGER NOT NULL, ordinal INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -82,6 +96,15 @@ int64_t nowMs()
 
 J counts(Context& c, int64_t last)
 {
+    if (!c.traceAddresses.empty())
+        return row(c.db,
+                   R"SQL(
+            SELECT (SELECT count(*) FROM evm_trace_selection
+                    WHERE chain_id=? AND height<=? AND state='verified') AS transactions,
+                   coalesce(sum(tx_count),0) AS receipt_count
+            FROM evm_history_blocks WHERE chain_id=? AND height<=?
+        )SQL",
+                   {c.chainId, last, c.chainId, last});
     return row(c.db,
                R"SQL(
         SELECT COALESCE(SUM(CASE WHEN g.height IS NULL THEN b.tx_count ELSE 0 END),0) transactions,
@@ -99,7 +122,18 @@ void recount(Context& c)
         {totals.at("transactions"), totals.at("receipt_count"), c.chainId});
 }
 
-int profile(const Context& c) { return c.reference ? 2 : 1; }
+// Profiles 3 and 4 deliberately cannot be opened as an exhaustive history.
+int profile(const Context& c) { return (c.reference ? 2 : 1) + (c.traceAddresses.empty() ? 0 : 2); }
+
+void checkPolicy(Context& c)
+{
+    auto policy = row(c.db, "SELECT profile FROM evm_history_evidence WHERE chain_id=?", {c.chainId});
+    if (policy.is_null() || policy.at("profile") != profile(c)) fail(409, "History profile mismatch", "index_profile");
+    if (c.traceAddresses.empty()) return;
+    auto scope = row(c.db, "SELECT addresses FROM evm_trace_policy WHERE chain_id=?", {c.chainId});
+    if (scope.is_null() || scope.at("addresses") != J(c.traceAddresses).dump())
+        fail(409, "Trace address set differs. Use a separate history database", "index_profile");
+}
 
 void setup(Context& c)
 {
@@ -129,6 +163,23 @@ void setup(Context& c)
                const bool fresh = sqlite3_changes(db) != 0;
                auto policy = row(db, "SELECT profile FROM evm_history_evidence WHERE chain_id=?", {id});
                const int before = policy.is_null() ? 0 : policy.at("profile").get<int>();
+               if (!c.traceAddresses.empty())
+               {
+                   if (before == profile(c))
+                   {
+                       checkPolicy(c);
+                       return;
+                   }
+                   if (before > 2 ||
+                       !row(db, "SELECT 1 FROM evm_history_blocks WHERE chain_id=? LIMIT 1", {id}).is_null())
+                       fail(409, "Choose a separate database for another trace policy", "index_profile");
+                   sql(db,
+                       "INSERT INTO evm_trace_policy(chain_id,addresses) VALUES(?,?)",
+                       {id, J(c.traceAddresses).dump()});
+                   sql(db, "INSERT OR REPLACE INTO evm_history_evidence VALUES (?,?)", {id, profile(c)});
+                   recount(c);
+                   return;
+               }
                if (!policy.is_null() && before != 1 && before != 2)
                    fail(409, "Unknown history evidence version", "index_profile");
                if (!fresh && before == profile(c)) return;
@@ -249,29 +300,44 @@ J coverage(Context& c, const View& v, const J& p)
     }
     auto verified = [&](int64_t n) { return n < first ? J(nullptr) : J(n); };
     const auto totals = stale || (!p.at("latest").is_null() && p.at("latest") != last) ? counts(c, last) : p;
-    return {{"chain_id", id},
-            {"from_block", first},
-            {"tip", v.head},
-            {"indexed_through", verified(through)},
-            {"verified_through",
-             {{"headers", verified(last)},
-              {"receipts", verified(receiptHeight)},
-              {"frames", verified(through)},
-              {"accesses", verified(through)}}},
-            {"block_hash", stored(c, through)},
-            {"complete", !stale && through == v.head && through >= first && !failed},
-            {"transactions", totals.at("transactions")},
-            {"receipt_count", totals.at("receipt_count")},
-            {"failed_block", failedBlock},
-            {"error", error},
-            {"scanned_through", verified(last)},
-            {"revision", v.revision},
-            {"stale", stale},
-            {"source_state", v.source},
-            {"evidence_source", c.reference ? "compared" : "primary"},
-            {"oldest_gap_seconds", oldest},
-            {"gap_count", gapCount},
-            {"gaps", std::move(gaps)}};
+    J out = {{"chain_id", id},
+             {"from_block", first},
+             {"tip", v.head},
+             {"indexed_through", verified(through)},
+             {"verified_through",
+              {{"headers", verified(last)},
+               {"receipts", verified(receiptHeight)},
+               {"frames", verified(through)},
+               {"accesses", verified(through)}}},
+             {"block_hash", stored(c, through)},
+             {"complete", !stale && through == v.head && through >= first && !failed},
+             {"transactions", totals.at("transactions")},
+             {"receipt_count", totals.at("receipt_count")},
+             {"failed_block", failedBlock},
+             {"error", error},
+             {"scanned_through", verified(last)},
+             {"revision", v.revision},
+             {"stale", stale},
+             {"source_state", v.source},
+             {"evidence_source", c.reference ? "compared" : "primary"},
+             {"oldest_gap_seconds", oldest},
+             {"gap_count", gapCount},
+             {"gaps", std::move(gaps)}};
+    if (!c.traceAddresses.empty())
+    {
+        auto selected = selectionStatus(c, last);
+        int64_t bound = through;
+        if (!selected.at("first_unresolved").is_null())
+            bound = std::min(bound, selected.at("first_unresolved").get<int64_t>() - 1);
+        selected["through"] = verified(bound);
+        selected["complete"] = out.at("complete") == true && bound == v.head;
+        out["selection"] = std::move(selected);
+        // No chain-wide negative claims can be made from selected execution paths.
+        out["complete"] = false;
+        out["indexed_through"] = out["block_hash"] = nullptr;
+        out["verified_through"]["frames"] = out["verified_through"]["accesses"] = nullptr;
+    }
+    return out;
 }
 
 // Never hold the read snapshot during network I/O. A concurrent append can
@@ -361,7 +427,7 @@ void insert(const Statement& stmt, std::initializer_list<std::reference_wrapper<
     if (rc != SQLITE_DONE) throw std::runtime_error("Could not publish execution evidence");
 }
 
-void publishTransactions(Context& c, const J& block)
+void publishTransactions(Context& c, const J& block, bool evidenceOnly = false)
 {
     if (block.at("txs").empty()) return;
     const J id = c.chainId;
@@ -381,16 +447,26 @@ void publishTransactions(Context& c, const J& block)
     {
         const auto& i = tx.at("txIndex");
         const auto& data = tx.at("data").get_ref<const std::string&>();
-        insert(transaction,
-               {id,
-                height,
-                i,
-                tx.at("txHash"),
-                tx.at("success"),
-                tx.at("data"),
-                tx.at("value"),
-                tx.at("rawOutput"),
-                tx.at("gas")});
+        if (!evidenceOnly)
+        {
+            insert(transaction,
+                   {id,
+                    height,
+                    i,
+                    tx.at("txHash"),
+                    tx.at("success"),
+                    tx.at("data"),
+                    tx.at("value"),
+                    tx.at("rawOutput"),
+                    tx.at("gas")});
+            if (!c.traceAddresses.empty() && block.at("failure").is_null() && tx.at("selected") == true)
+                sql(c.db,
+                    R"SQL(
+                    INSERT INTO evm_trace_selection(chain_id,height,tx_index,sender,target,creation,state,next_retry)
+                    VALUES(?,?,?,?,?,?,'pending',?)
+                )SQL",
+                    {id, height, i, tx.at("from"), tx.at("to"), tx.at("contractAddress"), nowMs()});
+        }
         if (!tx.contains("rows")) continue;
         const J selector = !tx.at("to").is_null() && data.size() >= 10 ? J(data.substr(0, 10)) : null;
         size_t ordinal = 0;
@@ -433,7 +509,7 @@ void publish(Context& c, const J& block, const J& previous)
                 UPDATE evm_history_progress SET transactions=transactions+?,receipt_count=receipt_count+?,
                     revision=revision+? WHERE chain_id=?
             )SQL",
-            {failure.is_null() ? count : 0,
+            {failure.is_null() && c.traceAddresses.empty() ? count : 0,
              count - (replacing ? previous.at("tx_count").get<int64_t>() : 0),
              replacing,
              id});
@@ -561,11 +637,104 @@ bool smallBlock(const J& block)
     {
         bytes += tx.at("data").get_ref<const std::string&>().size();
         bytes += tx.at("rawOutput").get_ref<const std::string&>().size();
-        for (const auto& obs : tx.at("rows"))
-            bytes += obs.at("body").get_ref<const std::string&>().size();
+        if (tx.contains("rows"))
+            for (const auto& obs : tx.at("rows"))
+                bytes += obs.at("body").get_ref<const std::string&>().size();
         if (bytes > 262144) return false;
     }
     return true;
+}
+
+// Replay only the chosen transaction. Receipt fields and canonical block identities
+// survive a missed trace, avoiding repeated block downloads during an outage.
+void traceQueue(Context& c, bool force, int64_t ceiling)
+{
+    const J id = c.chainId;
+    const auto now = nowMs();
+    const auto policy = row(c.db, "SELECT retry_after FROM evm_trace_policy WHERE chain_id=?", {id});
+    if (!force && policy.at("retry_after") > now) return;
+    const auto due = rows(c.db,
+                          R"SQL(
+        SELECT height,tx_index FROM evm_trace_selection
+        WHERE chain_id=? AND state!='verified' AND next_retry<=? AND height<=?
+        ORDER BY next_retry,height,tx_index LIMIT ?
+    )SQL",
+                          {id, force ? safeInteger : now, ceiling, c.traceBatchSize});
+    for (const auto& key : due)
+    {
+        const auto& height = key.at("height");
+        const auto& index = key.at("tx_index");
+        auto work = row(c.db,
+                        R"SQL(
+            SELECT b.hash,b.parent,b.timestamp,s.sender,s.target,s.creation,s.attempts,
+                   t.tx_hash,t.data,t.success,t.value,t.gas_used
+            FROM evm_trace_selection s JOIN evm_history_blocks b USING(chain_id,height)
+            JOIN evm_executions t USING(chain_id,height,tx_index)
+            WHERE s.chain_id=? AND s.height=? AND s.tx_index=? AND s.state!='verified'
+        )SQL",
+                        {id, height, index});
+        if (work.is_null()) continue;
+        J block = {{"number", height},
+                   {"hash", work.at("hash")},
+                   {"parent", work.at("parent")},
+                   {"timestamp", work.at("timestamp")}};
+        J tx = {{"txIndex", index},
+                {"txHash", work.at("tx_hash")},
+                {"data", work.at("data")},
+                {"success", work.at("success") != 0},
+                {"value", work.at("value")},
+                {"gas", std::stoull(work.at("gas_used").get<std::string>())},
+                {"from", work.at("sender")},
+                {"to", work.at("target")},
+                {"contractAddress", work.at("creation")}};
+        J error;
+        bool unavailable = false;
+        try
+        {
+            traceSelected(c, block, tx, force);
+            ensureBlock(c.rpc, block);
+            if (c.reference) ensureBlock(c.reference, block);
+        }
+        catch (const Error& e)
+        {
+            if (e.code == "reorg" || e.code == "index_profile") throw;
+            unavailable = e.rpcCode == -32601 || e.rpcCode == -32004;
+            error = unavailable ? J("trace_method_unavailable") : diagnostic(e).at("error");
+        }
+        atomic(
+            c.db,
+            [&]
+            {
+                progress(c);
+                if (stored(c, height.get<int64_t>()) != block.at("hash"))
+                    fail(409, "Selection changed while tracing", "reorg");
+                const int64_t delay =
+                    unavailable ? 60000
+                                : std::min<int64_t>(3600000, 5000LL << std::min(10, work.at("attempts").get<int>()));
+                const auto retry = error.is_null() ? 0 : nowMs() + delay;
+                sql(c.db,
+                    R"SQL(
+                UPDATE evm_trace_selection SET attempts=attempts+1,state=?,error=?,next_retry=?
+                WHERE chain_id=? AND height=? AND tx_index=? AND state!='verified'
+            )SQL",
+                    {error.is_null() ? "verified" : "failed", error, retry, id, height, index});
+                if (sqlite3_changes(c.db) != 1) fail(409, "Trace already processed", "index_busy");
+                if (unavailable || policy.at("retry_after") != 0)
+                    sql(c.db,
+                        "UPDATE evm_trace_policy SET retry_after=? WHERE chain_id=?",
+                        {unavailable ? retry : 0, id});
+                if (!error.is_null()) return;
+                sql(c.db,
+                    "UPDATE evm_executions SET return_data=? WHERE chain_id=? AND height=? AND tx_index=?",
+                    {tx.at("rawOutput"), id, height, index});
+                block["txs"] = J::array({std::move(tx)});
+                publishTransactions(c, block, true);
+                sql(c.db,
+                    "UPDATE evm_history_progress SET transactions=transactions+1,revision=revision+1 WHERE chain_id=?",
+                    {id});
+            });
+        if (unavailable) break;
+    }
 }
 
 J advance(Context& c, const J& body)
@@ -606,6 +775,7 @@ J advance(Context& c, const J& body)
         if ((batch.size() >= batchLimit || !smallBlock(batch.back())) && !flush(c, batch)) break;
     }
     flush(c, batch);
+    if (!c.traceAddresses.empty()) traceQueue(c, force, v.head);
     return historyStatus(c);
 }
 } // namespace
@@ -619,6 +789,24 @@ J stored(Context& c, int64_t height)
 } // namespace execution
 
 void initHistory(Context& c) { execution::setup(c); }
+void verifyHistoryPolicy(Context& c) { execution::checkPolicy(c); }
+
+J selectionStatus(Context& c, int64_t last)
+{
+    auto status = row(c.db,
+                      R"SQL(
+        SELECT count(*) candidates, count(*) FILTER(WHERE state='pending') pending,
+          count(*) FILTER(WHERE state='failed') failed, count(*) FILTER(WHERE state='verified') verified,
+          min(height) FILTER(WHERE state!='verified') first_unresolved
+        FROM evm_trace_selection WHERE chain_id=? AND height<=?
+    )SQL",
+                      {c.chainId, last});
+    status["addresses"] = c.traceAddresses;
+    status["batch_size"] = c.traceBatchSize;
+    status["retry_after_ms"] =
+        row(c.db, "SELECT retry_after FROM evm_trace_policy WHERE chain_id=?", {c.chainId}).at("retry_after");
+    return status;
+}
 
 void assertProfile(Context& c)
 {

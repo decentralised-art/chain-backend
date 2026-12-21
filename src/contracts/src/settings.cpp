@@ -114,6 +114,16 @@ Settings::Settings(uint64_t chain, unsigned port)
     c.confirmations = configInt("DCN_CONTRACTS_CONFIRMATIONS", 0, 0, 10000);
     c.startBlock = configInt("DCN_CONTRACTS_INDEX_FROM", 0);
     c.parallelRpc = true;
+    const auto addresses = env("DCN_CONTRACTS_TRACE_ADDRESSES");
+    if (std::getenv("DCN_CONTRACTS_TRACE_ADDRESSES"))
+    {
+        const auto list = J::parse(addresses, nullptr, false);
+        check(list.is_array() && !list.empty() && list.size() <= 256, "Expected 1 to 256 contract addresses");
+        for (const auto& entry : list)
+            check(entry.is_string() && c.traceAddresses.insert(address(entry.get<std::string>())).second,
+                  "Invalid or duplicate trace address");
+        c.traceBatchSize = configInt("DCN_CONTRACTS_TRACE_BATCH", 8, 1, 128);
+    }
     readOnly = configInt("DCN_RECOVERY_READ_ONLY", 0, 0, 1);
     mode = readOnly ? "off" : env("DCN_COMPILER", "off");
     check(mode == "off" || mode == "container" || (mode == "local" && chain == 31337), "Invalid compiler");
@@ -252,6 +262,7 @@ Connection::Connection(const Settings& s, bool startup) : ctx(s.base), db(openDB
         check(owner.at("project") == ctx.project && owner.at("chain") == ctx.chainId, "Wrong project or chain");
         if (s.readOnly)
         {
+            verifyHistoryPolicy(ctx);
             auto cfg = row(ctx.db, "SELECT * FROM evm_history_config WHERE chain_id=?", {ctx.chainId});
             check(cfg.at("genesis") == ctx.genesisHash &&
                       row(ctx.db, "PRAGMA integrity_check").at("integrity_check") == "ok" &&

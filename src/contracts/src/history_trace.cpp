@@ -434,7 +434,7 @@ J traceEvidence(Context& c, const J& block, const J& tx, bool heavy, const J& ca
 
 namespace
 {
-J transaction(const Rpc& rpc, const J& block, const J& raw, size_t i, const J& receipts)
+J transaction(Context& c, const J& block, const J& raw, size_t i, const J& receipts)
 {
     evidence(hexData(raw.at("hash"), 32) && hexData(raw.at("blockHash"), 32) &&
                  J(lower(raw.at("blockHash").get<std::string>())) == block.at("hash") &&
@@ -450,7 +450,7 @@ J transaction(const Rpc& rpc, const J& block, const J& raw, size_t i, const J& r
             {"rawOutput", "0x"},
             {"contractAddress", nullptr}};
     const auto receipt =
-        receipts.is_array() ? receipts.at(i) : rpc("eth_getTransactionReceipt", J::array({tx.at("txHash")}));
+        receipts.is_array() ? receipts.at(i) : c.rpc("eth_getTransactionReceipt", J::array({tx.at("txHash")}));
     checkReceipt(block, tx, receipt);
     tx["success"] = number(receipt.at("status")) == 1;
     tx["gas"] = number(receipt.at("gasUsed"));
@@ -458,6 +458,25 @@ J transaction(const Rpc& rpc, const J& block, const J& raw, size_t i, const J& r
     {
         evidence(hexData(receipt.at("contractAddress"), 20), "Missing creation address");
         tx["contractAddress"] = account(receipt.at("contractAddress"));
+    }
+    if (!c.traceAddresses.empty())
+    {
+        auto watched = [&](const J& account)
+        { return account.is_string() && c.traceAddresses.contains(account.get_ref<const std::string&>()); };
+        bool selected = watched(tx.at("to")) || watched(tx.at("contractAddress"));
+        const auto& logs = receipt.at("logs");
+        evidence(logs.is_array(), "Missing receipt log set");
+        for (const auto& log : logs)
+        {
+            const auto emitter = account(log.at("address"));
+            evidence(!emitter.is_null() && J(lower(log.at("blockHash"))) == block.at("hash") &&
+                         J(lower(log.at("transactionHash"))) == tx.at("txHash") &&
+                         number(log.at("transactionIndex")) == i &&
+                         number(log.at("blockNumber")) == block.at("number") && !log.value("removed", false),
+                     "Invalid receipt log identity");
+            selected |= watched(emitter);
+        }
+        tx["selected"] = selected;
     }
     return tx;
 }
@@ -531,7 +550,7 @@ J captureReceipts(Context& c, const J& block, const J& transactions, bool& bulkR
         batch(
             i,
             n,
-            [&](size_t k) { return transaction(c.rpc, block, transactions[k], k, receipts); },
+            [&](size_t k) { return transaction(c, block, transactions[k], k, receipts); },
             [&](size_t, J tx)
             {
                 evidence(seen.insert(tx.at("txHash").get<std::string>()).second, "Duplicate transaction in block");
@@ -594,6 +613,13 @@ void captureTraces(Context& c, const J& block, J& txs, bool heavy)
 }
 } // namespace
 
+void traceSelected(Context& c, const J& block, J& transaction, bool heavy)
+{
+    J one = J::array({std::move(transaction)});
+    captureTraces(c, block, one, heavy);
+    transaction = std::move(one[0]);
+}
+
 J captureBlock(Context& c, int64_t height, const J& parent, const J& expectedHash, bool heavy, bool& bulkReceipts)
 {
     J raw, failure;
@@ -625,7 +651,7 @@ J captureBlock(Context& c, int64_t height, const J& parent, const J& expectedHas
         {
             txs = captureReceipts(c, block, raw.at("transactions"), bulkReceipts);
             block["receipts"] = true;
-            captureTraces(c, block, txs, heavy);
+            if (c.traceAddresses.empty()) captureTraces(c, block, txs, heavy);
             if (c.reference)
             {
                 auto other = c.reference("eth_getBlockByNumber", {quantity(height), false});

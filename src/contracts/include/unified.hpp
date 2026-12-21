@@ -39,7 +39,7 @@ struct Stats
 {
     std::mutex guard;
     J totals;
-    int64_t lastProgress = 0, lastRevision = -1;
+    int64_t lastProgress = 0, lastRevision = -1, lastHeight = -1;
     explicit Stats(const Settings&);
     void track(const std::string&, int status, int cost, int64_t duration);
     void startJob(const std::string&);

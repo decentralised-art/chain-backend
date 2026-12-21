@@ -43,7 +43,19 @@ J executionByHash(Context& c, const J& q, int64_t last, const J& coverage)
     )SQL",
                       {c.chainId, hash, last});
     if (result.is_null()) fail(404, "Transaction absent from verified index. Check coverage.", "not_indexed");
-    const bool available = result.at("trace_available") != 0;
+    bool available = result.at("trace_available") != 0;
+    if (!c.traceAddresses.empty())
+    {
+        auto selected = row(c.db,
+                            "SELECT state,error FROM evm_trace_selection WHERE chain_id=? AND height=? AND tx_index=?",
+                            {c.chainId, result.at("block_number"), result.at("tx_index")});
+        J state = !available ? J("unknown") : selected.is_null() ? J("unselected") : selected.at("state");
+        result["trace_state"] = state;
+        if (!selected.is_null()) result["trace_error"] = selected.at("error");
+        available = state == "verified";
+        if (!receiptOnly && state == "unselected")
+            fail(409, "Transaction outside the configured trace selection", "trace_not_selected");
+    }
     if (!available && !receiptOnly) fail(409, "Receipt available. Trace incomplete.", "trace_pending");
     result["success"] = result.at("success") != 0;
     result["stale"] = coverage.at("stale");
@@ -83,6 +95,13 @@ struct Range
         , end(numeric(q, "to_block", cover.at("tip").get<int64_t>()))
         , last(std::min(end, verified))
     {
+        if (!c.traceAddresses.empty())
+        {
+            std::string packed = "0x";
+            for (const auto& address : c.traceAddresses)
+                packed += address.substr(2);
+            filter += hashHex(packed);
+        }
         if (q.contains("cursor"))
         {
             const auto& value = q.at("cursor");
@@ -106,7 +125,7 @@ struct Range
                   "Invalid history cursor");
         }
         check(end >= start && last <= end && last <= verified, "Invalid block range");
-        complete = start >= c.startBlock && end <= last && cover.at("stale") == false &&
+        complete = c.traceAddresses.empty() && start >= c.startBlock && end <= last && cover.at("stale") == false &&
                    (cover.at("gap_count") == 0 ||
                     row(c.db,
                         "SELECT 1 FROM evm_history_gaps WHERE chain_id=? AND height BETWEEN ? AND ? LIMIT 1",
@@ -239,6 +258,8 @@ J creations(Context& c, const J& q, int64_t last, const J& coverage, size_t limi
         method = selector;
     }
     const J used = q.contains("used") ? J(flag(q, "used")) : J(nullptr);
+    if (!c.traceAddresses.empty() && used == false)
+        fail(409, "Negative usage search requires full execution history", "incomplete_range");
     J filters = J::object();
     if (q.contains("creator")) filters["sender"] = address(q.at("creator").get<std::string>());
     if (q.contains("address")) filters["target"] = address(q.at("address").get<std::string>());
@@ -296,6 +317,11 @@ J creations(Context& c, const J& q, int64_t last, const J& coverage, size_t limi
     {
         item["used"] = item.at("used") != 0;
         item["matched_usage"] = item.at("matched_usage") != 0;
+        if (!c.traceAddresses.empty())
+        {
+            if (item.at("used") == false) item["used"] = nullptr;
+            if (item.at("matched_usage") == false) item["matched_usage"] = nullptr;
+        }
         item["source"] = "execution_index";
         if (!c.metadataDb) continue;
         auto metadata = row(c.metadataDb,

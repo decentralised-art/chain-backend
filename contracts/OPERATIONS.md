@@ -70,3 +70,22 @@ Follow the [recovery procedure](RECOVERY.md). Keep the latest mirror on an indep
 3. Run `npm run storage -- restore /private/new-snapshot.sqlite /new/project/contracts.sqlite`. The parent must exist. Restore refuses an existing file. Only one owner may write. Use private permissions and identical chain identity, project, confirmation depth and index start.
 4. Start with relay off. Recheck every transaction since the snapshot against the wallet, the latest durable journal and chain. Rebuild trace gaps and check watcher anchors. Keep signing paused on uncertainty. A rollback must preserve the latest journal. Never restore active approvals or send the same proposal automatically.
 5. The backend workflow tests and packages Git-tracked sources. It never deploys. Run `npm test`, `npm run test:replay` and `npm run test:soak -- 90` on a disposable host. The last two use synthetic local chains. A soak duration of 259200 seconds exercises three days in that fixture. Independently validate the selected network's real workloads and deployment runtime before any release.
+
+## Selective execution analysis in the native C++ server
+
+Leave `DCN_CONTRACTS_TRACE_ADDRESSES` unset for the existing exhaustive history. To enable selection, start a new isolated history database with a JSON array of 1–256 unique EVM addresses. For example, to follow WETH and USDT activity on Ethereum mainnet, set
+
+```sh
+export DCN_CONTRACTS_TRACE_ADDRESSES='["0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2","0xdac17f958d2ee523a2206206994597c13d831ec7"]'
+export DCN_CONTRACTS_TRACE_BATCH=8
+```
+
+The mode, normalized address set and evidence profile are pinned. A different scope requires a separate database and reindex. The batch limit is adjustable from 1 to 128 transactions per pass. Public networks still require the normal startup trace profile, reference RPC, confirmations and project inventory. Keep both RPCs capable of tracing. Selection does not change PT, event retention or event filtering.
+
+The scanner stores every transaction receipt summary. It queues a transaction once when its direct target, the address of a successful top-level creation or a receipt log emitter matches. This relies on the RPC providing complete logs. Internal calls without a matching log or top-level match can be missed. A verified trace includes the entire selected execution. A reorg removes its queue entry and observations along with the orphaned block.
+
+Full transaction blocks and block receipt batches have a 32 MiB response limit. Ordinary responses retain the 4 MiB limit. Oversized or unavailable batches can still require individual receipt reads. The durable trace queue retries independently of block ingestion. Unavailable trace methods (-32601 or -32004) pause tracing for 60 seconds. Other trace failures back off from 5 seconds to 1 hour per transaction. An administrator can use POST /index with retry_heavy set to true to retry early with the higher trace budget. Keep an eye on queue size and processing time. A slow trace provider can still delay the next scan.
+
+GET /index reports receipt progress separately from selection.through and selection.complete. Global complete remains false, and exhaustive indexed_through, block_hash and frame/access coverage are null. Filtered results support positive evidence only. Strict completeness and negative usage searches are rejected. An unknown usage flag is null. GET /execution with receipt_only=true exposes trace_state and trace_error. Without receipt_only an unselected transaction returns HTTP 409 trace_not_selected and an unresolved one returns HTTP 409 trace_pending.
+
+Monitor trace_queue in /metrics and the selected_trace_failed and selected_trace_pending alerts in /ready. The retry_after_ms field is an absolute Unix time in milliseconds for the whole queue, or zero. Pending or failed entries prevent a healthy readiness result even when the receipt and event indexes follow the chain. Budget persistent storage for receipt summaries and all selected entries as well as verified observations.

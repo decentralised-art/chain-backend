@@ -15,6 +15,7 @@ J captureBlock(Context&, int64_t height, const J& parent, const J& expectedHash,
 J traceEvidence(
     Context&, const J& block, const J& transaction, bool heavy, const J& call = nullptr, const J& fees = nullptr);
 J stored(Context&, int64_t height);
+void traceSelected(Context&, const J& block, J& transaction, bool heavy);
 J readPage(Context&, const std::string& path, const J& request, int64_t last, const J& coverage);
 int64_t numeric(const J&, const std::string& field, int64_t fallback);
 J simulate(Context&, const J& request);

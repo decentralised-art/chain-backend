@@ -13,6 +13,16 @@ namespace dcn::contracts
 namespace
 {
 using Clock = std::chrono::steady_clock;
+int responseLimitMiB(const std::string& method, const J& params)
+{
+    if (method == "debug_traceTransaction") return traceBudgetMiB;
+    // Receipt batches include all emitted logs. Full blocks include every transaction's input.
+    if (method == "eth_getBlockReceipts" || method == "eth_getLogs" || method == "debug_traceCall" ||
+        (method == "eth_getBlockByNumber" && params.is_array() && params.size() == 2 && params[1] == true))
+        return 32;
+    return 4;
+}
+
 struct Count
 {
     uint64_t calls = 0, errors = 0, ms = 0, maxMs = 0, joined = 0, bytes = 0;
@@ -144,10 +154,7 @@ public:
         };
         try
         {
-            const int budget = method == "debug_traceTransaction" ? traceBudgetMiB
-                               : method == "debug_traceCall" || method == "eth_getLogs" ? 32
-                                                                  : 4;
-            auto client = clients.at(budget);
+            auto client = clients.at(responseLimitMiB(method, params));
             auto response = asio::co_spawn(io,
                                            client->call(method, params.is_null() ? J::array() : params, false),
                                            asio::use_future)

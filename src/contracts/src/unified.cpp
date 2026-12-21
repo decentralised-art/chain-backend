@@ -377,6 +377,11 @@ class Service
                                            : state.at("scanned_through").get<int64_t>() + 1;
                         backlog = state.at("source_state") == "current" && !state.at("complete").get<bool>() &&
                                   n <= state.at("tip") && state.at("failed_block") != n;
+                        if (state.contains("selection") && state.at("source_state") == "current" && n > state.at("tip"))
+                        {
+                            const auto& selection = state.at("selection");
+                            backlog = selection.at("pending") > 0 && selection.at("retry_after_ms") == 0;
+                        }
                     });
             wake.wait_for(
                 wait, token, backlog ? 1ms : std::chrono::milliseconds(settings.interval), [] { return false; });
