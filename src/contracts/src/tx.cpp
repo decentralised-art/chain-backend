@@ -32,7 +32,7 @@ uint64_t verifyChain(Context& c, bool needTip, uint64_t* commonHeight)
             if (e.code == "provider_disagreement" || e.status == 429 || e.code == "rpc_timeout" ||
                 e.code == "node_unavailable" || e.code == "rpc_invalid_request" ||
                 e.code == "rpc_method_unavailable" || e.code == "rpc_access_denied" ||
-                e.code == "job_cancelled" || e.code == "job_store_unavailable")
+                e.code == "job_cancelled" || e.code == "job_store_unavailable" || e.code.starts_with("team_"))
                 throw;
             fail(503, "Control node cannot verify the confirmed tip", "reference_unavailable");
         }

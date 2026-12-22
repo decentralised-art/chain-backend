@@ -4,6 +4,7 @@
 #include "demand_handoff.hpp"
 #include "demand_journal.hpp"
 #include "http_headers.hpp"
+#include "team_ledger.hpp"
 
 #include <array>
 #include <barrier>
@@ -444,6 +445,209 @@ TEST_F(DemandJournalTest, RejectMalformedLimitsAndKey)
         payload["idempotency_key"] = key;
         EXPECT_THROW((void)DemandEnvelope(context, payload), Error);
     }
+}
+
+class TeamLedgerTest : public DemandJournalTest
+{
+protected:
+    const std::string file = (home / "team.sqlite").string();
+    const std::string project = std::string(32, 'a'), key = std::string(32, 'b');
+    const std::string token = "dcn2_" + std::string(64, 'c');
+    Database db {nullptr, sqlite3_close_v2};
+    J scopes;
+
+    void SetUp() override
+    {
+        DemandJournalTest::SetUp();
+        if (!created) return;
+        db = openDB(file);
+        sql(db.get(), R"SQL(
+            PRAGMA journal_mode=WAL;
+            PRAGMA application_id=1145261618;
+            PRAGMA user_version=1;
+            CREATE TABLE plans(id,price_micro_usd,daily_cu,monthly_cu);
+            INSERT INTO plans VALUES('team',2,100,200);
+            CREATE TABLE accounts(user_id,active,daily_cu,monthly_cu);
+            INSERT INTO accounts VALUES('owner',1,100,200),('issuer',1,100,200);
+            CREATE TABLE projects(id,owner_id,plan_id,daily_cu,monthly_cu);
+            CREATE TABLE members(project_id,user_id,role);
+            CREATE TABLE api_keys(id,project_id,created_by,secret_hash,can_follow,version,daily_cu,monthly_cu,revoked_at);
+            CREATE TABLE usage_events(event_id TEXT PRIMARY KEY,owner_id,project_id,key_id,key_version,plan_id,
+                                      job_id,method,day,cu,micro_usd,created_at,is_reference);
+            CREATE TABLE usage_daily(owner_id,project_id,key_id,day,cu);
+            CREATE TRIGGER add_daily AFTER INSERT ON usage_events BEGIN
+              INSERT INTO usage_daily VALUES(NEW.owner_id,NEW.project_id,NEW.key_id,NEW.day,NEW.cu);
+            END;
+            CREATE TRIGGER validate_event BEFORE INSERT ON usage_events BEGIN SELECT 1; END;
+            CREATE TRIGGER no_reprice BEFORE UPDATE ON usage_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+            CREATE TRIGGER no_erase BEFORE DELETE ON usage_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+        )SQL");
+        sql(db.get(), "INSERT INTO projects VALUES(?,'owner','team',50,100)", {project});
+        sql(db.get(), "INSERT INTO members VALUES(?,'issuer','editor')", {project});
+        sql(db.get(), "INSERT INTO api_keys VALUES(?,?,'issuer',?,1,1,10,20,NULL)",
+            {key, project, TeamLedger::digest(token)});
+    }
+    void TearDown() override
+    {
+        db.reset();
+        DemandJournalTest::TearDown();
+    }
+};
+
+TEST_F(TeamLedgerTest, RequireActiveMemberAndMatchingProject)
+{
+    TeamLedger teams(file);
+    EXPECT_EQ(TeamLedger::digest("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    auto owner = teams.authorize(token, project, scopes);
+    EXPECT_EQ(scopes, J::array({"read", "follow"}));
+    EXPECT_EQ(owner.key, key);
+    EXPECT_THROW(teams.authorize(token + "0", project, scopes), Error);
+    EXPECT_THROW(teams.authorize("dcn2_" + std::string(64, 'd'), project, scopes), Error);
+    EXPECT_THROW(teams.authorize(token, "", scopes), Error);
+    EXPECT_THROW(teams.authorize(token, std::string(32, 'd'), scopes), Error);
+    sql(db.get(), "UPDATE api_keys SET can_follow=0");
+    teams.authorize(token, project, scopes);
+    EXPECT_EQ(scopes, J::array({"read"}));
+    EXPECT_THROW(teams.checkpoint(owner), Error);
+    sql(db.get(), "UPDATE members SET role='viewer'");
+    EXPECT_THROW(teams.authorize(token, project, scopes), Error);
+    sql(db.get(), "UPDATE members SET role='editor'; UPDATE accounts SET active=0 WHERE user_id='owner'");
+    EXPECT_THROW(teams.authorize(token, project, scopes), Error);
+    sql(db.get(), "UPDATE accounts SET active=(user_id='owner')");
+    EXPECT_THROW(teams.authorize(token, project, scopes), Error);
+    sql(db.get(), "UPDATE accounts SET active=1; UPDATE api_keys SET revoked_at=unixepoch()");
+    EXPECT_THROW(teams.authorize(token, project, scopes), Error);
+}
+
+TEST_F(TeamLedgerTest, GuardAttemptsAgainstDuplicateEventsAndStaleVersions)
+{
+    TeamLedger teams(file);
+    const auto owner = teams.authorize(token, project, scopes);
+    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, true);
+    ledger.create(owner, DemandEnvelope(context, payload), "request", "job");
+    ASSERT_TRUE(ledger.start("job"));
+    auto spend = [&](int64_t cu)
+    {
+        ledger.debit("job", false, cu, [&](int64_t number) { teams.charge(owner, "job", number, "trace_block", cu); });
+    };
+    spend(6);
+    EXPECT_THROW(teams.charge(owner, "job", 1, "trace_block", 1), Error);
+    EXPECT_THROW(spend(7), Error);
+    EXPECT_THROW(spend(5), Error);
+    EXPECT_EQ(ledger.poll(owner, "job").at("rpc_calls"), 1);
+    EXPECT_EQ(row(db.get(), "SELECT sum(micro_usd) cost FROM usage_events").at("cost"), 12);
+    sql(db.get(), "UPDATE api_keys SET version=2");
+    EXPECT_THROW(teams.checkpoint(owner), Error);
+    EXPECT_THROW(spend(4), Error);
+    const auto fresh = teams.authorize(token, project, scopes);
+    EXPECT_EQ(ledger.poll(fresh, "job").at("rpc_cu"), 6);
+    EXPECT_THROW(teams.charge(fresh, "another", 1, "trace_block", 5), Error);
+    teams.charge(fresh, "another", 1, "trace_block", 4);
+    EXPECT_EQ(row(db.get(), "SELECT sum(cu) used FROM usage_daily").at("used"), 10);
+}
+
+TEST_F(TeamLedgerTest, AggregateDailyAndMonthlyLimitsUnderSimultaneousWriters)
+{
+    TeamLedger first(file), second(file);
+    const auto owner = first.authorize(token, project, scopes);
+    std::barrier gate(2);
+    std::atomic_int accepted = 0;
+    auto run = [&](TeamLedger& teams, const std::string& id)
+    {
+        gate.arrive_and_wait();
+        try
+        {
+            teams.charge(owner, id, 1, "trace_block", 7);
+            ++accepted;
+        }
+        catch (const Error& e)
+        {
+            EXPECT_EQ(e.code, "team_budget_exceeded");
+        }
+    };
+    std::jthread a([&] { run(first, "one"); });
+    std::jthread b([&] { run(second, "two"); });
+    a.join();
+    b.join();
+    ASSERT_EQ(accepted, 1);
+    sql(db.get(), "UPDATE api_keys SET daily_cu=50,monthly_cu=100; UPDATE projects SET daily_cu=8");
+    EXPECT_THROW(first.charge(owner, "project", 1, "trace_block", 2), Error);
+    sql(db.get(), "UPDATE projects SET daily_cu=50; UPDATE plans SET daily_cu=8");
+    EXPECT_THROW(first.charge(owner, "plan", 1, "trace_block", 2), Error);
+    sql(db.get(), "UPDATE plans SET daily_cu=100; UPDATE accounts SET monthly_cu=100;"
+                  "INSERT INTO usage_daily VALUES('owner','other','other',date('now','start of month'),93)");
+    EXPECT_THROW(first.charge(owner, "account", 1, "trace_block", 1), Error);
+    sql(db.get(), "UPDATE accounts SET monthly_cu=200; UPDATE usage_daily SET day=date('now','start of month','-1 day') "
+                  "WHERE key_id='other'");
+    first.charge(owner, "account", 1, "trace_block", 1);
+}
+
+TEST_F(TeamLedgerTest, RecoveryKeepsVersionAndLogicalOwnerWithoutHandoff)
+{
+    TeamLedger teams(file);
+    const auto owner = teams.authorize(token, project, scopes);
+    DemandEnvelope e(context, payload);
+    {
+        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, true);
+        ledger.create(owner, e, "request", "job");
+    }
+    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, true, true);
+    sql(db.get(), "UPDATE api_keys SET version=2");
+    const auto fresh = teams.authorize(token, project, scopes);
+    const auto restored = ledger.recover(true, &teams);
+    ASSERT_EQ(restored.size(), 1);
+    EXPECT_EQ(restored.at(0).at("team").at("version"), 1);
+    EXPECT_THROW(teams.checkpoint(owner), Error);
+    EXPECT_EQ(ledger.replay(fresh, e, "next").at("job_id"), "job");
+    EXPECT_TRUE(ledger.poll(0, "job").is_null());
+    EXPECT_TRUE(ledger.poll(DemandOwner(project, std::string(32, 'f'), 1), "job").is_null());
+    EXPECT_TRUE(ledger.poll(DemandOwner(std::string(32, 'f'), key, 1), "job").is_null());
+    DemandHandoff handoff(path, "example", 1, "db", grants);
+    DemandQueue queue;
+    queue.finish(queue.admit(owner, owner.client(), "query", true).job, "result");
+    handoff.save(queue);
+    EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(TeamLedgerTest, RecoverCommittedTeamDebitWithoutDispatchingOrBillingTwice)
+{
+    TeamLedger teams(file);
+    const auto owner = teams.authorize(token, project, scopes);
+    DemandEnvelope e(context, payload);
+    {
+        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, true);
+        ledger.create(owner, e, "request", "job");
+        ASSERT_TRUE(ledger.start("job"));
+        // Simulate process loss after the metering transaction but before the journal commit.
+        EXPECT_THROW(ledger.debit("job", true, 6, [&](int64_t n)
+        {
+            teams.charge(owner, "job", n, "eth_getBlockByNumber", 6, true);
+            throw std::runtime_error("fault");
+        }), Error);
+        EXPECT_EQ(ledger.poll(owner, "job").at("rpc_calls"), 0);
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, true, true);
+        EXPECT_TRUE(ledger.recover(true, &teams).empty());
+        auto r = ledger.replay(owner, e, "replay" + std::to_string(i));
+        EXPECT_EQ(r.at("state"), "interrupted");
+        EXPECT_EQ(r.at("rpc_calls"), 1);
+        EXPECT_EQ(r.at("reference_calls"), 1);
+        EXPECT_EQ(r.at("rpc_cu"), 6);
+        EXPECT_EQ(row(db.get(), "SELECT sum(cu) used FROM usage_daily").at("used"), 6);
+    }
+}
+
+TEST_F(TeamLedgerTest, ReaderCannotWriteAndDamagedSchemaRefusesSpending)
+{
+    TeamLedger teams(file), reader(file, true);
+    const auto owner = reader.authorize(token, project, scopes);
+    EXPECT_THROW(reader.charge(owner, "reader", 1, "trace_block", 1), Error);
+    sql(db.get(), "DROP TRIGGER add_daily");
+    EXPECT_THROW(teams.charge(owner, "broken", 1, "trace_block", 1), Error);
+    EXPECT_THROW((void)TeamLedger(file), Error);
+    EXPECT_EQ(row(db.get(), "SELECT count(*) n FROM usage_events").at("n"), 0);
 }
 
 TEST(DemandQueue, RetryAfterHeaderRoundTrips)

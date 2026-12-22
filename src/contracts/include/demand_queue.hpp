@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include "crypto.hpp"
+#include "demand_owner.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -14,8 +15,7 @@
 
 namespace dcn::contracts
 {
-// Each service belongs to one project. Job ownership is the credential's position in
-// that process's immutable grant list. Distinct credentials can share one cost quota.
+// Distinct credentials can share a client quota without sharing private jobs.
 class DemandQueue final
 {
     friend class DemandHandoff;
@@ -29,11 +29,11 @@ public:
     {
         friend class DemandQueue;
         friend class DemandHandoff;
-        Job(size_t credential, const std::string& account, const std::string& restoredId)
+        Job(const DemandOwner& credential, const std::string& account, const std::string& restoredId)
             : owner(credential), retain(true), client(account), id(restoredId), result(completion.get_future().share())
         {
         }
-        const size_t owner;
+        const DemandOwner owner;
         const std::string canonical;
         bool retain;
         bool cancelled = false;
@@ -46,7 +46,7 @@ public:
         const std::shared_future<std::string> result;
         std::atomic<bool> running {false};
 
-        Job(size_t credential, std::string account, std::string key, bool detached, const std::string& restoredId = {})
+        Job(const DemandOwner& credential, std::string account, std::string key, bool detached, const std::string& restoredId = {})
             : owner(credential)
             , canonical(std::move(key))
             , retain(detached)
@@ -55,6 +55,7 @@ public:
             , result(completion.get_future().share())
         {
         }
+        const DemandOwner& credential() const { return owner; }
         bool ready() const { return result.wait_for(std::chrono::seconds::zero()) == std::future_status::ready; }
         J pending() const
         {
@@ -66,7 +67,7 @@ public:
         std::shared_ptr<Job> job;
         bool launch;
     };
-    Admission admit(size_t owner,
+    Admission admit(const DemandOwner& owner,
                     const std::string& client,
                     const std::string& canonical,
                     bool detached,
@@ -94,7 +95,7 @@ public:
         active.push_back(job);
         return {std::move(job), true};
     }
-    void markCancelled(size_t owner, const std::string& id)
+    void markCancelled(const DemandOwner& owner, const std::string& id)
     {
         std::lock_guard lock(mutex);
         for (auto& job : active)
@@ -131,7 +132,7 @@ public:
         }
         prune(now);
     }
-    std::shared_ptr<Job> find(size_t owner, const std::string& id, Clock::time_point now = Clock::now())
+    std::shared_ptr<Job> find(const DemandOwner& owner, const std::string& id, Clock::time_point now = Clock::now())
     {
         std::lock_guard lock(mutex);
         prune(now);

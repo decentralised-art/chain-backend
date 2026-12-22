@@ -585,6 +585,7 @@ class Manager:
         env.pop('DCN_PT_CACHE_DIR', None)
         env.pop('DCN_PT_INPUT_ID', None)
         if self.profile == 'pt':
+            env.pop('DCN_TEAM_DB', None)
             digest = pack.pt_bootstrap_digest(package, a['current'])
             if digest:
                 env['DCN_PT_BOOTSTRAP_SHA256'] = digest

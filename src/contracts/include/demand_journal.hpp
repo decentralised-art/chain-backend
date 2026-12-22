@@ -2,7 +2,9 @@
 #include "common.hpp"
 #include "crypto.hpp"
 #include "demand.hpp"
+#include "demand_owner.hpp"
 #include "private_sqlite.hpp"
+#include "team_ledger.hpp"
 #include "unified.hpp"
 
 #include <algorithm>
@@ -54,6 +56,13 @@ class DemandJournal final
     sqlite3* db;
     std::mutex guard;
     std::vector<std::string> owners;
+    std::string ownerTag(const DemandOwner& owner) const
+    {
+        if (!owner.managed()) return owners.at(owner.grant);
+        check(DemandOwner::validId(owner.project) && DemandOwner::validId(owner.key) && owner.version > 0,
+              "Invalid managed job owner", 503);
+        return "team:" + owner.project + ":" + owner.key;
+    }
     static constexpr int64_t maxBytes = 64 * 1024 * 1024;
     static constexpr auto summary =
         "seq,job_id,request_id,state,created_at,started_at,finished_at,rpc_calls,rpc_cu,reference_calls,"
@@ -73,12 +82,12 @@ class DemandJournal final
         sql(db, "INSERT INTO receipts(request_id,job_id,action) VALUES(?,?,?)", {request, id, action});
         sql(db, "DELETE FROM receipts WHERE seq<=(SELECT max(seq) FROM receipts)-100000");
     }
-    J select(size_t owner, const std::string& id)
+    J select(const DemandOwner& owner, const std::string& id)
     {
         return row(db,
                    "SELECT * FROM jobs WHERE owner=? AND job_id=? AND "
                    "(finished_at IS NULL OR finished_at>unixepoch()-86400)",
-                   {owners.at(owner), id});
+                   {ownerTag(owner), id});
     }
     void interrupt(const std::string& id)
     {
@@ -95,7 +104,8 @@ public:
                   int64_t chain,
                   const std::string& lineage,
                   const J& grants,
-                  bool bound = false)
+                  bool bound = false,
+                  bool teams = false)
     {
         const bool fresh = !std::filesystem::exists(filename);
         check(!bound || !fresh, "Missing durable job ledger", 503);
@@ -147,6 +157,9 @@ public:
                   row(db, "PRAGMA foreign_key_check").is_null(),
               "Damaged job ledger",
               503);
+        if (teams)
+            sql(db, "CREATE TABLE IF NOT EXISTS team_jobs(job_id TEXT PRIMARY KEY NOT NULL "
+                    "REFERENCES jobs(job_id) ON DELETE CASCADE,version INTEGER NOT NULL CHECK(version>0))");
         for (const auto& grant : grants)
         {
             const auto scopes = grant.at("scopes").get<std::set<std::string>>();
@@ -157,7 +170,7 @@ public:
 
     // Work without a recorded dispatch can be resumed. A provider might have processed
     // an attempt even if its response was lost. Never silently issue that attempt twice.
-    J recover(bool enabled)
+    J recover(bool enabled, TeamLedger* teams = nullptr)
     {
         std::lock_guard lock(guard);
         J pending = J::array();
@@ -167,14 +180,36 @@ public:
                    prune();
                    for (auto& r : rows(db, "SELECT * FROM jobs WHERE finished_at IS NULL ORDER BY seq"))
                    {
-                       const auto it = std::ranges::find(owners, r.at("owner").get<std::string>());
-                       if (!enabled || it == owners.end() || r.at("rpc_calls") != 0)
+                       const auto tag = r.at("owner").get<std::string>();
+                       const auto it = std::ranges::find(owners, tag);
+                       if (it != owners.end())
+                           r["credential"] = std::distance(owners.begin(), it);
+                       else if (teams && tag.size() == 70 && tag.starts_with("team:") && tag[37] == ':' &&
+                                DemandOwner::validId(tag.substr(5, 32)) && DemandOwner::validId(tag.substr(38)))
+                       {
+                           const auto pin = row(db, "SELECT version FROM team_jobs WHERE job_id=?", {r.at("job_id")});
+                           if (!pin.is_null() && pin.at("version") > 0)
+                               r["team"] = {{"project", tag.substr(5, 32)}, {"key", tag.substr(38)},
+                                            {"version", pin.at("version")}};
+                       }
+                       if (r.contains("team"))
+                       {
+                           const auto event = teams->unacknowledged(r.at("job_id"), r.at("rpc_calls"), r.at("team"));
+                           if (!event.is_null())
+                           {
+                               sql(db, "UPDATE jobs SET rpc_calls=rpc_calls+1,rpc_cu=rpc_cu+?,"
+                                       "reference_calls=reference_calls+? WHERE job_id=?",
+                                   {event.at("cu"), event.at("is_reference"), r.at("job_id")});
+                               interrupt(r.at("job_id"));
+                               continue;
+                           }
+                       }
+                       if (!enabled || (!r.contains("credential") && !r.contains("team")) || r.at("rpc_calls") != 0)
                        {
                            interrupt(r.at("job_id"));
                            continue;
                        }
                        sql(db, "UPDATE jobs SET state='queued', started_at=NULL WHERE job_id=?", {r.at("job_id")});
-                       r["credential"] = std::distance(owners.begin(), it);
                        pending.push_back(r);
                    }
                });
@@ -182,7 +217,7 @@ public:
     }
 
     // This lookup and create() have a single caller on the serialized submission executor.
-    J replay(size_t owner, const DemandEnvelope& e, const std::string& request)
+    J replay(const DemandOwner& owner, const DemandEnvelope& e, const std::string& request)
     {
         if (e.key.empty()) return nullptr;
         std::lock_guard lock(guard);
@@ -193,7 +228,7 @@ public:
                    prune();
                    result = row(db,
                                 "SELECT * FROM jobs WHERE owner=? AND idem=?",
-                                {owners.at(owner), tag(owners.at(owner), e.key)});
+                                {ownerTag(owner), tag(ownerTag(owner), e.key)});
                    if (result.is_null()) return;
                    if (result.at("canonical") != e.canonical)
                        fail(409, "Key already used for a different request or budget", "idempotency_conflict");
@@ -201,11 +236,11 @@ public:
                });
         return result;
     }
-    std::string coalescingKey(size_t owner, const DemandEnvelope& e) const
+    std::string coalescingKey(const DemandOwner& owner, const DemandEnvelope& e) const
     {
-        return e.canonical + ":" + (e.key.empty() ? "" : tag(owners.at(owner), e.key));
+        return e.canonical + ":" + (e.key.empty() ? "" : tag(ownerTag(owner), e.key));
     }
-    void create(size_t owner, const DemandEnvelope& e, const std::string& request, const std::string& id)
+    void create(const DemandOwner& owner, const DemandEnvelope& e, const std::string& request, const std::string& id)
     {
         std::lock_guard lock(guard);
         atomic(db,
@@ -218,13 +253,15 @@ public:
                        "INSERT INTO jobs(job_id,owner,request_id,idem,canonical,payload,state,max_calls,max_cu) "
                        "VALUES(?,?,?,?,?,?,'queued',?,?)",
                        {id,
-                        owners.at(owner),
+                        ownerTag(owner),
                         request,
-                        e.key.empty() ? J(nullptr) : J(tag(owners.at(owner), e.key)),
+                        e.key.empty() ? J(nullptr) : J(tag(ownerTag(owner), e.key)),
                         e.canonical,
                         e.query.dump(),
                         e.maxCalls,
                         e.maxCu});
+                   if (owner.managed())
+                       sql(db, "INSERT INTO team_jobs(job_id,version) VALUES(?,?)", {id, owner.version});
                    record(request, id, "submit");
                });
     }
@@ -244,27 +281,44 @@ public:
         std::lock_guard lock(guard);
         if (row(db, "SELECT 1 FROM jobs WHERE job_id=? AND state='running'", {id}).is_null()) inactive();
     }
-    void debit(const std::string& id, bool reference, int64_t cu)
+    void debit(const std::string& id, bool reference, int64_t cu,
+               const std::function<void(int64_t)>& charge = {})
     {
         std::lock_guard lock(guard);
-        try
+        auto attempt = [&]
         {
             check(cu >= 0, "Negative CU", 503);
-            sql(db,
+            const auto update = row(db,
                 "UPDATE jobs SET rpc_calls=rpc_calls+1,rpc_cu=rpc_cu+?,reference_calls=reference_calls+? "
                 "WHERE job_id=? AND state='running' AND (max_calls<0 OR rpc_calls<max_calls) "
-                "AND (max_cu<0 OR ?<=max_cu-rpc_cu) AND rpc_cu<=9223372036854775807-?",
+                "AND (max_cu<0 OR ?<=max_cu-rpc_cu) AND rpc_cu<=9223372036854775807-? RETURNING rpc_calls",
                 {cu, reference, id, cu, cu});
-            if (sqlite3_changes(db) == 1) return;
+            if (update.is_null())
+            {
+                const auto curr = row(db, "SELECT state FROM jobs WHERE job_id=?", {id});
+                if (curr.is_null()) unavailable();
+                if (curr.at("state") != "running") inactive();
+                fail(429, "Per-job RPC limit reached", "job_budget_exceeded");
+            }
+            if (charge) charge(update.at("rpc_calls").get<int64_t>());
+        };
+        try
+        {
+            // A refused team debit rolls back this job's attempt as well.
+            if (charge)
+                atomic(db, attempt);
+            else
+                attempt();
+        }
+        catch (const Error& e)
+        {
+            if (e.code == "job_cancelled" || e.code == "job_budget_exceeded" || e.code.starts_with("team_")) throw;
+            unavailable();
         }
         catch (...)
         {
             unavailable();
         }
-        const auto curr = row(db, "SELECT state FROM jobs WHERE job_id=?", {id});
-        if (curr.is_null()) unavailable();
-        if (curr.at("state") != "running") inactive();
-        fail(429, "Per-job RPC limit reached", "job_budget_exceeded");
     }
     void finish(const std::string& id, const std::string& data, const Error* failure)
     {
@@ -312,12 +366,12 @@ public:
             unavailable();
         }
     }
-    J poll(size_t owner, const std::string& id)
+    J poll(const DemandOwner& owner, const std::string& id)
     {
         std::lock_guard lock(guard);
         return select(owner, id);
     }
-    J cancel(size_t owner, const std::string& id, const std::string& request)
+    J cancel(const DemandOwner& owner, const std::string& id, const std::string& request)
     {
         std::lock_guard lock(guard);
         J value;
@@ -335,7 +389,7 @@ public:
                });
         return value;
     }
-    J history(size_t owner, const J& params)
+    J history(const DemandOwner& owner, const J& params)
     {
         fields(params, {"job_id", "request_id", "limit", "before"});
         std::lock_guard lock(guard);
@@ -372,7 +426,7 @@ public:
                  std::string("SELECT ") + summary +
                      " FROM jobs WHERE owner=? AND seq<? AND (finished_at IS NULL OR finished_at>unixepoch()-86400) "
                      "ORDER BY seq DESC LIMIT ?",
-                 {owners.at(owner), number("before", INT64_MAX), limit + 1});
+                 {ownerTag(owner), number("before", INT64_MAX), limit + 1});
         J next;
         if (list.size() > static_cast<size_t>(limit))
         {
@@ -383,13 +437,13 @@ public:
     }
 
 private:
-    J detail(size_t owner, const std::string& id)
+    J detail(const DemandOwner& owner, const std::string& id)
     {
         auto info = row(db,
                         std::string("SELECT ") + summary +
                             ",result IS NOT NULL AS result_retained FROM jobs WHERE owner=? AND job_id=? AND "
                             "(finished_at IS NULL OR finished_at>unixepoch()-86400)",
-                        {owners.at(owner), id});
+                        {ownerTag(owner), id});
         if (info.is_null()) missing();
         info["result_retained"] = info.at("result_retained") == 1;
         info["requests"] = rows(db,

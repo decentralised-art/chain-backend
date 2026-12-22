@@ -283,7 +283,7 @@ def reader(profile):
         require(os.environ.get('DCN_CONTRACTS_ON_DEMAND') == '1', 'A pinned demand profile is required')
         for key in ('DCN_PROJECT', 'DCN_PROJECTS', 'DCN_TRACE_PROFILE', 'DCN_CONTRACTS_CHAIN_ID',
                     'DCN_CONTRACTS_CONFIRMATIONS', 'DCN_CONTRACTS_INDEX_FROM', 'DCN_RPM', 'DCN_UNITS',
-                    'DCN_CACHE_READ_LIMIT', 'DCN_CACHE_QUEUE_MS', 'DCN_CONTRACTS_TRACE_ADDRESSES'):
+                    'DCN_TEAM_DB', 'DCN_CACHE_READ_LIMIT', 'DCN_CACHE_QUEUE_MS', 'DCN_CONTRACTS_TRACE_ADDRESSES'):
             if key in os.environ:
                 env[key] = os.environ[key]
         for project in json.loads(env['DCN_PROJECTS'])['projects']:

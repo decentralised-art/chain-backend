@@ -12,6 +12,7 @@
 #include "graph.hpp"
 #include "history.hpp"
 #include "live_calls.hpp"
+#include "team_ledger.hpp"
 #include "tx.hpp"
 #include "tx_internal.hpp"
 
@@ -32,7 +33,8 @@ struct Input
 {
     std::string method, path, query, raw, op;
     int cost = 0;
-    size_t credential = 0;
+    DemandOwner credential;
+    J scopes;
     std::string client, jobId;
     std::string requestId = base64url(crypto::randomBytes(16));
     bool localGraph = false;
@@ -159,6 +161,7 @@ class Service
     std::mutex budget, writes, indexing, compileLock, readiness;
     DemandQueue demands;
     std::optional<DemandJournal> journal;
+    std::optional<TeamLedger> team;
     std::mutex scheduling;
     std::atomic_bool ledgerHealthy {true};
     struct Waiting
@@ -189,15 +192,28 @@ class Service
             return v.empty() ? std::string() : v.front();
         };
         const auto key = single(Header::ContractsKey);
-        size_t owner = settings.grants.size();
-        for (size_t i = 0; i < settings.grants.size(); ++i)
-            if (crypto::equalConstantTime(key, settings.grants.at(i).at("key").get_ref<const std::string&>()))
-                owner = i;
-        if (owner == settings.grants.size()) fail(401, "Contracts API key required", "unauthorized");
-        const auto& grant = settings.grants.at(owner);
-        const auto& scopes = grant.at("scopes");
         const auto project = single(Header::Project);
-        if (!project.empty() && project != settings.base.project) fail(403, "Wrong project", "project_mismatch");
+        DemandOwner owner;
+        J scopes;
+        std::string client;
+        if (team && key.starts_with("dcn2_"))
+        {
+            owner = team->authorize(key, project, scopes);
+            client = owner.client();
+        }
+        else
+        {
+            size_t index = settings.grants.size();
+            for (size_t i = 0; i < settings.grants.size(); ++i)
+                if (crypto::equalConstantTime(key, settings.grants.at(i).at("key").get_ref<const std::string&>()))
+                    index = i;
+            if (index == settings.grants.size()) fail(401, "Contracts API key required", "unauthorized");
+            const auto& grant = settings.grants.at(index);
+            if (!project.empty() && project != settings.base.project) fail(403, "Wrong project", "project_mismatch");
+            owner = DemandOwner(index);
+            client = grant.at("client").get<std::string>();
+            scopes = grant.at("scopes");
+        }
         if (!req.getHeader(Header::TransferEncoding).empty()) fail(400, "Use Content-Length");
         const auto path = req.getPath().getFullPath().substr(10);
         if (path.empty() || !path.starts_with('/')) fail(404, "Unknown route", "not_found");
@@ -252,7 +268,8 @@ class Service
                      op,
                      0,
                      owner,
-                     grant.at("client").get<std::string>(),
+                     scopes,
+                     std::move(client),
                      {}};
         if (!post && (op == "dependencies" || op == "observations"))
         {
@@ -284,6 +301,10 @@ class Service
                                                                  {"discover", "read"}};
         const bool jobRoute = op == "jobs" || op == "cancel";
         const bool catalog = op == "capabilities";
+        // Services keys are limited to durable jobs and offline reads. Unscoped
+        // graph queries, relay, probes and administrative calls are excluded.
+        if (owner.managed() && !(catalog || jobRoute || op == "demand" || input.localGraph))
+            fail(403, "Route unavailable for managed keys", "forbidden");
         const std::string scope = jobRoute               ? "follow"
                                   : monitor              ? (has("monitor") ? "monitor" : "admin")
                                   : !input.jobId.empty() ? "follow"
@@ -372,12 +393,12 @@ class Service
         if (op == "capabilities")
         {
             fields(body, {});
-            const auto& scopes = settings.grants.at(input.credential).at("scopes");
+            const auto& scopes = input.scopes;
             const auto has = [&](const std::string& scope)
             { return std::find(scopes.begin(), scopes.end(), scope) != scopes.end(); };
             const bool enabled = journal.has_value() && ledgerHealthy && (has("follow") || has("admin"));
             J info = {{"chain_id", c.chainId},
-                      {"project", c.project},
+                      {"project", input.credential.managed() ? input.credential.project : c.project},
                       {"scopes", scopes},
                       {"read_only", settings.readOnly},
                       {"demand",
@@ -402,7 +423,8 @@ class Service
                       {"relay",
                        has("send") && !settings.readOnly && settings.relayAllowed() &&
                            row(c.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null()},
-                      {"events", has("read") && settings.eventsEnabled && !(settings.onDemand && settings.readOnly)},
+                      {"events", !input.credential.managed() && has("read") && settings.eventsEnabled &&
+                                     !(settings.onDemand && settings.readOnly)},
                       {"cache_read_limit", settings.cacheReadLimit},
                       {"cache_queue_ms", settings.cacheQueueMs}};
             if (enabled) info["demand"]["pricing"] = settings.rpcBudget->pricing();
@@ -571,8 +593,19 @@ class Service
             RpcBudget::Scope scope(
                 job->client,
                 std::move(reservation),
-                [this, job](const std::string&, bool ref, int64_t cu) { journal->debit(job->id, ref, cu); },
-                [this, job] { journal->checkpoint(job->id); });
+                [this, job](const std::string& method, bool ref, int64_t cu)
+                {
+                    if (job->credential().managed())
+                        journal->debit(job->id, ref, cu, [&](int64_t attempt)
+                        { team->charge(job->credential(), job->id, attempt, method, cu, ref); });
+                    else
+                        journal->debit(job->id, ref, cu);
+                },
+                [this, job]
+                {
+                    journal->checkpoint(job->id);
+                    if (job->credential().managed()) team->checkpoint(job->credential());
+                });
             stats.startJob("demand");
             const auto result = demandIndex(demandConnection.ctx,
                                             "POST",
@@ -639,16 +672,25 @@ class Service
     void recoverJobs(bool enabled)
     {
         std::lock_guard lock(scheduling);
-        for (const auto& item : journal->recover(enabled))
+        for (const auto& item : journal->recover(enabled, team ? &*team : nullptr))
         {
-            const size_t owner = item.at("credential");
+            DemandOwner owner;
+            if (item.contains("team"))
+            {
+                const auto& pin = item.at("team");
+                owner = DemandOwner(pin.at("project"), pin.at("key"), pin.at("version"));
+            }
+            else
+                owner = DemandOwner(item.at("credential").get<size_t>());
             const auto id = item.at("job_id").get<std::string>();
-            const auto client = settings.grants.at(owner).at("client").get<std::string>();
+            const auto client = owner.managed() ? owner.client()
+                                                : settings.grants.at(owner.grant).at("client").get<std::string>();
             const auto key = item.at("canonical").get<std::string>() + ":" +
                              (item.at("idem").is_null() ? "" : item.at("idem").get<std::string>());
             std::shared_ptr<DemandQueue::Job> job;
             try
             {
+                if (owner.managed()) team->checkpoint(owner);
                 auto submission = demands.admit(owner, client, key, true, id);
                 check(submission.launch, "Duplicate recovered job", 503);
                 job = submission.job;
@@ -677,6 +719,7 @@ class Service
         DemandEnvelope e(settings.base, std::move(body));
         std::lock_guard lock(scheduling);
         if (!ledgerHealthy) fail(503, "Job recovery required", "job_store_unavailable");
+        if (input.credential.managed()) team->checkpoint(input.credential);
         J prior = journal->replay(input.credential, e, input.requestId);
         if (!prior.is_null()) co_return Submission {nullptr, detached, automatic, std::move(prior)};
         auto [job, launch] =
@@ -892,6 +935,19 @@ public:
             handoff.emplace(path, settings.base.project, settings.base.chainId, settings.dbPath, settings.grants);
             handoff->consume(demands);
         }
+        if (const auto* path = std::getenv("DCN_TEAM_DB"))
+        {
+            const auto* mode = std::getenv("DCN_SERVICE_MODE");
+            check(mode && std::string_view(mode) == "contracts" && settings.onDemand &&
+                      (settings.readOnly || settings.rpcBudget),
+                  "Services keys require a budgeted dedicated on-demand Contracts service");
+            for (const auto& grant : settings.grants)
+                check(!grant.at("key").get_ref<const std::string&>().starts_with("dcn2_"),
+                      "The dcn2_ namespace is reserved for Services credentials");
+            // The dispatch callback and its active job live on this worker thread.
+            demandConnection.ctx.parallelRpc = false;
+            team.emplace(path, settings.readOnly);
+        }
         if (!settings.readOnly && settings.rpcBudget)
         {
             auto lineage = row(initial.ctx.db, "SELECT uuid FROM evm_lineage").at("uuid").get<std::string>();
@@ -902,7 +958,8 @@ public:
                             settings.base.chainId,
                             lineage,
                             settings.grants,
-                            binding != 0);
+                            binding != 0,
+                            team.has_value());
             if (binding == 0) sql(initial.ctx.db, "PRAGMA guard.application_id=1145261642");
             settings.rpcBudget->reclaimJobs(lineage);
             recoverJobs(row(initial.ctx.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null());

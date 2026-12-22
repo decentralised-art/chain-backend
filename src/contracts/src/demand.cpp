@@ -334,7 +334,7 @@ bool refreshScope(Context& c, Query& q, int maxScopes, const TraceObservation& o
     catch (const Error& e)
     {
         if (observe && e.code != "job_cancelled" && e.code != "job_store_unavailable" &&
-            e.code != "job_budget_exceeded")
+            e.code != "job_budget_exceeded" && !e.code.starts_with("team_"))
             observe(q.source(), e.code);
         throw;
     }

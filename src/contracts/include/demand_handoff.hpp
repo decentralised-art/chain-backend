@@ -72,13 +72,16 @@ public:
         J jobs = J::array();
         for (const auto& job : queue.completed)
         {
+            // Managed completions are restored exclusively from the durable journal.
+            if (job->owner.managed()) continue;
             J entry = result(*job);
             entry["id"] = job->id;
-            entry["owner"] = job->owner;
+            entry["owner"] = job->owner.grant;
             entry["expires"] = epoch + std::chrono::duration_cast<Millis>(job->expires - now).count();
-            entry["tag"] = tag(binding, grants.at(job->owner), entry);
+            entry["tag"] = tag(binding, grants.at(job->owner.grant), entry);
             jobs.push_back(std::move(entry));
         }
+        if (jobs.empty()) return;
         const auto bytes = J {{"version", 1}, {"jobs", std::move(jobs)}}.dump();
         check(bytes.size() <= fileLimit, "Demand handoff too large");
         const auto tmp = file.parent_path() / ("handoff-" + base64url(crypto::randomBytes(18)));
