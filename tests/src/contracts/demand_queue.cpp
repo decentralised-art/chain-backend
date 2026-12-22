@@ -660,7 +660,9 @@ TEST_F(TeamLedgerTest, FailedJournalCommitSettlesBeforeFailureOrCancellation)
             }), Error);
             EXPECT_EQ(ledger.poll(owner, id).at("rpc_calls"), 0);
             if (id == "cancelled")
+            {
                 EXPECT_EQ(ledger.cancel(owner, id, "cancel").at("rpc_calls"), 1);
+            }
             else
             {
                 const Error failure(503, "failed", "job_store_unavailable");

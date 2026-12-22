@@ -68,7 +68,10 @@ protected:
         catch (const Error& e)
         {
             EXPECT_EQ(e.status, status) << e.what();
-            if (status == 409) EXPECT_EQ(e.code, "stale_cursor");
+            if (status == 409)
+            {
+                EXPECT_EQ(e.code, "stale_cursor");
+            }
         }
         EXPECT_TRUE(sqlite3_get_autocommit(c.db));
     }
