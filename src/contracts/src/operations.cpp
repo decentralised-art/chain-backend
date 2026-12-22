@@ -271,11 +271,11 @@ J Stats::ready(const Settings& s, Context& c, int active)
             {
                 const auto height = std::min(head, s.profile.value("probe_height", head));
                 const bool fixed = s.profile.contains("probe_height") && s.profile.at("probe_height") == height;
-                auto probes = demandReadiness(c, height, fixed);
-                for (const auto& [method, item] : probes.items())
+                auto demandProbes = demandReadiness(c, height, fixed);
+                for (const auto& [method, item] : demandProbes.items())
                     observeTrace(method, item.value("reason", ""));
                 r["trace_methods"] = traceTimes();
-                for (auto& [method, item] : probes.items())
+                for (auto& [method, item] : demandProbes.items())
                 {
                     r["trace_methods"][method].update(item);
                     if (!item.at("available").get<bool>())
