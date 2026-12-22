@@ -523,7 +523,7 @@ TEST_F(TeamLedgerTest, GuardAttemptsAgainstDuplicateEventsAndStaleVersions)
 {
     TeamLedger teams(file);
     const auto owner = teams.authorize(token, project, scopes);
-    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, true);
+    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, &teams);
     ledger.create(owner, DemandEnvelope(context, payload), "request", "job");
     ASSERT_TRUE(ledger.start("job"));
     auto spend = [&](int64_t cu)
@@ -588,17 +588,19 @@ TEST_F(TeamLedgerTest, RecoveryKeepsVersionAndLogicalOwnerWithoutHandoff)
     const auto owner = teams.authorize(token, project, scopes);
     DemandEnvelope e(context, payload);
     {
-        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, true);
+        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, &teams);
         ledger.create(owner, e, "request", "job");
     }
-    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, true, true);
+    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, true, &teams);
     sql(db.get(), "UPDATE api_keys SET version=2");
     const auto fresh = teams.authorize(token, project, scopes);
-    const auto restored = ledger.recover(true, &teams);
+    const auto restored = ledger.recover(true);
     ASSERT_EQ(restored.size(), 1);
     EXPECT_EQ(restored.at(0).at("team").at("version"), 1);
     EXPECT_THROW(teams.checkpoint(owner), Error);
     EXPECT_EQ(ledger.replay(fresh, e, "next").at("job_id"), "job");
+    EXPECT_EQ(ledger.history(fresh, {{"request_id", "request"}}).at("job_id"), "job");
+    EXPECT_EQ(ledger.history(fresh, {{"request_id", "next"}}).at("requests").size(), 2);
     EXPECT_TRUE(ledger.poll(0, "job").is_null());
     EXPECT_TRUE(ledger.poll(DemandOwner(project, std::string(32, 'f'), 1), "job").is_null());
     EXPECT_TRUE(ledger.poll(DemandOwner(std::string(32, 'f'), key, 1), "job").is_null());
@@ -615,7 +617,7 @@ TEST_F(TeamLedgerTest, RecoverCommittedTeamDebitWithoutDispatchingOrBillingTwice
     const auto owner = teams.authorize(token, project, scopes);
     DemandEnvelope e(context, payload);
     {
-        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, true);
+        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, &teams);
         ledger.create(owner, e, "request", "job");
         ASSERT_TRUE(ledger.start("job"));
         // Simulate process loss after the metering transaction but before the journal commit.
@@ -628,8 +630,8 @@ TEST_F(TeamLedgerTest, RecoverCommittedTeamDebitWithoutDispatchingOrBillingTwice
     }
     for (int i = 0; i < 2; ++i)
     {
-        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, true, true);
-        EXPECT_TRUE(ledger.recover(true, &teams).empty());
+        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, true, &teams);
+        EXPECT_TRUE(ledger.recover(true).empty());
         auto r = ledger.replay(owner, e, "replay" + std::to_string(i));
         EXPECT_EQ(r.at("state"), "interrupted");
         EXPECT_EQ(r.at("rpc_calls"), 1);
@@ -637,6 +639,45 @@ TEST_F(TeamLedgerTest, RecoverCommittedTeamDebitWithoutDispatchingOrBillingTwice
         EXPECT_EQ(r.at("rpc_cu"), 6);
         EXPECT_EQ(row(db.get(), "SELECT sum(cu) used FROM usage_daily").at("used"), 6);
     }
+}
+
+TEST_F(TeamLedgerTest, FailedJournalCommitSettlesBeforeFailureOrCancellation)
+{
+    TeamLedger teams(file);
+    const auto owner = teams.authorize(token, project, scopes);
+    DemandEnvelope e(context, payload);
+    {
+        DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, false, &teams);
+        for (const std::string id : {"failed", "cancelled"})
+        {
+            e.key = id;
+            ledger.create(owner, e, "request-" + id, id);
+            ASSERT_TRUE(ledger.start(id));
+            EXPECT_THROW(ledger.debit(id, true, 4, [&](int64_t n)
+            {
+                teams.charge(owner, id, n, "eth_getBlockByNumber", 4, true);
+                throw std::runtime_error("fault");
+            }), Error);
+            EXPECT_EQ(ledger.poll(owner, id).at("rpc_calls"), 0);
+            if (id == "cancelled")
+                EXPECT_EQ(ledger.cancel(owner, id, "cancel").at("rpc_calls"), 1);
+            else
+            {
+                const Error failure(503, "failed", "job_store_unavailable");
+                ledger.finish(id, {}, &failure);
+            }
+            const auto detail = ledger.history(owner, {{"request_id", "request-" + id}});
+            EXPECT_EQ(detail.at("state"), id);
+            EXPECT_EQ(detail.at("rpc_calls"), 1);
+            EXPECT_EQ(detail.at("reference_calls"), 1);
+            EXPECT_EQ(detail.at("rpc_cu"), 4);
+        }
+    }
+    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants, true, &teams);
+    EXPECT_TRUE(ledger.recover(true).empty());
+    EXPECT_EQ(ledger.poll(owner, "failed").at("rpc_cu"), 4);
+    EXPECT_EQ(ledger.poll(owner, "cancelled").at("rpc_cu"), 4);
+    EXPECT_EQ(row(db.get(), "SELECT sum(cu) used FROM usage_daily").at("used"), 8);
 }
 
 TEST_F(TeamLedgerTest, ReaderCannotWriteAndDamagedSchemaRefusesSpending)

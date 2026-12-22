@@ -672,7 +672,7 @@ class Service
     void recoverJobs(bool enabled)
     {
         std::lock_guard lock(scheduling);
-        for (const auto& item : journal->recover(enabled, team ? &*team : nullptr))
+        for (const auto& item : journal->recover(enabled))
         {
             DemandOwner owner;
             if (item.contains("team"))
@@ -959,7 +959,7 @@ public:
                             lineage,
                             settings.grants,
                             binding != 0,
-                            team.has_value());
+                            team ? &*team : nullptr);
             if (binding == 0) sql(initial.ctx.db, "PRAGMA guard.application_id=1145261642");
             settings.rpcBudget->reclaimJobs(lineage);
             recoverJobs(row(initial.ctx.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null());

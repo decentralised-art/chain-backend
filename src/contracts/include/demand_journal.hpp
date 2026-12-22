@@ -56,6 +56,8 @@ class DemandJournal final
     sqlite3* db;
     std::mutex guard;
     std::vector<std::string> owners;
+    TeamLedger* teams;
+    std::set<std::string> unsettled;
     std::string ownerTag(const DemandOwner& owner) const
     {
         if (!owner.managed()) return owners.at(owner.grant);
@@ -89,6 +91,36 @@ class DemandJournal final
                    "(finished_at IS NULL OR finished_at>unixepoch()-86400)",
                    {ownerTag(owner), id});
     }
+    bool reconcile(const std::string& id, int64_t attempts, const J& pin)
+    {
+        const auto event = teams->unacknowledged(id, attempts, pin);
+        if (event.is_null()) return false;
+        sql(db, "UPDATE jobs SET rpc_calls=rpc_calls+1,rpc_cu=rpc_cu+?,reference_calls=reference_calls+? "
+                "WHERE job_id=? AND rpc_calls=? AND finished_at IS NULL",
+            {event.at("cu"), event.at("is_reference"), id, attempts});
+        if (sqlite3_changes(db) != 1) unavailable();
+        return true;
+    }
+    // A failed journal commit may follow a committed usage event. Before any
+    // terminal transition, settle the counters while the job is still recoverable.
+    void settle(const std::string& id)
+    {
+        if (!unsettled.contains(id)) return;
+        try
+        {
+            if (!teams || !sqlite3_get_autocommit(db)) unavailable();
+            const auto pin = row(db,
+                "SELECT rpc_calls,substr(owner,6,32) AS project,substr(owner,39,32) AS key,version "
+                "FROM jobs JOIN team_jobs USING(job_id) WHERE job_id=? AND finished_at IS NULL", {id});
+            if (pin.is_null()) unavailable();
+            reconcile(id, pin.at("rpc_calls"), pin);
+            unsettled.erase(id);
+        }
+        catch (...)
+        {
+            unavailable();
+        }
+    }
     void interrupt(const std::string& id)
     {
         sql(db,
@@ -105,7 +137,8 @@ public:
                   const std::string& lineage,
                   const J& grants,
                   bool bound = false,
-                  bool teams = false)
+                  TeamLedger* meter = nullptr)
+        : teams(meter)
     {
         const bool fresh = !std::filesystem::exists(filename);
         check(!bound || !fresh, "Missing durable job ledger", 503);
@@ -170,7 +203,7 @@ public:
 
     // Work without a recorded dispatch can be resumed. A provider might have processed
     // an attempt even if its response was lost. Never silently issue that attempt twice.
-    J recover(bool enabled, TeamLedger* teams = nullptr)
+    J recover(bool enabled)
     {
         std::lock_guard lock(guard);
         J pending = J::array();
@@ -192,17 +225,10 @@ public:
                                r["team"] = {{"project", tag.substr(5, 32)}, {"key", tag.substr(38)},
                                             {"version", pin.at("version")}};
                        }
-                       if (r.contains("team"))
+                       if (r.contains("team") && reconcile(r.at("job_id"), r.at("rpc_calls"), r.at("team")))
                        {
-                           const auto event = teams->unacknowledged(r.at("job_id"), r.at("rpc_calls"), r.at("team"));
-                           if (!event.is_null())
-                           {
-                               sql(db, "UPDATE jobs SET rpc_calls=rpc_calls+1,rpc_cu=rpc_cu+?,"
-                                       "reference_calls=reference_calls+? WHERE job_id=?",
-                                   {event.at("cu"), event.at("is_reference"), r.at("job_id")});
-                               interrupt(r.at("job_id"));
-                               continue;
-                           }
+                           interrupt(r.at("job_id"));
+                           continue;
                        }
                        if (!enabled || (!r.contains("credential") && !r.contains("team")) || r.at("rpc_calls") != 0)
                        {
@@ -285,6 +311,7 @@ public:
                const std::function<void(int64_t)>& charge = {})
     {
         std::lock_guard lock(guard);
+        if (unsettled.contains(id)) unavailable();
         auto attempt = [&]
         {
             check(cu >= 0, "Negative CU", 503);
@@ -300,18 +327,26 @@ public:
                 if (curr.at("state") != "running") inactive();
                 fail(429, "Per-job RPC limit reached", "job_budget_exceeded");
             }
-            if (charge) charge(update.at("rpc_calls").get<int64_t>());
+            if (charge)
+            {
+                unsettled.insert(id);
+                charge(update.at("rpc_calls").get<int64_t>());
+            }
         };
         try
         {
             // A refused team debit rolls back this job's attempt as well.
             if (charge)
+            {
                 atomic(db, attempt);
+                unsettled.erase(id);
+            }
             else
                 attempt();
         }
         catch (const Error& e)
         {
+            if (e.code == "team_budget_exceeded" || e.code == "team_key_inactive") unsettled.erase(id);
             if (e.code == "job_cancelled" || e.code == "job_budget_exceeded" || e.code.starts_with("team_")) throw;
             unavailable();
         }
@@ -323,6 +358,7 @@ public:
     void finish(const std::string& id, const std::string& data, const Error* failure)
     {
         std::lock_guard lock(guard);
+        settle(id);
         try
         {
             atomic(db,
@@ -374,6 +410,11 @@ public:
     J cancel(const DemandOwner& owner, const std::string& id, const std::string& request)
     {
         std::lock_guard lock(guard);
+        if (unsettled.contains(id))
+        {
+            if (select(owner, id).is_null()) missing();
+            settle(id);
+        }
         J value;
         atomic(db,
                [&]
