@@ -7,11 +7,63 @@ import http.client
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
 
 from operations import Manager, publish, require, sync
+
+
+# Expand the previous Contracts schema under the service lock before recording
+# rollback fingerprints. Both versions use the same old tables. No data is
+# rewritten and the normal exact DDL checks still apply to every rollback.
+QUALITY_SPEC = 'fda255dd492957dcb7331de19a3b6aaacdeade97'
+TEAM_SPEC = '519bd6f9e860a1fe83155d9b992df1b927b50303'
+QUALITY_DDL = (
+    """CREATE TABLE IF NOT EXISTS evm_demand_dual ( scope_id INTEGER PRIMARY KEY REFERENCES evm_demand_scopes(id) ON DELETE CASCADE );""",
+    """CREATE TABLE IF NOT EXISTS evm_proxy_samples( chain_id INTEGER NOT NULL, height INTEGER NOT NULL, hash TEXT NOT NULL, address TEXT NOT NULL, recorded_at INTEGER NOT NULL, sample TEXT NOT NULL, PRIMARY KEY(chain_id,address,height));""",
+    """CREATE INDEX IF NOT EXISTS evm_proxy_height ON evm_proxy_samples(chain_id,height,hash);""",
+    """CREATE TABLE IF NOT EXISTS evm_sample_links( chain_id INTEGER NOT NULL, height INTEGER NOT NULL, address TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(chain_id,address,height,target,kind), FOREIGN KEY(chain_id,address,height) REFERENCES evm_proxy_samples(chain_id,address,height) ON DELETE CASCADE ) WITHOUT ROWID;""",
+    """CREATE INDEX IF NOT EXISTS evm_sample_reverse ON evm_sample_links(chain_id,target,height,address);""",
+    """CREATE TABLE IF NOT EXISTS evm_source_units ( artifact_hash TEXT NOT NULL REFERENCES evm_compilations(artifact_hash) ON DELETE CASCADE, source_hash TEXT NOT NULL, license TEXT, PRIMARY KEY(artifact_hash,source_hash) );""",
+)
+
+
+def expand_quality(db):
+    expected = {}
+    for statement in QUALITY_DDL:
+        name = statement.split()[5].split('(')[0]
+        expected[name] = statement.replace(' IF NOT EXISTS', '').rstrip(';')
+    seen = {name: ' '.join(sql.split()) for name, sql in db.execute(
+        'SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL') if name in expected}
+    require(all(expected[k] == v for k, v in seen.items()), 'Unexpected quality database layout')
+    for statement in QUALITY_DDL:
+        db.execute(statement)
+    require(not db.execute('PRAGMA foreign_key_check').fetchone(), 'Quality migration failed integrity check')
+
+
+def prepare_quality(manager, before, target):
+    if manager.profile != 'contracts' or target == before['current']:
+        return
+    def spec(sha):
+        path = manager.store / sha / 'manifest.json'
+        return json.loads(path.read_text())['submodules']['submodule/api-spec']
+    if spec(before['current']) != TEAM_SPEC or spec(target) != QUALITY_SPEC:
+        return
+    # cycle() verified both manifests and stopped the primary before this step.
+    files = list(manager.primary(before).rglob('contracts.sqlite'))
+    if not files:
+        return
+    manager.backup()
+    for path in files:
+        require(path.resolve() == path and path.is_file(), 'Invalid migration path')
+        with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=3)) as db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            db.execute('PRAGMA foreign_keys=ON')
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                expand_quality(db)
 
 
 class Unit:
@@ -151,6 +203,8 @@ def cycle(manager, unit, action, sha=None):
                 elif action == 'resume':
                     result = restore_pointer(manager, record)
                 else:
+                    if action == 'upgrade':
+                        prepare_quality(manager, before, target)
                     record['schema'] = manager.schema(before)
                     publish(marker, record)
                     result = manager.switch(target)

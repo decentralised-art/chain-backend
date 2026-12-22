@@ -152,6 +152,9 @@ def server(state, keys, port, transport=fetch, *, accounting=None, floors=None,
         token = secrets.token_urlsafe(32)
         monitor = secrets.token_urlsafe(32)
         env = config(home, state, port, token, *urls)
+        # Keep the pre-existing local journal path. Starting PT here would compile
+        # unrelated contracts and contend with its own separate service.
+        env.update(DCN_SERVICE_MODE="contracts", DCN_JOURNAL_DIR=str(state / "db" / PROJECT / "journal"))
         inventory = json.loads(env["DCN_PROJECTS"])
         inventory["projects"][0]["access"].append(
             dict(secret="DCN_KEY_SUPERVISOR", scopes=["monitor"], client="monitor"))

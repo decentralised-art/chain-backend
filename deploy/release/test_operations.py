@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from operations import Manager, publish, attestation
-from rollout import cycle
+from rollout import cycle, expand_quality
 
 A, B = '1' * 64, '2' * 64
 
@@ -94,6 +94,24 @@ class LocalOperator(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Incompatible schema'):
             m.switch()
         self.assertEqual(m.active()['current'], B)
+
+    def test_quality_expansion_preserves_parent_data_and_rejects_name_collisions(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('CREATE TABLE evm_demand_scopes(id INTEGER PRIMARY KEY)')
+            db.execute('CREATE TABLE evm_compilations(artifact_hash TEXT PRIMARY KEY)')
+            db.execute('INSERT INTO evm_demand_scopes VALUES(4)')
+            expand_quality(db)
+            db.execute('INSERT INTO evm_demand_dual VALUES(4)')
+            expand_quality(db)
+            self.assertEqual(db.execute('SELECT * FROM evm_demand_dual').fetchall(), [(4,)])
+            db.execute('DELETE FROM evm_demand_scopes')
+            self.assertEqual(db.execute('SELECT * FROM evm_demand_dual').fetchall(), [])
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('CREATE TABLE evm_source_units(wrong TEXT)')
+            with self.assertRaisesRegex(ValueError, 'Unexpected quality database layout'):
+                expand_quality(db)
+            self.assertEqual(db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0], 1)
 
     def test_interrupted_migration_can_resume(self):
         import os
