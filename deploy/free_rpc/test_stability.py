@@ -98,6 +98,52 @@ class Stability(unittest.TestCase):
         self.fake = Fixture()
         self.state = self.root / "state"
 
+    def test_graph_uses_shared_read_scope_without_rpc_even_during_indexing(self):
+        reader = secrets.token_urlsafe(34)
+        base = d.config
+
+        def configure(*args):
+            env = base(*args)
+            inv = json.loads(env["DCN_PROJECTS"])
+            inv["projects"][0]["access"].append(dict(secret="DCN_KEY_SECOND", scopes=["read"]))
+            env.update(DCN_KEY_SECOND=reader, DCN_PROJECTS=json.dumps(inv))
+            return env
+
+        self.fake.probe = True
+        height = 26679958
+        target, caller = "0x" + "b" * 40, "0x" + "a" * 40
+        args = f"?chain_id=1&scope=demand&from_block={height}&to_block={height}"
+        graph = "dependencies/" + target + args + "&direction=in"
+        reverse = "observations/" + caller + args + "&direction=out"
+        with patch.object(d, "config", configure), local(self.root, self.fake) as client:
+            self.assertEqual(request(self.state, graph, key="wrong")[0], 401)
+            self.assertEqual(request(self.state, "demand", query(height), key=reader)[0], 403)
+            self.assertEqual(client(graph)["cache_coverage"], "none")
+            self.assertEqual(client(reverse)["items"], [])
+            self.assertEqual(self.fake.methods, [])
+            self.fake.gate.clear()
+            try:
+                pending = client("demand", query(height, True))
+                self.assertTrue(self.fake.entered.wait(5))
+                self.assertEqual(client(graph)["edges"], [])
+                self.assertEqual(request(self.state, "demand?job_id=" + pending["job_id"], key=reader)[0], 403)
+            finally:
+                self.fake.gate.set()
+            for _ in range(50):
+                checked = client("demand?job_id=" + pending["job_id"])
+                if "items" in checked:
+                    break
+                time.sleep(.1)
+            evidence = checked["items"][0]["evidence_id"]
+            calls = list(self.fake.methods)
+            status, report, _ = request(self.state, graph, key=reader)
+            self.assertEqual(status, 200)
+            self.assertEqual(report["cache_coverage"], "covered")
+            self.assertEqual(report["edges"][0]["evidence_id"], evidence)
+            self.assertEqual(client(reverse)["items"][0]["evidence_id"], evidence)
+            self.assertEqual(client(reverse)["cache_coverage"], "none")
+            self.assertEqual(self.fake.methods, calls)
+
     def test_async_dedup_limits_and_credential(self):
         extra = secrets.token_urlsafe(34)
         base = d.config

@@ -1,4 +1,5 @@
 #include "history_internal.hpp"
+#include "demand.hpp"
 #include "sqlite/statement.hpp"
 
 #include <algorithm>
@@ -876,6 +877,8 @@ J historyStatus(Context& c)
 
 J history(Context& c, const std::string& method, const std::string& path, const J& body)
 {
+    if (method == "GET" && path.starts_with("/observations/") && body.contains("scope"))
+        return demandRelations(c, address(path.substr(14)), body, false);
     if (!c.receiptsOnly || (path != "/index" && path != "/execution")) assertProfile(c);
     check(body.is_object(), "Expected an object");
     if (method == "GET")

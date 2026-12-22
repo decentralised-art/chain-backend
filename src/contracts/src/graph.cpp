@@ -1,4 +1,5 @@
 #include "graph_internal.hpp"
+#include "demand.hpp"
 #include "tx.hpp"
 
 namespace dcn::contracts
@@ -498,7 +499,12 @@ J graph(Context& c, const std::string& method, const std::string& path, const J&
             contract["catalogue_anchor"] = anchor;
             return contract;
         }
-        if (path.starts_with("/dependencies/")) return snapshot(c, address(path.substr(14)), body);
+        if (path.starts_with("/dependencies/"))
+        {
+            const auto root = address(path.substr(14));
+            if (body.contains("scope")) return demandRelations(c, root, body, true);
+            return snapshot(c, root, body);
+        }
     }
     if (method == "POST")
     {

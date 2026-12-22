@@ -271,6 +271,16 @@ class MainnetReplayTests(unittest.TestCase):
                 self.assertEqual(page["source"], source)
                 self.assertEqual(len(page["items"]), expected)
                 self.assertIsNone(page["next_cursor"])
+                if source == "trace_filter":
+                    args = query.replace(f"height={LAST}", f"from_block={LAST}&to_block={LAST}")
+                    account = INCOMING if expected == 133 else OUTGOING
+                    args = args.replace(f"&address={account}", "")
+                    for view, key in [("dependencies", "edges"), ("observations", "items")]:
+                        joined = client(f"{view}/{account}?chain_id=1&scope=demand&{args}&limit=200")
+                        self.assertEqual(joined["cache_coverage"], "covered")
+                        self.assertFalse(joined["complete"])
+                        self.assertEqual([x["evidence_id"] for x in joined[key]],
+                                         [x["evidence_id"] for x in page["items"]])
             self.assertEqual(len(replay.calls), before)
         https.assert_not_called()
 

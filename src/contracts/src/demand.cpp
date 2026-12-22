@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS evm_demand_items (
 CREATE INDEX IF NOT EXISTS evm_demand_in ON evm_demand_items(scope_id,target,ordinal);
 CREATE INDEX IF NOT EXISTS evm_demand_out ON evm_demand_items(scope_id,sender,ordinal);
 CREATE INDEX IF NOT EXISTS evm_demand_tx ON evm_demand_items(scope_id,tx_hash,ordinal);
+CREATE INDEX IF NOT EXISTS evm_demand_position ON evm_demand_items(
+    (frame->>'$.height'),(frame->>'$.tx_index'),(frame->>'$.trace_address')
+);
 )SQL";
 
 struct Query
@@ -152,7 +155,11 @@ J page(Context& c, const Query& q, bool hit, bool checked)
         result["next_cursor"] = base64url(J::array({q.binding, id, matches.back().at("ordinal")}).dump());
     }
     for (const auto& entry : matches)
-        result["items"].push_back(J::parse(entry.at("frame").get_ref<const std::string&>()));
+    {
+        auto frame = J::parse(entry.at("frame").get_ref<const std::string&>());
+        frame["evidence_id"] = demandEvidenceId(c.chainId, frame);
+        result["items"].push_back(std::move(frame));
+    }
     return result;
 }
 
@@ -185,8 +192,15 @@ J readBlock(Context& c, int64_t height)
 void invalidate(Context& c, int64_t height, const J& hash)
 {
     // A changed anchor also invalidates later snapshots that may descend from it.
-    if (!row(c.db, "SELECT 1 FROM evm_demand_scopes WHERE chain_id=? AND last=? AND anchor_hash<>? LIMIT 1",
-             {c.chainId, height, hash}).is_null())
+    // A sparse range may contain this height as an interior match.
+    if (!row(c.db, R"SQL(
+        SELECT 1 FROM evm_demand_scopes WHERE chain_id=?1 AND last=?2 AND anchor_hash<>?3
+        UNION ALL
+        SELECT 1 FROM evm_demand_items i CROSS JOIN evm_demand_scopes s
+         WHERE (i.frame->>'$.height')=?2 AND (i.frame->>'$.hash')<>?3
+               AND s.id=i.scope_id AND s.chain_id=?1 AND s.last>?2
+         LIMIT 1
+    )SQL", {c.chainId, height, hash}).is_null())
         sql(c.db, "DELETE FROM evm_demand_scopes WHERE chain_id=? AND last>=?", {c.chainId, height});
 }
 
@@ -235,6 +249,15 @@ void save(Context& c, const Query& q, const J& anchor, const J& frames, int maxS
     if (data.size() > execution::blockBudget) fail(413, "Narrow this request", "trace_limit");
     atomic(c.db, [&]
     {
+        // Check the earlier, independently verified hits before publishing the new range.
+        int64_t previous = -1;
+        if (q.first != q.last)
+            for (const auto& frame : frames)
+            {
+                const auto n = frame.at("height").get<int64_t>();
+                if (n != q.last && n != previous) invalidate(c, n, frame.at("hash"));
+                previous = n;
+            }
         sql(c.db, "DELETE FROM evm_demand_scopes WHERE chain_id=? AND first=? AND last=? AND source=? "
                   "AND account=? AND direction=?", {c.chainId, q.first, q.last, source, account, direction});
         sql(c.db, R"SQL(
@@ -246,6 +269,25 @@ void save(Context& c, const Query& q, const J& anchor, const J& frames, int maxS
             INSERT INTO evm_demand_items(scope_id,ordinal,tx_hash,sender,target,frame)
             SELECT ?, key, value->>'$.tx_hash',value->>'$.from',value->>'$.to',value FROM json_each(?)
         )SQL", {id, data});
+
+        // A position is unique even if reports disagree on the sender or target. Resolve
+        // conflicts before the row can become visible in either address index. A filtered
+        // frame can lack ancestor rollback information, so null is compatible with a verdict.
+        if (!row(c.db, R"SQL(
+            SELECT 1 FROM evm_demand_items a
+              CROSS JOIN evm_demand_items b
+              CROSS JOIN evm_demand_scopes s
+             WHERE a.scope_id=? AND b.scope_id<>a.scope_id
+               AND (b.frame->>'$.height')=(a.frame->>'$.height')
+               AND (b.frame->>'$.tx_index')=(a.frame->>'$.tx_index')
+               AND (b.frame->>'$.trace_address')=(a.frame->>'$.trace_address')
+               AND s.id=b.scope_id AND s.chain_id=?
+               AND (json_remove(a.frame,'$.reverted')<>json_remove(b.frame,'$.reverted')
+                    OR (a.frame->>'$.reverted')<>(b.frame->>'$.reverted'))
+             LIMIT 1
+        )SQL", {id, c.chainId}).is_null())
+            fail(409, "Trace conflicts with a retained observation", "evidence_conflict");
+
         sql(c.db, R"SQL(
             DELETE FROM evm_demand_scopes WHERE id IN (
               SELECT id FROM (

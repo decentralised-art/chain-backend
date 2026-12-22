@@ -70,7 +70,168 @@ protected:
             EXPECT_EQ(e.code, code) << e.what();
         }
     }
+    J arguments = {{"chain_id", "1"}, {"scope", "demand"}, {"direction", "in"},
+                   {"from_block", "10"}, {"to_block", "10"}};
+    J dependencies(const std::string& root, const J& params)
+    {
+        return graph(c, "GET", "/dependencies/" + root, params);
+    }
+    J observations(const std::string& root, const J& params)
+    {
+        return history(c, "GET", "/observations/" + root, params);
+    }
 };
+
+TEST_F(DemandIndex, DemandRelationsAreOfflineAndPreserveBothOrientationsAndTracePositions)
+{
+    EXPECT_EQ(dependencies(a, arguments).at("cache_coverage"), "none");
+    EXPECT_TRUE(observations(a, arguments).at("items").empty());
+    EXPECT_EQ(requests, 0);
+    const auto raw = post(single).at("items");
+    ASSERT_EQ(raw.size(), 2u);
+    const auto prior = requests;
+    const auto id = raw.at(1).at("evidence_id");
+    EXPECT_EQ(id.get<std::string>().size(), 66u);
+    EXPECT_NE(id, raw.at(0).at("evidence_id"));
+    auto incoming = dependencies(a, arguments);
+    EXPECT_EQ(incoming.at("complete"), false);
+    EXPECT_EQ(incoming.at("evidence"), "provider_reported");
+    EXPECT_EQ(incoming.at("cache_coverage"), "covered");
+    ASSERT_EQ(incoming.at("edges").size(), 1u);
+    const auto edge = incoming.at("edges").front();
+    EXPECT_EQ(edge.at("from"), b);
+    EXPECT_EQ(edge.at("to"), a);
+    EXPECT_EQ(edge.at("block_hash"), hash);
+    EXPECT_EQ(edge.at("evidence_id"), id);
+    EXPECT_EQ(observations(a, arguments).at("items").front().at("evidence_id"), id);
+    arguments["direction"] = "out";
+    EXPECT_EQ(dependencies(b, arguments).at("edges").front(), edge);
+    arguments["depth"] = "8";
+    const auto graph = dependencies(a, arguments);
+    ASSERT_EQ(graph.at("edges").size(), 2u);
+    const auto& root = graph.at("edges").at(0);
+    const auto& child = graph.at("edges").at(1);
+    EXPECT_EQ(root.at("trace_depth"), 0);
+    EXPECT_EQ(root.at("depth"), 1);
+    EXPECT_EQ(root.at("parent_evidence_id"), nullptr);
+    EXPECT_EQ(child.at("trace_depth"), 1);
+    EXPECT_EQ(child.at("depth"), 2);
+    EXPECT_EQ(child.at("parent_evidence_id"), root.at("evidence_id"));
+    EXPECT_EQ(child.at("evidence_id"), id);
+    EXPECT_EQ(requests, prior);
+}
+
+TEST_F(DemandIndex, SparseOverlapIsDeduplicatedAndConflictsAreExplicit)
+{
+    const auto report = post({{"chain_id", 1}, {"from_block", 10}, {"to_block", 12}, {"address", a}});
+    const auto id = report.at("items").front().at("evidence_id");
+    const auto hit = observations(a, arguments);
+    EXPECT_EQ(hit.at("cache_coverage"), "covered");
+    EXPECT_EQ(hit.at("items").front().at("reverted"), nullptr);
+    auto reverse = arguments;
+    reverse["direction"] = "out";
+    const auto incidental = dependencies(b, reverse);
+    EXPECT_EQ(incidental.at("cache_coverage"), "none");
+    EXPECT_EQ(incidental.at("edges").front().at("evidence_id"), id);
+    arguments["from_block"] = "11";
+    arguments["to_block"] = "13";
+    const auto noHits = dependencies(a, arguments);
+    EXPECT_TRUE(noHits.at("edges").empty());
+    EXPECT_EQ(noHits.at("cache_coverage"), "partial");
+    post(single);
+    arguments["from_block"] = "10";
+    auto joined = dependencies(a, arguments);
+    ASSERT_EQ(joined.at("edges").size(), 1u);
+    EXPECT_EQ(joined.at("edges").front().at("source"), "trace_block");
+    EXPECT_EQ(joined.at("edges").front().at("reverted"), false);
+    EXPECT_EQ(joined.at("edges").front().at("evidence_id"), id);
+    sql(c.db, "UPDATE evm_demand_items SET frame=json_set(frame,'$.selector','0x87654321') WHERE scope_id=1");
+    rejects([&] { dependencies(a, arguments); }, 409, "evidence_conflict");
+    rejects([&] { observations(a, arguments); }, 409, "evidence_conflict");
+}
+
+TEST_F(DemandIndex, ConflictingEndpointsRollBackBeforePublishingEitherDirection)
+{
+    post(single);
+    const auto original = c.rpc;
+    const auto target = "0x" + std::string(40, 'e');
+    c.rpc = [&](const std::string& method, const J& p) -> J
+    {
+        auto result = original(method, p);
+        if (method == "trace_filter")
+        {
+            result.front()["action"]["from"] = a;
+            result.front()["action"]["to"] = target;
+        }
+        return result;
+    };
+    rejects([&] { post({{"chain_id", 1}, {"height", 10}, {"address", target},
+                        {"method", "trace_filter"}, {"refresh", true}}); }, 409, "evidence_conflict");
+    EXPECT_EQ(demandStats(c).at("scopes"), 1);
+    EXPECT_TRUE(dependencies(target, arguments).at("edges").empty());
+    EXPECT_EQ(observations(a, arguments).at("items").front().at("from"), b);
+    EXPECT_EQ(get(query).at("items").size(), 2u);
+}
+
+TEST_F(DemandIndex, DemandGraphCursorBindsFiltersAndRejectsChangedSnapshot)
+{
+    post(single);
+    const auto project = c.project;
+    arguments["depth"] = "2";
+    arguments["limit"] = "1";
+    const auto first = dependencies(a, arguments);
+    ASSERT_EQ(first.at("truncated"), true);
+    arguments["cursor"] = first.at("next_cursor");
+    auto next = dependencies(a, arguments);
+    EXPECT_EQ(next.at("edges").front().at("parent_evidence_id"), first.at("edges").front().at("evidence_id"));
+    EXPECT_EQ(next.at("next_cursor"), nullptr);
+    rejects([&] { dependencies(b, arguments); }, 400, "invalid_request");
+    c.project = "another";
+    rejects([&] { dependencies(a, arguments); }, 400, "invalid_request");
+    c.project = project;
+    single["refresh"] = true;
+    post(single);
+    rejects([&] { dependencies(a, arguments); }, 409, "stale_cursor");
+}
+
+TEST_F(DemandIndex, DemandGraphTracksEvictionAndReorgInsideSparseRange)
+{
+    const auto sparse = post({{"chain_id", 1}, {"from_block", 10}, {"to_block", 12}, {"address", a}});
+    hash = other;
+    post(single);
+    EXPECT_EQ(demandStats(c).at("scopes"), 1);
+    const auto current = observations(a, arguments).at("items").front();
+    EXPECT_NE(current.at("evidence_id"), sparse.at("items").front().at("evidence_id"));
+    EXPECT_EQ(current.at("hash"), other);
+    maxScopes = 1;
+    post({{"chain_id", 1}, {"height", 14}});
+    EXPECT_EQ(dependencies(a, arguments).at("cache_coverage"), "none");
+    EXPECT_TRUE(observations(a, arguments).at("items").empty());
+}
+
+TEST_F(DemandIndex, DemandEndpointsBoundQueriesAndDistinguishConfirmedEmptyFromMissing)
+{
+    for (const auto& change : {J{{"depth", "9"}}, J{{"limit", "501"}}, J{{"scope", "mixed"}},
+                               J{{"direction", "both"}}, J{{"to_block", "2058"}}, J{{"role", "pt"}}})
+    {
+        auto body = arguments;
+        body.update(change);
+        rejects([&] { dependencies(a, body); }, 400, "invalid_request");
+    }
+    arguments["kind"] = "event";
+    rejects([&] { observations(a, arguments); }, 400, "invalid_request");
+    arguments.erase("kind");
+    arguments.erase("to_block");
+    rejects([&] { observations(a, arguments); }, 400, "invalid_request");
+    EXPECT_EQ(requests, 0);
+    empty = true;
+    post({{"chain_id", 1}, {"height", 10}, {"address", a}});
+    arguments["to_block"] = "10";
+    const auto absent = observations(a, arguments);
+    EXPECT_EQ(absent.at("cache_coverage"), "covered");
+    EXPECT_EQ(absent.at("complete"), false);
+    EXPECT_TRUE(absent.at("items").empty());
+}
 
 TEST_F(DemandIndex, ProbesARealCallAndRejectsAnEmptyOrContradictoryFilter)
 {

@@ -30,6 +30,7 @@ struct Input
     int cost = 0;
     size_t credential = 0;
     std::string client, jobId;
+    bool localGraph = false;
 };
 std::string decode(const std::string& str)
 {
@@ -231,6 +232,15 @@ class Service
                      owner,
                      grant.at("client").get<std::string>(),
                      {}};
+        if (!post && (op == "dependencies" || op == "observations"))
+        {
+            const auto body = parameters(input);
+            if (body.contains("scope"))
+            {
+                check(body.at("scope") == "demand" && path.starts_with("/" + op + "/"), "Invalid scope or path");
+                input.localGraph = true;
+            }
+        }
         if (!post && op == "demand")
         {
             const auto body = parameters(input);
@@ -297,7 +307,7 @@ class Service
             else
             {
                 const bool demandPost = post && op == "demand";
-                auto& gate = demandPost ? demandAdmission : op == "demand" ? cachedAdmission : admission;
+                auto& gate = demandPost ? demandAdmission : (op == "demand" || input.localGraph) ? cachedAdmission : admission;
                 if (remaining <= 0 || units < cost) fail(429, "Project request budget exceeded", "busy");
                 if (!(ticket = gate.tryAcquire(feed)))
                 {
@@ -328,6 +338,8 @@ class Service
         const auto& method = input.method;
         const bool post = method == "POST";
         J body = parameters(input);
+        if (input.localGraph)
+            return op == "dependencies" ? graph(c, method, path, body) : history(c, method, path, body);
         if (settings.onDemand && settings.readOnly && (post || (op != "health" && op != "metrics" && op != "demand")))
             fail(503, "Only offline reads are available during on-demand recovery", "recovery_blocked");
         if (op == "demand")
@@ -663,7 +675,7 @@ public:
             co_return problem(e);
         }
         if (input.method == "POST" && input.op == "demand") co_return co_await demandPost(std::move(input));
-        auto& executor = input.op == "demand"                           ? cacheWorkers
+        auto& executor = input.op == "demand" || input.localGraph       ? cacheWorkers
                          : input.op == "metrics" || input.op == "ready" ? probeWorkers
                                                                          : workers;
         co_return co_await asio::co_spawn(executor, run(std::move(input)), asio::use_awaitable);

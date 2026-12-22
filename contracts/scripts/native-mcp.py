@@ -376,7 +376,9 @@ async def test(env, mcp, url, approver):
                 page = await session.list_tools(params=proto.PaginatedRequestParams(cursor=page.nextCursor))
             count = sum(t.startswith("core.evm_") for t in tools)
             print(json.dumps({"stdio": True, "advertised": len(tools), "evm": count}), flush=True)
-            assert count == 23
+            demand_tools = {"core.evm_demand", "core.evm_demand_start", "core.evm_demand_status"}
+            assert count == 26 and demand_tools.issubset(tools)
+            assert {"core.evm_dependencies", "core.evm_observations"}.issubset(tools)
             acc = await call("create_account", account_id="audit_local")
             owner = types.SimpleNamespace(address=acc["address"])
             assert owner.address == env["DCN_EVM_SENDER"]
