@@ -36,10 +36,13 @@ def configuration(profile, ports):
     if profile == 'contracts':
         # Only durable demand results and their local graph have no RPC side effects.
         rules = """
+    acl local_health path -m str /chain/contracts/health
+    http-request set-var(txn.safe) int(1) if METH_GET local_health
     acl demand path -m str /chain/contracts/demand
     acl graph path_beg /chain/contracts/dependencies/ /chain/contracts/observations/
     acl local_scope url_param(scope) -m str demand
     acl height url_param(height) -m found
+    acl height url_param(from_block) -m found
     acl job url_param(job_id) -m found
     http-request set-var(txn.safe) int(1) if METH_GET demand height !job
     http-request set-var(txn.safe) int(1) if METH_GET graph local_scope"""
@@ -141,6 +144,8 @@ def reader(profile):
             if key in os.environ:
                 env[key] = os.environ[key]
         for project in json.loads(env['DCN_PROJECTS'])['projects']:
+            if project['project'] != env.get('DCN_PROJECT', 'local'):
+                continue
             for grant in project['access']:
                 name = grant['secret']
                 require(name.startswith('DCN_KEY_'), 'Invalid access reference')

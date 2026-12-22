@@ -75,6 +75,8 @@ class GatewayTest(unittest.TestCase):
             self.assertIn('METH_GET', cfg)
             self.assertNotIn('METH_POST', cfg)
             self.assertNotIn('/chain/nonce', cfg)
+            self.assertEqual('/chain/contracts/health' in cfg, profile == 'contracts')
+            self.assertEqual('url_param(from_block)' in cfg, profile == 'contracts')
             self.assertEqual('/chain/contracts/demand' in cfg, profile == 'contracts')
             self.assertEqual('/chain/formats' in cfg, profile == 'pt')
 
@@ -171,7 +173,10 @@ class GatewayTest(unittest.TestCase):
     def test_contracts_standby_excludes_writer_secrets_and_uses_read_only_storage(self):
         manager = self.manager()
         os.environ.update(DCN_CONTRACTS_ON_DEMAND='1', DCN_CONTRACTS_RPC='unused-test-value',
-                          DCN_PROJECTS=json.dumps({'projects': [{'access': [{'secret': 'DCN_KEY_QA'}]}]}),
+                          DCN_PROJECTS=json.dumps({'projects': [
+                              {'project': 'local', 'access': [{'secret': 'DCN_KEY_QA'}]},
+                              {'project': 'another', 'access': [{'secret': 'DCN_KEY_OTHER'},
+                                                                 {'secret': 'DCN_KEY_ABSENT'}]}]}),
                           DCN_RELAY='enabled', DCN_KEY_QA='test-key', DCN_KEY_OTHER='unrelated',
                           DCN_RPC_ACCOUNTS='private', DCN_DEMAND_HANDOFF='writer-only')
         with patch.object(gateway, 'Manager', return_value=manager):
@@ -231,6 +236,21 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(manager.active()['current'], A)
         self.assertFalse((manager.state / 'maintenance.json').exists())
 
+    def test_running_gateway_with_missing_config_cannot_fall_back_to_direct(self):
+        self.path.unlink()
+        manager = self.manager()
+        with patch.object(Path, 'is_socket', return_value=True), self.assertRaises(ValueError):
+            cycle(manager, self.unit, 'upgrade', B)
+        self.system.assert_not_called()
+        self.assertFalse((manager.state / 'maintenance.json').exists())
+
+    def test_failed_process_aborts_readiness_early(self):
+        self.http.return_value.request.side_effect = OSError()
+        self.unit.control = Mock(side_effect=RuntimeError('process exited'))
+        with patch('rollout.time.monotonic', side_effect=[0, 0, 0, 2]), self.assertRaisesRegex(RuntimeError, 'exited'):
+            self.unit.wait_ready(self.unit.port, starting=True)
+        self.unit.control.assert_called_once_with('is-active')
+
     def test_bad_configuration_does_not_leave_maintenance_marker(self):
         manager = self.manager()
         self.path.write_text(json.dumps(dict(PORTS, public=PORTS['primary'])))
@@ -244,7 +264,7 @@ class GatewayTest(unittest.TestCase):
         manager = self.manager()
         marker = manager.state / 'maintenance.json'
         log = Mock()
-        self.unit.stop, self.unit.start = log.stop, log.start
+        self.unit.stop, self.unit.start, self.unit.control = log.stop, log.start, log.control
         self.proxy.route, self.proxy.drain, self.proxy.control = log.route, log.drain, log.control
         with patch('gateway.Gateway', return_value=self.proxy), \
                 patch.object(self.proxy, 'prepare', side_effect=ValueError('bad standby')):
@@ -257,7 +277,7 @@ class GatewayTest(unittest.TestCase):
             log.route.side_effect = None
             cycle(manager, self.unit, 'resume')
             self.assertEqual(log.mock_calls, [call.route('closed'), call.drain('writer'), call.drain('reads'),
-                                              call.drain('standby'), call.stop(), call.start(), call.route('open'),
+                                              call.drain('standby'), call.stop(), call.control('reset-failed'), call.start(), call.route('open'),
                                               call.drain('standby'), call.control('stop')])
         self.assertFalse(marker.exists())
         self.assertEqual(manager.active()['current'], A)
@@ -292,6 +312,7 @@ class GatewayTest(unittest.TestCase):
         manager = self.manager()
         log = Mock()
         self.unit.stop = log.stop
+        self.unit.control = log.control
 
         def start():
             active = manager.active()['current']
@@ -304,7 +325,7 @@ class GatewayTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'failed candidate probe'):
                 cycle(manager, self.unit, 'upgrade', B)
         self.assertEqual(log.mock_calls, [call.prepare(), call.stop(), call.start(B), call.stop(),
-                                          call.start(A), call.release()])
+                                          call.control('reset-failed'), call.start(A), call.release()])
         self.assertEqual(manager.active()['current'], A)
         self.assertFalse((manager.state / 'maintenance.json').exists())
 

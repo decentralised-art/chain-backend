@@ -31,7 +31,7 @@ class Unit:
 
     def start(self):
         self.control('start')
-        self.wait_ready(self.port)
+        self.wait_ready(self.port, starting=True)
         self.control('is-active')
 
     def metrics(self):
@@ -44,9 +44,10 @@ class Unit:
         finally:
             conn.close()
 
-    def wait_ready(self, port, timeout=120, standby=False):
+    def wait_ready(self, port, timeout=120, standby=False, starting=False):
         deadline = time.monotonic() + timeout
         successes = 0
+        check_at = time.monotonic() + 1
         while time.monotonic() < deadline:
             conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
             try:
@@ -64,6 +65,11 @@ class Unit:
                 successes = 0
             finally:
                 conn.close()
+            # Type=exec completed. An inactive process or a restart loop must not
+            # consume the entire startup window and the unit's systemd start budget.
+            if starting and time.monotonic() >= check_at:
+                self.control('is-active')
+                check_at = time.monotonic() + 1
             time.sleep(.12 if standby else .25)
         raise RuntimeError('Service did not pass the local startup probes')
 
@@ -113,7 +119,9 @@ def cycle(manager, unit, action, sha=None):
         gateway = None
         if isinstance(unit, Unit):
             config = Path.home() / '.config/dcn' / ('gateway-' + manager.profile + '.json')
-            if config.exists() or config.is_symlink():
+            sock = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/' + str(os.getuid()))) / (
+                'dcn-' + manager.profile) / 'admin.sock'
+            if config.exists() or config.is_symlink() or sock.is_socket():
                 from gateway import Gateway
                 gateway = Gateway(unit)
         if action != 'resume':
@@ -143,12 +151,16 @@ def cycle(manager, unit, action, sha=None):
                     record['schema'] = manager.schema(before)
                     publish(marker, record)
                     result = manager.switch(target)
+            if action == 'resume' and isinstance(unit, Unit):
+                unit.control('reset-failed')
             unit.start()
         except BaseException:
             unit.stop()
             if action != 'resume':
                 with manager.lock():
                     restore_pointer(manager, record)
+                if isinstance(unit, Unit):
+                    unit.control('reset-failed')
                 unit.start()
                 if gateway:
                     gateway.release()
