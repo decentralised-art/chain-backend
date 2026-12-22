@@ -142,7 +142,8 @@ namespace dcn::evm
                 throw std::runtime_error("PT bootstrap digest mismatch");
             auto document = nlohmann::json::parse(*raw);
             if(document.at("schema") != 1 || solc_version.empty() || document.at("solc") != solc_version
-               || document.at("evm") != SOLC_SETTINGS.evm_version || document.at("via_ir") != SOLC_SETTINGS.via_ir
+               || document.at("evm") != std::string(SOLC_SETTINGS.evm_version)
+               || document.at("via_ir") != SOLC_SETTINGS.via_ir
                || document.at("optimizer") != SOLC_SETTINGS.optimizer
                || document.at("optimizer_runs") != SOLC_SETTINGS.optimizer_runs)
                 throw std::runtime_error("Incompatible PT bootstrap compiler settings");

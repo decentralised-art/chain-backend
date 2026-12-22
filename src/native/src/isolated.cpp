@@ -25,7 +25,8 @@ std::string runIsolated(const std::vector<std::string>& args, const std::string&
     for (const auto& arg : args)
         argv.push_back(const_cast<char*>(arg.c_str()));
     argv.push_back(nullptr);
-    std::unique_ptr<FILE, decltype(&fclose)> in(tmpfile(), fclose), out(tmpfile(), fclose);
+    const auto closeFile = [](std::FILE* file) noexcept { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(closeFile)> in(std::tmpfile(), closeFile), out(std::tmpfile(), closeFile);
     if (!in || !out || fwrite(input.data(), 1, input.size(), in.get()) != input.size() ||
         fseek(in.get(), 0, SEEK_SET) != 0)
         throw std::runtime_error("Cannot initialize compiler input");
