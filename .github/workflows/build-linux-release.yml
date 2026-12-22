@@ -7,17 +7,12 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
-  workflow_run:
-    workflows: ["Test (linux Debug)"]
-    types: [completed]
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   verify-linux-release:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -29,7 +24,7 @@ jobs:
       - name: Check out the tested commit and its recorded submodules
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           submodules: recursive
           persist-credentials: false
 

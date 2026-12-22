@@ -66,3 +66,11 @@ jobs:
       run: |
         git status --porcelain --ignore-submodules=none
         git submodule status --recursive
+
+  # Reuse the tested push SHA directly. Review branches cannot prepare releases.
+  verify-main-package:
+    needs: test-linux-debug
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-linux-release.yml

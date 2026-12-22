@@ -3,15 +3,21 @@ name: Test (Windows Debug)
 on:
   push:
 
+permissions:
+  contents: read
+
 jobs:
   test-windows-debug:
-    runs-on: windows-latest
+    # VS 2022 keeps /W4 /WX with nlohmann/json 3.12.0. MSVC 14.52 reports
+    # C4702 in its byte_swap template even for SYSTEM headers.
+    runs-on: windows-2022
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
         submodules: recursive
+        persist-credentials: false
 
     - name: Set up MSVC environment
       uses: ilammy/msvc-dev-cmd@v1
