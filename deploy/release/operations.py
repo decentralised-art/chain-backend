@@ -545,6 +545,9 @@ class Manager:
                 'DCN_SERVER_ARGS must be a JSON array of strings')
         env = dict(os.environ, DCN_SERVICE_MODE=self.profile)
         env.pop('DCN_READER_PORT', None)
+        env.pop('DCN_DEMAND_HANDOFF', None)
+        if self.profile == 'contracts' and env.get('DCN_CONTRACTS_ON_DEMAND') == '1':
+            env['DCN_DEMAND_HANDOFF'] = str(working / 'demand-handoff.json')
         env.pop('DCN_PT_BOOTSTRAP_SHA256', None)
         if self.profile == 'pt':
             digest = pack.pt_bootstrap_digest(package, a['current'])

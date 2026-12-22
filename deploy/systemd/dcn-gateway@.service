@@ -1,0 +1,17 @@
+[Unit]
+Description=DCN %i stable HTTP listener
+
+[Service]
+Type=exec
+Environment=PATH=/usr/sbin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -E -s -B %h/.local/lib/dcn/gateway.py serve %i
+Restart=on-failure
+RestartSec=1
+TimeoutStopSec=30
+NoNewPrivileges=yes
+LimitCORE=0
+LimitNOFILE=8192
+UMask=0077
+
+[Install]
+WantedBy=default.target

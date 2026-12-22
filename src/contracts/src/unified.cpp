@@ -4,6 +4,7 @@
 #include "contracts.hpp"
 #include "crypto.hpp"
 #include "demand.hpp"
+#include "demand_handoff.hpp"
 #include "demand_queue.hpp"
 #include "event_admission.hpp"
 #include "event_service.hpp"
@@ -15,6 +16,8 @@
 
 #include <charconv>
 #include <condition_variable>
+#include <cstdio>
+#include <optional>
 #include <thread>
 
 namespace dcn::contracts
@@ -152,6 +155,7 @@ class Service
     CachedReadAdmission cachedAdmission;
     std::mutex budget, writes, indexing, compileLock, readiness;
     DemandQueue demands;
+    std::optional<DemandHandoff> handoff;
     Connection initial, demandConnection;
     std::vector<std::unique_ptr<Connection>> connections;
     std::mutex freeLock;
@@ -392,6 +396,7 @@ class Service
             J result =
                 op == "metrics" ? stats.snapshot(settings, c, load.active) : stats.ready(settings, c, load.active);
             result["queue"]["demand"] = demands.snapshot();
+            result["queue"]["demand"]["handoff_enabled"] = handoff.has_value();
             result["queue"]["cache_reads"] = cached;
             result["queue"]["cache_reads"]["workers"] = cacheThreads;
             if (events)
@@ -654,6 +659,13 @@ public:
             available.push_back(&connections.back()->ctx);
         }
         if (settings.eventsEnabled) events = std::make_unique<EventService>(settings, stats);
+        if (const auto* path = std::getenv("DCN_DEMAND_HANDOFF"); path && !settings.readOnly)
+        {
+            const auto* mode = std::getenv("DCN_SERVICE_MODE");
+            check(mode && std::string_view(mode) == "contracts", "Demand handoff requires a dedicated Contracts service");
+            handoff.emplace(path, settings.base.project, settings.base.chainId, settings.dbPath, settings.grants);
+            handoff->consume(demands);
+        }
         if (settings.interval) scanner = std::jthread([this](std::stop_token t) { poll(t); });
     }
     ~Service()
@@ -667,6 +679,17 @@ public:
         demandSubmit.join();
         demandWork.stop();
         demandWork.join();
+        if (handoff)
+        {
+            try
+            {
+                handoff->save(demands);
+            }
+            catch (...)
+            {
+                std::fputs("Could not save completed demand jobs for handoff\n", stderr);
+            }
+        }
     }
     asio::awaitable<http::Response> handle(const http::Request& request)
     {

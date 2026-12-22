@@ -1,0 +1,15 @@
+[Unit]
+Description=DCN %i temporary local read service
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/dcn/%i.env
+RuntimeDirectory=dcn-reader-%i
+RuntimeDirectoryMode=0700
+WorkingDirectory=%t/dcn-reader-%i
+ExecStart=/usr/bin/python3 -E -s -B %h/.local/lib/dcn/gateway.py reader %i
+TimeoutStopSec=30
+KillMode=mixed
+NoNewPrivileges=yes
+LimitCORE=0
+UMask=0077

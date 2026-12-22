@@ -1,6 +1,7 @@
 #include "demand_queue.hpp"
 
 #include "demand.hpp"
+#include "demand_handoff.hpp"
 #include "http_headers.hpp"
 
 #include <array>
@@ -12,6 +13,104 @@ namespace dcn::contracts
 {
 namespace
 {
+class DemandHandoffTest : public testing::Test
+{
+protected:
+    const std::filesystem::path home = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+                                      ("dcn-demand-" + base64url(crypto::randomBytes(18)));
+    const std::filesystem::path path = home / "demand-handoff.json";
+    const std::string secret = base64url(crypto::randomBytes(24));
+    J grants = J::array({{{"key", secret}, {"client", "one"}, {"scopes", J::array({"follow"})}}});
+    static constexpr auto ttl = std::chrono::minutes(5);
+    bool created = false;
+
+    void SetUp() override
+    {
+        if constexpr (std::filesystem::path::preferred_separator != '/') GTEST_SKIP();
+        created = std::filesystem::create_directory(home);
+        ASSERT_TRUE(created);
+        std::filesystem::permissions(home, std::filesystem::perms::owner_all);
+    }
+    void TearDown() override
+    {
+        if (created) std::filesystem::remove_all(home);
+    }
+};
+
+TEST_F(DemandHandoffTest, CompletedJobsKeepCredentialFailureAndOriginalExpiration)
+{
+    using namespace std::chrono_literals;
+    DemandHandoff h(path, "example", 1, "db", grants);
+    DemandQueue original, restored;
+    const auto t = std::chrono::steady_clock::now();
+    const auto wall = std::chrono::system_clock::now();
+    auto job = original.admit(0, "one", "private-query", true).job;
+    EXPECT_THROW(h.save(original), Error);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    original.finish(job, "answer", {}, true, t);
+    auto failed = original.admit(0, "one", "another-query", true).job;
+    original.finish(failed, {}, std::make_exception_ptr(Error(503, "not ready", "busy")), true, t);
+    auto sync = original.admit(0, "one", "sync-query", false).job;
+    original.finish(sync, "sync-only", {}, true, t);
+    h.save(original, t + 5s, wall + 5s);
+    std::ifstream input(path);
+    std::string data;
+    std::getline(input, data);
+    EXPECT_EQ(data.find(secret), std::string::npos);
+    EXPECT_EQ(data.find("private-query"), std::string::npos);
+    EXPECT_EQ(data.find("sync-only"), std::string::npos);
+    h.consume(restored, t + 35s, wall + 35s);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(restored.snapshot().at("retained"), 2);
+    EXPECT_EQ(restored.snapshot().at("retained_bytes"), 6);
+    EXPECT_THROW(restored.find(1, job->id), Error);
+    EXPECT_EQ(restored.find(0, job->id, t + ttl - 1ms)->result.get(), "answer");
+    EXPECT_THROW(static_cast<void>(restored.find(0, failed->id)->result.get()), Error);
+    EXPECT_THROW(restored.find(0, sync->id), Error);
+    EXPECT_THROW(restored.find(0, job->id, t + ttl), Error);
+}
+
+TEST_F(DemandHandoffTest, DifferentGenerationChangedCredentialTamperingAndStaleResultsCannotReplay)
+{
+    DemandHandoff h(path, "example", 1, "db", grants);
+    DemandQueue original, restored;
+    auto job = original.admit(0, "one", "query", true).job;
+    original.finish(job, "answer");
+    h.save(original);
+    DemandHandoff(path, "example", 1, "other-db", grants).consume(restored);
+    EXPECT_THROW(restored.find(0, job->id), Error);
+    h.save(original);
+    auto rotated = grants;
+    rotated[0]["key"] = base64url(crypto::randomBytes(24));
+    DemandHandoff(path, "example", 1, "db", rotated).consume(restored);
+    EXPECT_THROW(restored.find(0, job->id), Error);
+    h.save(original);
+    J changed = J::parse(std::ifstream(path));
+    changed["jobs"][0]["data"] = "changed";
+    std::ofstream(path) << changed.dump();
+    h.consume(restored);
+    EXPECT_THROW(restored.find(0, job->id), Error);
+    h.save(original);
+    h.consume(restored, std::chrono::steady_clock::now(), std::chrono::system_clock::now() + ttl);
+    EXPECT_THROW(restored.find(0, job->id), Error);
+}
+
+TEST_F(DemandHandoffTest, RefusesNonPrivateFilesAndLinks)
+{
+    DemandHandoff h(path, "example", 1, "db", grants);
+    DemandQueue original, restored;
+    original.finish(original.admit(0, "one", "query", true).job, "result");
+    h.save(original);
+    std::filesystem::permissions(path, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
+    EXPECT_THROW(h.consume(restored), std::runtime_error);
+    auto target = home / "protected";
+    std::filesystem::rename(path, target);
+    std::filesystem::create_symlink(target, path);
+    EXPECT_THROW(h.consume(restored), std::runtime_error);
+    EXPECT_THROW(h.save(original), Error);
+    EXPECT_EQ(restored.snapshot().at("retained"), 0);
+}
+
 TEST(DemandQueue, CanonicalizationIncludesAllResultAndRefreshOptions)
 {
     Context c;

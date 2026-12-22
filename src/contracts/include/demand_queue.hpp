@@ -18,6 +18,7 @@ namespace dcn::contracts
 // that process's immutable grant list. Distinct credentials can share one cost quota.
 class DemandQueue final
 {
+    friend class DemandHandoff;
     using Clock = std::chrono::steady_clock;
     static constexpr size_t globalLimit = 32, clientLimit = 8;
     static constexpr size_t retainedLimit = 128, bytesLimit = 16 * 1024 * 1024;
@@ -27,6 +28,15 @@ public:
     class Job final
     {
         friend class DemandQueue;
+        friend class DemandHandoff;
+        Job(size_t credential, const std::string& account, const std::string& restoredId)
+            : owner(credential)
+            , retain(true)
+            , client(account)
+            , id(restoredId)
+            , result(completion.get_future().share())
+        {
+        }
         const size_t owner;
         const std::string canonical;
         bool retain;

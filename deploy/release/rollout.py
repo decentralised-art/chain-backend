@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop one local systemd user unit, snapshot, switch and probe. No remote transport."""
+"""Drain, snapshot, switch and probe one locally managed systemd unit."""
 import argparse
 import contextlib
 import fcntl
@@ -31,10 +31,24 @@ class Unit:
 
     def start(self):
         self.control('start')
-        deadline = time.monotonic() + 120
+        self.wait_ready(self.port)
+        self.control('is-active')
+
+    def metrics(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
+        try:
+            conn.request('GET', '/chain/contracts/metrics', headers=self.headers)
+            response = conn.getresponse()
+            require(response.status == 200, 'Cannot check demand queue')
+            return json.loads(response.read(2*1024*1024))
+        finally:
+            conn.close()
+
+    def wait_ready(self, port, timeout=120, standby=False):
+        deadline = time.monotonic() + timeout
         successes = 0
         while time.monotonic() < deadline:
-            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
             try:
                 pt = self.profile == 'pt'
                 path = '/chain/version' if pt else '/chain/contracts/health'
@@ -45,13 +59,12 @@ class Unit:
                     bool(obj.get('version')) if pt else obj.get('status') == 'ok' and obj.get('chain_id') == self.chain)
                 successes = successes + 1 if ok else 0
                 if successes >= 3:
-                    self.control('is-active')
                     return
             except (OSError, ValueError, http.client.HTTPException):
                 successes = 0
             finally:
                 conn.close()
-            time.sleep(.5)
+            time.sleep(.12 if standby else .25)
         raise RuntimeError('Service did not pass the local startup probes')
 
     def stop(self):
@@ -97,10 +110,27 @@ def cycle(manager, unit, action, sha=None):
             require(not marker.exists(), 'Interrupted action. Review the marker and use resume')
             target = {'backup': before['current'], 'rollback': before['previous'], 'upgrade': sha}[action]
         manager.verify(target)
+        gateway = None
+        if isinstance(unit, Unit):
+            config = Path.home() / '.config/dcn' / ('gateway-' + manager.profile + '.json')
+            if config.exists() or config.is_symlink():
+                from gateway import Gateway
+                gateway = Gateway(unit)
         if action != 'resume':
             manager.verify(before['current'])
             record = dict(prior=before, profile=manager.profile, generation=before['generation'], target=target)
             publish(marker, record)
+        if gateway and action == 'resume':
+            gateway.resume()
+        elif gateway:
+            try:
+                gateway.prepare()
+            except BaseException:
+                # The primary has never been stopped. Return traffic before aborting.
+                gateway.release()
+                marker.unlink()
+                sync(manager.state)
+                raise
         unit.stop()
         try:
             with manager.lock():
@@ -120,9 +150,13 @@ def cycle(manager, unit, action, sha=None):
                 with manager.lock():
                     restore_pointer(manager, record)
                 unit.start()
+                if gateway:
+                    gateway.release()
                 marker.unlink()
                 sync(manager.state)
             raise
+        if gateway:
+            gateway.release()
         marker.unlink()
         sync(manager.state)
         return result
