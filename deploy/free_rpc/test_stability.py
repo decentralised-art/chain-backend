@@ -98,6 +98,19 @@ class Stability(unittest.TestCase):
         self.fake = Fixture()
         self.state = self.root / "state"
 
+    def test_reference_requires_a_different_listener(self):
+        base = d.config
+
+        def same_listener(*args):
+            env = base(*args)
+            env["DCN_REFERENCE_RPC"] = env["DCN_CONTRACTS_RPC"].replace("127.0.0.1:", "127.0.0.1:0") + "/other"
+            return env
+
+        with patch.object(d, "config", same_listener), self.assertRaisesRegex(RuntimeError, "nie uruchomił się"):
+            with local(self.root, self.fake):
+                self.fail("Reference shared the primary RPC listener")
+        self.assertEqual(self.fake.methods, [])
+
     def test_graph_uses_shared_read_scope_without_rpc_even_during_indexing(self):
         reader = secrets.token_urlsafe(34)
         base = d.config

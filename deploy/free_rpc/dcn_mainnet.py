@@ -27,7 +27,9 @@ ACCOUNTING = CREDENTIALS / "accounting"
 GENESIS = "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
 PROJECT = "local-free"
 # A budget unit covers up to 40 Validation Cloud CU or a single Chainnodes read.
-BUDGET = dict(default_cu=1, daily_cu=30000, monthly_cu=900000, methods={'trace_filter': 2, 'trace_block': 2})
+BUDGET = dict(default_cu=1, daily_cu=30000, monthly_cu=900000, methods={method: 2 for method in (
+    "trace_filter", "trace_block", "eth_getCode", "eth_getStorageAt", "eth_call"
+)})
 PORT = 18745
 
 
@@ -117,7 +119,7 @@ def runtime(home):
 
 @contextmanager
 def server(state, keys, port, transport=fetch, *, accounting=None, floors=None,
-           event_from=None, event_poll_ms=60000, aggregate=None):
+           event_from=None, event_poll_ms=60000, aggregate=None, quality=False):
     state = state.resolve()
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     if state.stat().st_mode & 0o077:
@@ -146,7 +148,7 @@ def server(state, keys, port, transport=fetch, *, accounting=None, floors=None,
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=state)))
         binary = runtime(home)
         providers = ("CHAINNODES", "VALIDATION_CLOUD") if events else ("VALIDATION_CLOUD", "CHAINNODES")
-        urls = [stack.enter_context(bridge(p, keys[p], transport, logs=events)) for p in providers]
+        urls = [stack.enter_context(bridge(p, keys[p], transport, logs=events, quality=quality)) for p in providers]
         token = secrets.token_urlsafe(32)
         monitor = secrets.token_urlsafe(32)
         env = config(home, state, port, token, *urls)
@@ -203,13 +205,15 @@ def server(state, keys, port, transport=fetch, *, accounting=None, floors=None,
                     proc.wait()
 
 
-def verify(client):
+def verify(client, *, quality=False):
     first, last = 26679958, 26680204
     incoming = "0x1642634c8cb1c9f1b84c9a1a08534f8c3f4e89f8"
     outgoing = "0xc2803bb723a726c269e1ea58985b6166cc7297d1"
 
     def probe(method, **params):
         query = {"chain_id": 1, "method": method, "limit": 500, "refresh": True, "async": False, **params}
+        if quality:
+            query["verify_traces"] = True
         for attempt in range(3):
             try:
                 result = client("demand", query)
@@ -219,6 +223,8 @@ def verify(client):
                     raise
                 print(f"Ponawiam odczyt przez serwer z aktywnym budżetem ({err}).", flush=True)
                 time.sleep(2 + attempt)
+        if quality and result.get("trace_verification") != "dual":
+            raise RuntimeError(f"Brak porównania raportów dla {method}")
         if not result["checked"] or result["cache_hit"] or result["source"] != method or result["next_cursor"]:
             raise RuntimeError(f"Niepotwierdzone źródło danych dla {method}")
         print(method, params.get("direction", "block"), len(result["items"]), flush=True)
@@ -265,6 +271,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--usage", action="store_true", help="Pokaż lokalne liczniki bez użycia sieci.")
     mode.add_argument("--check", action="store_true", help="Sprawdź trzy próbki mainnet i zakończ.")
+    parser.add_argument("--quality", action="store_true",
+                        help="Zezwól na porównanie śladów i historyczne odczyty proxy. W trybie --check porównaj ślady.")
     parser.add_argument("--usage-floor", nargs=4, type=int,
                         metavar=("VC_DAY", "VC_MONTH", "CN_DAY", "CN_MONTH"),
                         help="Podnieś lokalne liczniki do co najmniej wartości z paneli, bez obniżania salda.")
@@ -282,9 +290,9 @@ def main():
     def stop(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
-    with server(STATE, credentials(), PORT, floors=floors) as client:
+    with server(STATE, credentials(), PORT, floors=floors, quality=args.quality) as client:
         if args.check:
-            verify(client)
+            verify(client, quality=args.quality)
             return
         print(f"Ethereum mainnet · http://127.0.0.1:{PORT}/chain/contracts/demand", flush=True)
         print(f"Dostęp lokalny w {STATE / 'client.json'}. Ctrl+C zatrzymuje serwer.", flush=True)

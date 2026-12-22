@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from dcn_bridge import Limited, Upstream, delay, fetch, key_for
+from dcn_bridge import PROXY_SLOTS, Limited, Upstream, delay, fetch, key_for
 from dcn_mainnet import BUDGET, GENESIS, server, verify
 
 
@@ -64,6 +64,31 @@ class BridgeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     upstream.request(dict(rpc_request("eth_chainId"), **bad))
             transport.assert_not_called()
+
+    def test_quality_reads_are_opt_in_and_limited_to_historical_proxy_sampling(self):
+        beacon = dict(to=INCOMING, data="0x5c60da1b")
+        tag = hex(FIRST)
+        allowed = [("eth_getCode", [INCOMING, tag]), ("eth_call", [beacon, tag])]
+        allowed.extend(("eth_getStorageAt", [INCOMING, slot, tag]) for slot in PROXY_SLOTS)
+        for provider, key in KEYS.items():
+            reply = {"jsonrpc": "2.0", "id": 8, "result": []}
+            transport = Mock(return_value=reply)
+            locked = Upstream(provider, key, transport)
+            enabled = Upstream(provider, key, transport, quality=True)
+            for method, params in allowed:
+                with self.assertRaises(ValueError):
+                    locked.request(dict(rpc_request(method), params=params))
+            denied = [("eth_sendRawTransaction", ["0x"]), ("eth_getCode", [INCOMING, "latest"]),
+                      ("eth_getStorageAt", [INCOMING, "0x1", tag]), ("eth_call", [beacon, tag, {}]),
+                      ("eth_call", [dict(beacon, value="0x1"), tag]), ("eth_call", [dict(beacon, data="0x"), tag]),
+                      ("eth_call", [dict(beacon, to="0x4"), tag]), ("eth_call", [beacon, "pending"])]
+            for method, params in denied:
+                with self.assertRaises(ValueError):
+                    enabled.request(dict(rpc_request(method), params=params))
+            transport.assert_not_called()
+            for method, params in allowed + [("trace_block", [tag]), ("trace_filter", [{"toBlock": tag}])]:
+                self.assertEqual(enabled.request(dict(rpc_request(method), params=params)), {"result": []})
+            self.assertEqual(transport.call_count, len(allowed) + 2)
 
     def test_response_identity_and_error_redaction(self):
         provider = "CHAINNODES"

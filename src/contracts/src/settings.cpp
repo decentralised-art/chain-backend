@@ -2,6 +2,7 @@
 #include "demand.hpp"
 #include "graph.hpp"
 #include "history.hpp"
+#include "http_transport.hpp"
 #include "live_calls.hpp"
 #include "private_sqlite.hpp"
 #include "tx.hpp"
@@ -231,6 +232,14 @@ Settings::Settings(uint64_t chain, unsigned port)
     if (!ref.empty())
     {
         check(ref != rpc && ref + "/" != rpc && rpc + "/" != ref, "Distinct reference required");
+        if (onDemand)
+        {
+            // Different paths or port spellings on one local listener do not establish independence.
+            const auto first = dcn::rpc::parseEndpoint(rpc);
+            const auto second = dcn::rpc::parseEndpoint(ref);
+            check(first && second && (first->host != second->host || first->port != second->port),
+                  "Independent on-demand RPC listeners required");
+        }
         control = makeProvider(ref, rpcBudget, true);
         c.reference = control.call;
     }

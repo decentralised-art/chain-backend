@@ -18,6 +18,32 @@ PROVIDERS = {
 READS = {"eth_chainId", "eth_getBlockByNumber"}
 TRACES = {"trace_block", "trace_filter"}
 MAX_REPLY = 30_000_000
+PROXY_SLOTS = (
+    "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc",
+    "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50",
+)
+
+
+class MethodDenied(ValueError):
+    """The configured transport does not allow this method or parameter shape."""
+
+
+def proxy_read(method, params):
+    if not params or not isinstance(params[-1], str) or not re.fullmatch("0x(?:0|[1-9a-f][0-9a-f]{0,13})", params[-1]):
+        return False
+
+    def address(value):
+        return isinstance(value, str) and re.fullmatch("0x[0-9a-f]{40}", value) is not None
+
+    if method == "eth_getCode":
+        return len(params) == 2 and address(params[0])
+    if method == "eth_getStorageAt":
+        return len(params) == 3 and address(params[0]) and params[1] in PROXY_SLOTS
+    if method == "eth_call":
+        call = params[0]
+        return (len(params) == 2 and isinstance(call, dict) and set(call) == {"to", "data"}
+                and address(call["to"]) and call["data"] == "0x5c60da1b")
+    return False
 
 
 def key_for(provider, value):
@@ -105,12 +131,13 @@ def fetch(provider, key, payload):
 
 
 class Upstream:
-    def __init__(self, provider, key, transport, logs=False):
+    def __init__(self, provider, key, transport, logs=False, *, quality=False):
         self.provider, self.key, self.transport = provider, key_for(provider, key), transport
         self.lock = threading.Lock()
         self.next_call = 0
         self.resume_at = 0
         self.logs = logs and provider == "CHAINNODES"
+        self.quality = quality and not logs
 
     def pause(self, seconds):
         with self.lock:
@@ -122,8 +149,9 @@ class Upstream:
         method = obj["method"]
         if (obj.get("jsonrpc") != "2.0" or not isinstance(obj.get("params"), list)
                 or not (method in READS or (self.logs and method == "eth_getLogs") or
-                        (self.provider == "VALIDATION_CLOUD" and method in TRACES))):
-            raise ValueError("RPC method denied")
+                        ((self.provider == "VALIDATION_CLOUD" or self.quality) and method in TRACES) or
+                        (self.quality and proxy_read(method, obj["params"])))):
+            raise MethodDenied("RPC method denied")
         # Forward exactly one request. Re-encode so duplicate JSON fields and batches cannot bypass the list.
         payload = json.dumps({k: obj[k] for k in ("method", "id", "params", "jsonrpc")}).encode()
         with self.lock:
@@ -155,8 +183,8 @@ class Upstream:
 
 
 @contextmanager
-def bridge(provider, key, transport=fetch, *, logs=False):
-    upstream = Upstream(provider, key, transport, logs)
+def bridge(provider, key, transport=fetch, *, logs=False, quality=False):
+    upstream = Upstream(provider, key, transport, logs, quality=quality)
     route = "/" + secrets.token_hex(24)
 
     class Handler(BaseHTTPRequestHandler):
@@ -178,7 +206,9 @@ def bridge(provider, key, transport=fetch, *, logs=False):
             except Exception as exc:
                 why = str(exc) if type(exc) is OSError and re.fullmatch(r"HTTP \d{3}", str(exc)) else type(exc).__name__
                 print(f"{provider} – błąd RPC ({why})", flush=True)
-                if isinstance(exc, Limited):
+                if isinstance(exc, MethodDenied):
+                    code = -32601
+                elif isinstance(exc, Limited):
                     code = 429
                 elif isinstance(exc, TimeoutError):
                     code = -32098

@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS evm_compilations (
   abi_digest TEXT NOT NULL,
   runtime_template_hash TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS evm_source_units (
+  artifact_hash TEXT NOT NULL REFERENCES evm_compilations(artifact_hash) ON DELETE CASCADE,
+  source_hash TEXT NOT NULL, license TEXT, PRIMARY KEY(artifact_hash,source_hash)
+);
 CREATE TABLE IF NOT EXISTS evm_replacements (
   original_id TEXT PRIMARY KEY REFERENCES evm_intents(id),
   replacement_id TEXT NOT NULL UNIQUE REFERENCES evm_intents(id)
@@ -123,13 +127,22 @@ CREATE TABLE IF NOT EXISTS evm_provenance (
 
 void rememberCompilation(Context& c, const J& artifact)
 {
-    sql(c.db,
-        "INSERT OR IGNORE INTO evm_compilations VALUES(?,?,?,?,?)",
-        {tx::checkedHash(artifact.at("artifact_hash")),
-         artifact.at("compiler"),
-         hashHex(artifact.at("bytecode")),
-         tx::digest(artifact.at("abi")),
-         hashHex(artifact.at("runtime_template"))});
+    atomic(c.db, [&]
+    {
+        sql(c.db,
+            "INSERT OR IGNORE INTO evm_compilations VALUES(?,?,?,?,?)",
+            {tx::checkedHash(artifact.at("artifact_hash")),
+             artifact.at("compiler"),
+             hashHex(artifact.at("bytecode")),
+             tx::digest(artifact.at("abi")),
+             hashHex(artifact.at("runtime_template"))});
+        const auto licenses = artifact.value("source_licenses", J::object());
+        const auto units = artifact.value("metadata_source_hashes", J::object());
+        for (const auto& [unit, hash] : units.items())
+            sql(c.db, "INSERT OR IGNORE INTO evm_source_units VALUES(?,?,?)",
+                {tx::checkedHash(artifact.at("artifact_hash")), tx::checkedHash(hash),
+                 licenses.contains(unit) ? licenses.at(unit) : J(nullptr)});
+    });
 }
 
 J deployment(Context& c, const string& target)

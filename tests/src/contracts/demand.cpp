@@ -618,6 +618,178 @@ TEST_F(DemandIndex, CancellationBeforePublicationRollsBackUpdatedFrames)
     EXPECT_EQ(row(c.db, "SELECT id FROM evm_demand_scopes").at("id"), 1);
 }
 
+TEST_F(DemandIndex, VerificationAndProxyTriggersAreBoundToWorkIdentity)
+{
+    const auto key = demandKey(c, single);
+    single["verify_traces"] = false;
+    EXPECT_EQ(demandKey(c, single), key);
+    single["verify_traces"] = true;
+    const auto dual = demandKey(c, single);
+    EXPECT_NE(dual, key);
+    single["proxy_address"] = a;
+    const auto proxy = demandKey(c, single);
+    EXPECT_NE(proxy, dual);
+    single["proxy_address"] = "0x" + std::string(40, 'A');
+    EXPECT_EQ(demandKey(c, single), proxy);
+    single["proxy_address"] = b;
+    EXPECT_NE(demandKey(c, single), proxy);
+    single["proxy_address"] = nullptr;
+    rejects([&] { post(single); }, 400, "invalid_request");
+    single["proxy_address"] = "0x1";
+    rejects([&] { post(single); }, 400, "invalid_address");
+    single.erase("proxy_address");
+    single["verify_traces"] = 1;
+    rejects([&] { post(single); }, 400, "invalid_request");
+    query["proxy_address"] = a;
+    rejects([&] { get(query); }, 400, "invalid_request");
+    query.erase("proxy_address");
+    query["verify_traces"] = "true";
+    rejects([&] { get(query); }, 400, "invalid_request");
+    EXPECT_EQ(requests, 0);
+}
+
+TEST_F(DemandIndex, DemandVerificationUpgradesSingleAndPinsDualEvidenceToSnapshot)
+{
+    auto prior = post(single);
+    EXPECT_EQ(prior.at("trace_verification"), "single");
+    single["verify_traces"] = true;
+    single["limit"] = 1;
+    int compared = 0;
+    c.reference = [&](const std::string& method, const J& p)
+    {
+        auto result = c.rpc(method, p);
+        if (method == "trace_block")
+        {
+            ++compared;
+            std::swap(result.at(0), result.at(1));
+            result.at(1)["action"]["callType"] = "CALL";
+        }
+        return result;
+    };
+    auto verified = post(single);
+    EXPECT_EQ(verified.at("cache_hit"), false);
+    EXPECT_EQ(verified.at("trace_verification"), "dual");
+    EXPECT_EQ(verified.at("complete"), false);
+    EXPECT_EQ(post(single).at("cache_hit"), true);
+    EXPECT_EQ(compared, 1);
+    EXPECT_EQ(traces, 3);
+    query["cursor"] = verified.at("next_cursor");
+    auto next = get(query);
+    EXPECT_EQ(next.at("trace_verification"), "dual");
+    EXPECT_EQ(next.at("items").front(), prior.at("items").back());
+    hash = other;
+    single["verify_traces"] = false;
+    EXPECT_EQ(post(single).at("trace_verification"), "single");
+    rejects([&] { get(query); }, 409, "stale_cursor");
+    EXPECT_TRUE(rows(c.db, "SELECT * FROM evm_demand_dual").empty());
+}
+
+TEST_F(DemandIndex, DualDisagreementAndMissingReferenceNeverPromoteOrReplaceCachedReports)
+{
+    const auto initial = post(single);
+    single["verify_traces"] = true;
+    c.reference = {};
+    rejects([&] { post(single); }, 503, "trace_reference_unavailable");
+    EXPECT_EQ(traces, 1);
+    int fault = 1;
+    c.reference = [&](const std::string& method, const J& p)
+    {
+        auto result = c.rpc(method, p);
+        if (method != "trace_block") return result;
+        if (fault == 1) fail(503, "Unavailable", "rpc_method_unavailable");
+        if (fault == 2) fail(429, "Quota", "rpc_budget_exceeded");
+        if (fault == 3) result.at(1)["action"]["input"] = "0x1234567800";
+        return result;
+    };
+    rejects([&] { post(single); }, 503, "trace_reference_unavailable");
+    fault = 2;
+    rejects([&] { post(single); }, 429, "rpc_budget_exceeded");
+    fault = 3;
+    rejects([&] { post(single); }, 409, "trace_disagreement");
+    EXPECT_EQ(get(query).at("items"), initial.at("items"));
+    EXPECT_EQ(get(query).at("trace_verification"), "single");
+    EXPECT_TRUE(rows(c.db, "SELECT * FROM evm_demand_dual").empty());
+    fault = 0;
+    EXPECT_EQ(post(single).at("trace_verification"), "dual");
+    single["refresh"] = true;
+    fault = 3;
+    rejects([&] { post(single); }, 409, "trace_disagreement");
+    EXPECT_EQ(get(query).at("trace_verification"), "dual");
+    EXPECT_EQ(row(c.db, "SELECT id FROM evm_demand_scopes").at("id"), 2);
+}
+
+TEST_F(DemandIndex, VerifiedRangeRequiresBothReportsIncludingNegativeResults)
+{
+    J range = {{"chain_id", 1}, {"from_block", 8}, {"to_block", 10}, {"address", a}, {"verify_traces", true}};
+    c.reference = [&](const std::string& method, const J& p)
+    {
+        return method == "trace_filter" ? J::array() : c.rpc(method, p);
+    };
+    rejects([&] { post(range); }, 409, "trace_disagreement");
+    EXPECT_EQ(demandStats(c).at("scopes"), 0);
+    empty = true;
+    auto verified = post(range);
+    EXPECT_EQ(verified.at("trace_verification"), "dual");
+    EXPECT_EQ(verified.at("complete"), false);
+    EXPECT_TRUE(verified.at("items").empty());
+    empty = false;
+    range["refresh"] = true;
+    c.reference = [&](const std::string& method, const J& p)
+    {
+        auto result = c.rpc(method, p);
+        if (method == "trace_filter") result.front()["subtraces"] = 1;
+        return result;
+    };
+    rejects([&] { post(range); }, 409, "trace_disagreement");
+    c.reference = c.rpc;
+    verified = post(range);
+    EXPECT_EQ(verified.at("trace_verification"), "dual");
+    EXPECT_EQ(verified.at("items").at(0).at("height"), 8);
+}
+
+TEST_F(DemandIndex, VerificationChecksBothProvidersBeyondTheFirstPage)
+{
+    auto original = c.rpc;
+    J offsets = J::array();
+    auto provider = [&](bool reference) -> Rpc
+    {
+        return [&, reference](const std::string& method, const J& p)
+        {
+            if (method != "trace_filter") return original(method, p);
+            const int offset = p.at(0).at("after");
+            offsets.push_back(J::array({reference, offset}));
+            J result = J::array();
+            const int count = offset == 0 ? 100 : (reference ? 0 : 1);
+            for (int i = 0; i < count; ++i)
+            {
+                auto item = call(10, true);
+                item["traceAddress"] = J::array({i + offset});
+                result.push_back(std::move(item));
+            }
+            return result;
+        };
+    };
+    c.rpc = provider(false);
+    c.reference = provider(true);
+    single["address"] = a;
+    single["verify_traces"] = true;
+    rejects([&] { post(single); }, 409, "trace_disagreement");
+    EXPECT_EQ(offsets, J::array({J::array({false, 0}), J::array({false, 100}),
+                                 J::array({true, 0}), J::array({true, 100})}));
+    EXPECT_EQ(demandStats(c).at("scopes"), 0);
+}
+
+TEST_F(DemandIndex, SnapshotWithoutVerificationTableNeverClaimsDualVerification)
+{
+    post(single);
+    sql(c.db, "DROP TABLE evm_demand_dual");
+    EXPECT_EQ(get(query).at("trace_verification"), "single");
+    initDemand(c);
+    EXPECT_EQ(get(query).at("trace_verification"), "single");
+    single["verify_traces"] = true;
+    EXPECT_EQ(post(single).at("trace_verification"), "dual");
+}
+
 TEST_F(DemandIndex, AChangedTransactionListAtTheFinalPinBlocksCommit)
 {
     const auto original = c.rpc;

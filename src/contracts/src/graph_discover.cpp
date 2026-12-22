@@ -1,5 +1,6 @@
 #include "graph_internal.hpp"
 #include "history.hpp"
+#include "quality.hpp"
 #include "tx.hpp"
 
 #include <charconv>
@@ -159,6 +160,65 @@ J discoveryAbi(Context& c, const J& body, J& out, const std::string& code, const
     }
 }
 } // namespace
+
+// The caller brackets these primary-node reads with canonical block and transaction
+// checks. Only the sampled height is recorded, never a guessed upgrade interval.
+J sampleProxy(Context& c, const std::string& target, int64_t height, const J& hash)
+{
+    if (target.empty()) return nullptr;
+    const auto tag = quantity(height);
+    const auto runtime = [&](const std::string& addr)
+    {
+        const auto raw = c.rpc("eth_getCode", J::array({addr, tag}));
+        if (raw != "0x" && !validRuntime(raw))
+            fail(502, "Invalid historical code", "bad_rpc_data");
+        return lower(raw.get<std::string>());
+    };
+    const auto code = runtime(target);
+    J out = {{"address", target}, {"block_number", height}, {"block_hash", hash}, {"kind", "none"},
+             {"code_hash", nullptr}, {"beacon", nullptr}, {"implementation", nullptr},
+             {"implementation_code_hash", nullptr}, {"links", J::array()}, {"truncated", false}};
+    if (code == "0x") return out;
+    out["code_hash"] = hashHex(code);
+    J analysis = {{"truncated", false}, {"findings", J::array()}};
+    inspectCode(code, analysis);
+    out["truncated"] = analysis.at("truncated");
+    for (const auto& finding : analysis.at("findings"))
+        if (finding.at("source") == "literal")
+            out["links"].push_back({{"to", finding.at("address")}, {"kind", "candidate"}, {"source", "push20"}});
+    if (!delegates(code)) return out;
+    out["kind"] = "unresolved";
+    std::string kind = "eip1167", impl = cloneTarget(code);
+    if (impl.empty())
+    {
+        const auto slot = [&](const std::string& key)
+        {
+            const auto raw = c.rpc("eth_getStorageAt", J::array({target, key, tag}));
+            if (!hashValid(raw)) fail(502, "Invalid historical storage", "bad_rpc_data");
+            return addressWord(raw);
+        };
+        impl = slot(implementationSlot);
+        const auto beacon = slot(beaconSlot);
+        if (impl.empty() || beacon.empty() || (impl != zeroAddress && beacon != zeroAddress)) return out;
+        kind = "eip1967";
+        if (beacon != zeroAddress)
+        {
+            if (beacon == target || runtime(beacon) == "0x") return out;
+            out["beacon"] = beacon;
+            out["links"].push_back({{"to", beacon}, {"kind", "beacon"}, {"source", "eip1967"}});
+            kind = "beacon";
+            impl = addressWord(c.rpc("eth_call", J::array({{{"to", beacon}, {"data", implementationSelector}}, tag})));
+        }
+    }
+    if (impl.empty() || impl == zeroAddress || impl == target || out["beacon"] == impl) return out;
+    const auto implementation = runtime(impl);
+    if (implementation == "0x") return out;
+    out["implementation"] = impl;
+    out["implementation_code_hash"] = hashHex(implementation);
+    out["kind"] = kind;
+    out["links"].push_back({{"to", impl}, {"kind", "implementation"}, {"source", kind}});
+    return out;
+}
 
 J versionAt(Context& c, const std::string& target, const std::string& code, const J& block)
 {

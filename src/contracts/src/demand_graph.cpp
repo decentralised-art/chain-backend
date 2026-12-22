@@ -1,4 +1,6 @@
 #include "demand.hpp"
+#include "graph_internal.hpp"
+#include "quality.hpp"
 #include "history_internal.hpp"
 #include "sqlite/statement.hpp"
 #include "tx_internal.hpp"
@@ -32,7 +34,9 @@ struct Traversal
 {
     Context& c;
     std::string root, direction;
-    bool graph;
+    bool graph, details = false;
+    J quality;
+    std::string compared = "0";
     int64_t first, last, depth, limit;
     int64_t remaining = maxFrames;
     size_t bytes = execution::blockBudget;
@@ -45,7 +49,7 @@ struct Traversal
         : c(ctx), root(std::move(account)), direction(q.value("direction", "out")), graph(edges)
     {
         if (graph)
-            fields(q, {"chain_id", "scope", "direction", "from_block", "to_block", "limit", "cursor", "depth"});
+            fields(q, {"chain_id", "scope", "direction", "from_block", "to_block", "limit", "cursor", "depth", "quality"});
         else
         {
             fields(q, {"chain_id", "scope", "direction", "from_block", "to_block", "limit", "cursor", "kind"});
@@ -60,6 +64,8 @@ struct Traversal
         check(first >= 0 && last >= first && last - first < 2048, "Supply an inclusive range of 1-2048 blocks");
         check(depth >= 1 && depth <= 8 && limit >= 1 && limit <= (graph ? 500 : 200), "Invalid depth or page size");
         binding = tx::digest(J::array({"demand-v1", c.project, c.chainId, graph, root, direction, first, last, depth}));
+        details = graph && graph_detail::queryFlag(q, "quality");
+        if (details) binding = tx::digest(J::array({binding, "quality-v1"}));
         if (q.contains("cursor"))
         {
             const auto& cursor = q.at("cursor");
@@ -82,16 +88,35 @@ struct Traversal
     {
         if (row(c.db, "SELECT 1 FROM sqlite_schema WHERE name='evm_demand_scopes'").is_null())
             fail(503, "This snapshot has no on-demand index", "demand_unavailable");
-        auto scopes = rows(c.db, R"SQL(
-            SELECT id,first,last,anchor_hash,account,direction,source
-              FROM evm_demand_scopes
+        if (details)
+        {
+            quality = readQuality(c, root, direction, first, last);
+            for (const auto& point : quality.at("proxy_history")) pin(point.at("block_number"), point.at("block_hash"));
+            for (const auto& edge : quality.at("static_edges"))
+                if (edge.at("block_number") >= first) pin(edge.at("block_number"), edge.at("block_hash"));
+            if (!row(c.db, "SELECT 1 FROM sqlite_schema WHERE name='evm_demand_dual'").is_null())
+                compared = "EXISTS(SELECT 1 FROM evm_demand_dual WHERE scope_id=s.id)";
+        }
+        // Preserve the legacy scope digest for cursors issued by the previous release.
+        const auto extra = details ? ",recorded_at," + compared + " AS verified" : "";
+        auto scopes = rows(c.db, "SELECT id,first,last,anchor_hash,account,direction,source" +
+                                 extra + R"SQL( FROM evm_demand_scopes s
              WHERE chain_id=? AND last>=? AND first<=? ORDER BY id
         )SQL", {c.chainId, first, last});
         auto current = tx::digest(scopes);
+        if (details)
+        {
+            J version;
+            if (!row(c.db, "SELECT 1 FROM sqlite_schema WHERE name='evm_source_units'").is_null())
+                version = row(c.db, "SELECT (SELECT max(rowid) FROM evm_source_units) AS units,"
+                                    "(SELECT max(rowid) FROM evm_provenance) AS deployments");
+            current = tx::digest(J::array({current, quality, version}));
+        }
         if (!revision.empty() && revision != current)
             fail(409, "Demand reports changed. Restart traversal", "stale_cursor");
         revision = current;
         std::vector<bool> covered(static_cast<size_t>(last - first + 1));
+        std::vector<bool> dual(covered.size());
         for (const auto& scope : scopes)
         {
             const auto end = scope.at("last").get<int64_t>();
@@ -100,10 +125,32 @@ struct Traversal
                 (scope.at("account") == root && scope.at("direction") == direction))
             {
                 const auto begin = std::max(first, scope.at("first").get<int64_t>());
-                std::fill(covered.begin() + (begin - first), covered.begin() + (std::min(last, end) - first + 1), true);
+                const auto stop = std::min(last, end) - first + 1;
+                std::fill(covered.begin() + (begin - first), covered.begin() + stop, true);
+                if (details)
+                {
+                    if (scope.at("verified") == 1) std::fill(dual.begin() + (begin - first), dual.begin() + stop, true);
+                    const auto& time = scope.at("recorded_at");
+                    auto& oldest = quality.at("first_checked_at");
+                    auto& latest = quality.at("last_checked_at");
+                    if (oldest.is_null() || time < oldest) oldest = time;
+                    if (latest.is_null() || time > latest) latest = time;
+                }
             }
         }
         const auto count = std::count(covered.begin(), covered.end(), true);
+        if (details)
+        {
+            quality["covered_blocks"] = count;
+            quality["dual_blocks"] = std::count(dual.begin(), dual.end(), true);
+            for (size_t i = 0; i < covered.size();)
+            {
+                const auto begin = i;
+                if (covered[i++]) continue;
+                while (i < covered.size() && !covered[i]) ++i;
+                quality.at("missing_ranges").push_back({{"from_block", first + begin}, {"to_block", first + i - 1}});
+            }
+        }
         return count == 0 ? "none" : count == last - first + 1 ? "covered" : "partial";
     }
 
@@ -113,6 +160,7 @@ struct Traversal
         J frame;
         std::string source;
         int64_t recorded;
+        bool verified;
     };
     using Reports = std::map<Key, Report>;
 
@@ -121,7 +169,7 @@ struct Traversal
         // Drive the join from matching scopes, using each scope's sender or target index.
         const std::string column = direction == "in" ? "target" : "sender";
         const std::string statement =
-            "SELECT i.frame,s.source,s.recorded_at FROM evm_demand_scopes s CROSS JOIN evm_demand_items i "
+            "SELECT i.frame,s.source,s.recorded_at," + compared + " FROM evm_demand_scopes s CROSS JOIN evm_demand_items i "
             "WHERE s.chain_id=? AND s.last>=? AND s.first<=? AND i.scope_id=s.id AND i." + column +
             "=? AND (s.first=s.last OR (i.frame->>'$.height') BETWEEN ? AND ?) ORDER BY s.id DESC";
         storage::sqlite::Statement stmt(c.db, statement.c_str());
@@ -141,6 +189,7 @@ struct Traversal
             auto frame = J::parse(reinterpret_cast<const char*>(sqlite3_column_text(raw, 0)));
             std::string source = reinterpret_cast<const char*>(sqlite3_column_text(raw, 1));
             const auto time = sqlite3_column_int64(raw, 2);
+            const bool verified = sqlite3_column_int(raw, 3) == 1;
             const auto height = frame.at("height").get<int64_t>(), tx = frame.at("tx_index").get<int64_t>();
             pin(height, frame.at("hash"));
             if (transactions.try_emplace(std::pair{height, tx}, frame.at("tx_hash").get<std::string>()).first->second !=
@@ -149,7 +198,7 @@ struct Traversal
             auto it = reports.find(key);
             if (it == reports.end())
             {
-                reports.emplace(std::move(key), Report{std::move(frame), std::move(source), time});
+                reports.emplace(std::move(key), Report{std::move(frame), std::move(source), time, verified});
                 continue;
             }
 
@@ -162,11 +211,13 @@ struct Traversal
             frame["reverted"] = rollback;
             if (existing != frame) inconsistent();
             if ((rollback.is_null() && !incoming.is_null()) ||
-                (rollback == incoming && source == "trace_block" && report.source != source))
+                (rollback == incoming && ((verified && !report.verified) ||
+                 (verified == report.verified && source == "trace_block" && report.source != source))))
             {
                 existing["reverted"] = incoming;
                 report.source = std::move(source);
                 report.recorded = time;
+                report.verified = verified;
             }
         }
         if (rc != SQLITE_DONE) fail(503, "Demand snapshot unavailable", "busy");
@@ -179,6 +230,7 @@ struct Traversal
                     {"from_block", first}, {"to_block", last}, {"cache_coverage", coverage()},
                     {"evidence", "provider_reported"}, {"complete", false}, {"truncated", false},
                     {"next_cursor", nullptr}};
+        if (details) result["quality"] = std::move(quality);
         if (graph) result["depth"] = depth;
         else result["kind"] = "call";
         auto& items = result[graph ? "edges" : "items"] = J::array();
@@ -210,6 +262,7 @@ struct Traversal
                 frame["evidence_id"] = id;
                 frame["source"] = report.source;
                 frame["recorded_at"] = report.recorded;
+                if (details) frame["trace_verification"] = report.verified ? "dual" : "single";
                 if (graph)
                 {
                     frame["block_number"] = frame.at("height");
@@ -235,6 +288,7 @@ J demandRelations(Context& c, const std::string& root, const J& request, bool gr
     try
     {
         auto result = query.read();
+        if (query.details) addSources(c, result);
         sql(c.db, "RELEASE demand_relations");
         return result;
     }

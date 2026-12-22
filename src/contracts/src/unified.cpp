@@ -417,7 +417,8 @@ class Service
                         {"max_per_client", 8},
                         {"limits", J::array({"max_rpc_calls", "max_rpc_cu"})},
                         {"restart", "resume_undispatched_only"}}},
-                      {"graph", {{"demand", has("read")}, {"complete", false}}},
+                      {"graph", {{"demand", has("read")}, {"complete", false}, {"quality", has("read")},
+                                 {"trace_reference_configured", static_cast<bool>(c.reference)}}},
                       {"compile", has("compile") && settings.mode != "off" && !settings.readOnly},
                       {"simulate", has("simulate") && !(settings.readOnly && settings.onDemand)},
                       {"relay",
@@ -527,6 +528,7 @@ class Service
             auto artifact = compileContract(body, settings.mode);
             std::lock_guard write(writes);
             rememberCompilation(c, artifact);
+            artifact.erase("metadata_source_hashes");
             return artifact;
         }
         if (op == "index" || op == "execution" || op == "observations" || op == "creations" || op == "simulate")

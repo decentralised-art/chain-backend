@@ -138,7 +138,7 @@ struct Frames
     {
     }
 
-    void add(const J& item)
+    void add(const J& item, bool comparePayload)
     {
         const auto height = indexValue(item.at("blockNumber"), execution::safeInteger);
         const auto hash = hex(item.at("blockHash"), 32);
@@ -175,6 +175,18 @@ struct Frames
             path.push_back(indexValue(part, frameLimit - 1));
         auto row = actionFrame(item, type);
         const auto subtraces = static_cast<size_t>(indexValue(item.at("subtraces"), frameLimit));
+        if (comparePayload)
+        {
+            row["_children"] = subtraces;
+            const auto& action = item.at("action");
+            const auto field = type == "call" ? "input" : "init";
+            if (action.contains(field))
+            {
+                const auto& payload = action.at(field);
+                valid(execution::hexData(payload), "Invalid trace payload");
+                row["_payload"] = hashHex(payload.get_ref<const std::string&>());
+            }
+        }
         valid(row.at("op") != "SELFDESTRUCT" || subtraces == 0, "Invalid destruction subtree");
         valid(!path.empty() || row.at("op") == "CALL" || row.at("op") == "CREATE", "Invalid root operation");
         valid(target.empty() || row.at(incoming ? "to" : "from") == target, "Trace violates the address filter");
@@ -232,7 +244,7 @@ struct Frames
 };
 
 J load(Context& c, const J* block, int64_t first, int64_t last, const std::string& filter,
-       const std::string& direction, bool probe = false)
+       const std::string& direction, bool probe = false, bool comparePayload = false)
 {
     Frames result(block, first, last, filter, direction == "in");
     try
@@ -242,7 +254,7 @@ J load(Context& c, const J* block, int64_t first, int64_t last, const std::strin
             auto items = rpcPage(c, "trace_block", J::array({quantity(first)}));
             limit(items.size() <= frameLimit);
             for (const auto& item : items)
-                result.add(item);
+                result.add(item, comparePayload);
         }
         else
         {
@@ -259,7 +271,7 @@ J load(Context& c, const J* block, int64_t first, int64_t last, const std::strin
                 valid(page.size() <= count, "Provider ignored trace page size");
                 limit(after + page.size() <= filterLimit);
                 for (const auto& item : page)
-                    result.add(item);
+                    result.add(item, comparePayload);
                 after += page.size();
                 if (probe || page.size() < count) break;
             }
@@ -279,7 +291,8 @@ J load(Context& c, const J* block, int64_t first, int64_t last, const std::strin
 } // namespace
 
 J fetchTraces(
-    Context& c, const std::string& method, const J& block, const std::string& account, const std::string& direction)
+    Context& c, const std::string& method, const J& block, const std::string& account, const std::string& direction,
+    bool comparePayload)
 {
     check(method == "trace_block" || method == "trace_filter", "Invalid trace method");
     const bool filtered = method == "trace_filter";
@@ -287,15 +300,16 @@ J fetchTraces(
           "Invalid trace filter");
     const auto height = indexValue(block.at("number"), execution::safeInteger);
     valid(block.at("transactions").is_array() && execution::hexData(block.at("hash"), 32), "Invalid canonical block");
-    return load(c, &block, height, height, filtered ? address(account) : "", direction);
+    return load(c, &block, height, height, filtered ? address(account) : "", direction, false, comparePayload);
 }
 
-J fetchTraceRange(Context& c, int64_t first, int64_t last, const std::string& account, const std::string& direction)
+J fetchTraceRange(Context& c, int64_t first, int64_t last, const std::string& account, const std::string& direction,
+                  bool comparePayload)
 {
     check(first >= 0 && last >= first && last <= execution::safeInteger && last - first < 10000,
           "Invalid trace filter range");
     check(direction == "in" || direction == "out", "Invalid trace direction");
-    return load(c, nullptr, first, last, address(account), direction);
+    return load(c, nullptr, first, last, address(account), direction, false, comparePayload);
 }
 
 void probeTraceFilter(Context& c, const J& block, const J& frames)

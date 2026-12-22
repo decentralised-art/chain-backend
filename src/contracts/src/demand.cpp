@@ -2,6 +2,7 @@
 
 #include "history_internal.hpp"
 #include "parity_traces.hpp"
+#include "quality.hpp"
 #include "rpc_budget.hpp"
 #include "tx_internal.hpp"
 
@@ -26,6 +27,9 @@ CREATE TABLE IF NOT EXISTS evm_demand_scopes (
   UNIQUE(chain_id,first,last,source,account,direction)
 );
 CREATE INDEX IF NOT EXISTS evm_demand_anchor ON evm_demand_scopes(chain_id,last);
+CREATE TABLE IF NOT EXISTS evm_demand_dual (
+  scope_id INTEGER PRIMARY KEY REFERENCES evm_demand_scopes(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS evm_demand_items (
   scope_id INTEGER NOT NULL REFERENCES evm_demand_scopes(id) ON DELETE CASCADE,
   ordinal INTEGER NOT NULL, tx_hash TEXT NOT NULL, sender TEXT NOT NULL, target TEXT, frame TEXT NOT NULL,
@@ -42,13 +46,13 @@ CREATE INDEX IF NOT EXISTS evm_demand_position ON evm_demand_items(
 struct Query
 {
     int64_t first, last, limit;
-    std::string account, direction, method, tx;
-    bool refresh;
+    std::string account, direction, method, tx, proxyAddress;
+    bool refresh, verify;
     J cursor, binding;
     Query(Context& c, const J& body, bool post)
     {
         fields(body, {"chain_id", "height", "from_block", "to_block", "address", "direction", "method",
-                      "limit", "cursor", "tx_hash", "refresh"});
+                      "limit", "cursor", "tx_hash", "refresh", "verify_traces", "proxy_address"});
         auto integer = [&](const std::string& field, int64_t fallback) -> int64_t
         {
             if (!post) return execution::numeric(body, field, fallback);
@@ -90,6 +94,14 @@ struct Query
         check(limit >= 1 && limit <= 500, "Expected limit 1-500");
         check(!body.contains("refresh") || (post && body.at("refresh").is_boolean()), "Invalid refresh flag");
         refresh = body.value("refresh", false);
+        check(!body.contains("verify_traces") || (post && body.at("verify_traces").is_boolean()),
+              "Expected a boolean verify_traces for POST");
+        verify = body.value("verify_traces", false);
+        if (body.contains("proxy_address"))
+        {
+            check(post && body.at("proxy_address").is_string(), "Expected a proxy_address for POST");
+            proxyAddress = address(body.at("proxy_address"));
+        }
         binding = J::array({1, c.chainId, first, last, account, direction, method, tx});
         if (body.contains("cursor"))
         {
@@ -113,12 +125,14 @@ struct Query
 J lookup(Context& c, const Query& q)
 {
     // A block report can answer address queries. The opposite is never safe.
-    return row(c.db, R"SQL(
-        SELECT * FROM evm_demand_scopes WHERE chain_id=? AND first=? AND last=?
+    const bool tracked = !row(c.db, "SELECT 1 FROM sqlite_schema WHERE name='evm_demand_dual'").is_null();
+    const std::string compared = tracked ? "EXISTS(SELECT 1 FROM evm_demand_dual WHERE scope_id=s.id)" : "0";
+    return row(c.db, "SELECT s.*," + compared + R"SQL( AS verified FROM evm_demand_scopes s
+            WHERE chain_id=? AND first=? AND last=? AND (?=0 OR verified=1)
             AND (source='trace_block' OR (account=? AND direction=?))
             AND (?='' OR source=?) AND (? IS NULL OR id=?)
         ORDER BY id DESC LIMIT 1
-    )SQL", {c.chainId, q.first, q.last, q.account, q.direction, q.method, q.method,
+    )SQL", {c.chainId, q.first, q.last, q.verify, q.account, q.direction, q.method, q.method,
             q.cursor, q.cursor.is_null() ? J(nullptr) : q.cursor.at(1)});
 }
 
@@ -133,6 +147,7 @@ J page(Context& c, const Query& q, bool hit, bool checked)
     const auto& id = scope.at("id");
     J result = {{"chain_id", c.chainId}, {"from_block", q.first}, {"to_block", q.last},
                 {"anchor_hash", scope.at("anchor_hash")}, {"recorded_at", scope.at("recorded_at")},
+                {"trace_verification", scope.at("verified") == 1 ? "dual" : "single"},
                 {"source", scope.at("source")}, {"cache_hit", hit}, {"checked", checked},
                 {"evidence", "provider_reported"}, {"complete", false}, {"items", J::array()},
                 {"next_cursor", nullptr}};
@@ -195,6 +210,8 @@ void invalidate(Context& c, int64_t height, const J& hash)
     // A changed anchor also invalidates later snapshots that may descend from it.
     // A sparse range may contain this height as an interior match.
     if (!row(c.db, R"SQL(
+        SELECT 1 FROM evm_proxy_samples WHERE chain_id=?1 AND height=?2 AND hash<>?3
+        UNION ALL
         SELECT 1 FROM evm_demand_scopes WHERE chain_id=?1 AND last=?2 AND anchor_hash<>?3
         UNION ALL
         SELECT 1 FROM evm_demand_items i CROSS JOIN evm_demand_scopes s
@@ -202,16 +219,19 @@ void invalidate(Context& c, int64_t height, const J& hash)
                AND s.id=i.scope_id AND s.chain_id=?1 AND s.last>?2
          LIMIT 1
     )SQL", {c.chainId, height, hash}).is_null())
-        sql(c.db, "DELETE FROM evm_demand_scopes WHERE chain_id=? AND last>=?", {c.chainId, height});
+        atomic(c.db, [&]
+        {
+            sql(c.db, "DELETE FROM evm_demand_scopes WHERE chain_id=? AND last>=?", {c.chainId, height});
+            sql(c.db, "DELETE FROM evm_proxy_samples WHERE chain_id=? AND height>=?", {c.chainId, height});
+        });
 }
 
-J load(Context& c, const Query& q, const J& block)
+J report(Context& c, const Query& q, const J& block)
 {
-    J frames;
     if (q.first == q.last)
     {
         const auto method = q.source();
-        frames = fetchTraces(c, method, block, method == "trace_block" ? "" : q.account, q.direction);
+        auto frames = fetchTraces(c, method, block, method == "trace_block" ? "" : q.account, q.direction, q.verify);
         for (auto& frame : frames)
         {
             frame["height"] = q.last;
@@ -219,7 +239,38 @@ J load(Context& c, const Query& q, const J& block)
         }
         return frames;
     }
-    frames = fetchTraceRange(c, q.first, q.last, q.account, q.direction);
+    return fetchTraceRange(c, q.first, q.last, q.account, q.direction, q.verify);
+}
+
+J load(Context& c, const Query& q, const J& block)
+{
+    auto frames = report(c, q, block);
+    if (q.verify)
+    {
+        RpcBudget::checkpoint();
+        Context control = c;
+        control.rpc = c.reference;
+        // Each provider starts at page zero. Parity decoding orders frames by canonical
+        // position and normalizes addresses, operation names, selectors and rollback.
+        try
+        {
+            if (report(control, q, block) != frames)
+                fail(409, "Trace reports disagree on the requested scope", "trace_disagreement");
+        }
+        catch (const Error& e)
+        {
+            if (e.code == "trace_unavailable")
+                fail(503, "Reference does not support the requested trace method", "trace_reference_unavailable");
+            throw;
+        }
+        // Calldata and child-count comparisons are local to the two provider reports.
+        for (auto& frame : frames)
+        {
+            frame.erase("_payload");
+            frame.erase("_children");
+        }
+    }
+    if (q.first == q.last) return frames;
     std::set<int64_t> heights;
     for (const auto& frame : frames)
         heights.insert(frame.at("height").get<int64_t>());
@@ -241,7 +292,7 @@ J load(Context& c, const Query& q, const J& block)
     return frames;
 }
 
-void save(Context& c, const Query& q, const J& anchor, const J& frames, int maxScopes)
+void save(Context& c, const Query& q, const J& anchor, const J& frames, const J& sample, int maxScopes)
 {
     RpcBudget::checkpoint();
     const auto source = q.source();
@@ -267,6 +318,8 @@ void save(Context& c, const Query& q, const J& anchor, const J& frames, int maxS
             VALUES(?,?,?,?,?,?,?,unixepoch(),?)
         )SQL", {c.chainId, q.first, q.last, anchor, source, account, direction, frames.size()});
         const int64_t id = sqlite3_last_insert_rowid(c.db);
+        if (q.verify) sql(c.db, "INSERT INTO evm_demand_dual(scope_id) VALUES(?)", {id});
+        saveProxy(c, sample);
         sql(c.db, R"SQL(
             INSERT INTO evm_demand_items(scope_id,ordinal,tx_hash,sender,target,frame)
             SELECT ?, key, value->>'$.tx_hash',value->>'$.from',value->>'$.to',value FROM json_each(?)
@@ -310,18 +363,22 @@ bool installed(Context& c)
 
 bool refreshScope(Context& c, Query& q, int maxScopes, const TraceObservation& observe)
 {
+    if (q.verify && !c.reference)
+        fail(503, "Independent trace reference required", "trace_reference_unavailable");
     const auto tipHeight = tx::verifyChain(c, true);
     if (static_cast<uint64_t>(q.last) > tipHeight)
         fail(409, "Requested block is not confirmed", "not_confirmed");
     const auto block = readBlock(c, q.last);
     const auto& anchor = block.at("hash");
     invalidate(c, q.last, anchor);
-    if (!q.refresh && !lookup(c, q).is_null()) return true;
+    const bool hit = !q.refresh && !lookup(c, q).is_null();
+    if (hit && q.proxyAddress.empty()) return true;
 
-    J frames;
+    J frames, sample;
     try
     {
-        frames = load(c, q, block);
+        if (!hit) frames = load(c, q, block);
+        sample = sampleProxy(c, q.proxyAddress, q.last, anchor);
         const auto checked = readBlock(c, q.last);
         if (checked.at("hash") != anchor)
         {
@@ -333,13 +390,22 @@ bool refreshScope(Context& c, Query& q, int maxScopes, const TraceObservation& o
     }
     catch (const Error& e)
     {
-        if (observe && e.code != "job_cancelled" && e.code != "job_store_unavailable" &&
+        if (!hit && observe && e.code != "job_cancelled" && e.code != "job_store_unavailable" &&
             e.code != "job_budget_exceeded" && !e.code.starts_with("team_"))
             observe(q.source(), e.code);
         throw;
     }
+    if (hit)
+    {
+        atomic(c.db, [&]
+        {
+            saveProxy(c, sample);
+            RpcBudget::checkpoint();
+        });
+        return true;
+    }
     if (observe) observe(q.source(), {});
-    save(c, q, anchor, frames, maxScopes);
+    save(c, q, anchor, frames, sample, maxScopes);
     // An explicit refresh selects the requested source even when a
     // different cached provider method could also answer the query.
     q.method = q.source();
@@ -381,12 +447,18 @@ J demandReadiness(Context& c, int64_t height, bool fixedSample)
 std::string demandKey(Context& c, const J& request)
 {
     const Query q(c, request, true);
-    return J::array({q.binding, q.limit, q.refresh}).dump();
+    auto key = J::array({q.binding, q.limit, q.refresh});
+    if (q.verify || !q.proxyAddress.empty()) key.push_back(J::array({q.verify, q.proxyAddress}));
+    return key.dump();
 }
 
 void initDemand(Context& c)
 {
-    atomic(c.db, [&] { sql(c.db, schema); });
+    atomic(c.db, [&]
+    {
+        sql(c.db, schema);
+        initQuality(c);
+    });
 }
 
 J demandStats(Context& c)

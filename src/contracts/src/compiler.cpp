@@ -122,7 +122,7 @@ J compileContract(const J& req, const std::string& mode)
             address(loc);
         }
     }
-    const J selection = {"abi", "evm.bytecode.object", "evm.deployedBytecode.object"};
+    const J selection = {"abi", "metadata", "evm.bytecode.object", "evm.deployedBytecode.object"};
     J settings = {{"evmVersion", evm},
                   {"viaIR", req.value("via_ir", false)},
                   {"libraries", libs},
@@ -169,6 +169,24 @@ J compileContract(const J& req, const std::string& mode)
                         {"source_hashes", hashes}};
     const auto hash = digest(artifact.dump());
     artifact["artifact_hash"] = hash;
+    // Metadata is supplementary. Keep the existing artifact identity byte-for-byte.
+    J licenses = J::object();
+    if (compiled["metadata"].is_string())
+    {
+        const auto info = J::parse(compiled["metadata"].get<std::string>(), nullptr, false);
+        J linked = J::object();
+        if (info.is_object() && info.contains("sources") && info.at("sources").is_object())
+            for (const auto& [unit, source] : info.at("sources").items())
+                if (hashes.contains(unit) && source.contains("keccak256") && source.at("keccak256") == hashes.at(unit))
+                {
+                    linked[unit] = hashes.at(unit);
+                    if (source.contains("license") && source.at("license").is_string() &&
+                        source.at("license").get_ref<const std::string&>().size() <= 256)
+                        licenses[unit] = source.at("license");
+                }
+        artifact["metadata_source_hashes"] = linked;
+    }
+    artifact["source_licenses"] = licenses;
     artifact["warnings"] = warnings;
     return J(artifact);
 }
