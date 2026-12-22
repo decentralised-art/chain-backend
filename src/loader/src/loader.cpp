@@ -1,4 +1,5 @@
 #include "loader.hpp"
+#include "local_pt_cache.hpp"
 
 #include "utils.hpp"
 
@@ -583,7 +584,8 @@ namespace dcn::loader
         pt::EntityKind entity_kind,
         std::vector<std::uint8_t> ctor_prefix_args,
         std::optional<pt::ConnectorRegistration> registration,
-        std::vector<pt::ArtifactDependency> dependencies
+        std::vector<pt::ArtifactDependency> dependencies,
+        bool local_deployment = false
     )
     {
         using Internal_t = std::invoke_result_t<InternalGetter, T>;
@@ -640,13 +642,26 @@ namespace dcn::loader
         }
 
         const std::string unit_name = name + ".sol";
-        const auto compiled = co_await evm.compileSource(unit_name, solidity_code, name, out_dir / "build");
+        const auto cache = local_deployment
+            ? LocalPTCache::open(evm.solcVersion(), unit_name, name, solidity_code)
+            : std::nullopt;
+        auto compiled = cache ? cache->load() : std::nullopt;
         if(!compiled)
         {
-            spdlog::error("Failed to compile `{}`: {}", name, compiled.error().message);
-            co_return std::unexpected(compiled.error().kind == evm::CompileError::Kind::REJECTED
-                ? pt::PTDeployError{.kind = pt::PTDeployError::Kind::INVALID_INPUT}
-                : pt::PTDeployError{});
+            auto result = co_await evm.compileSource(unit_name, solidity_code, name, out_dir / "build");
+            if(!result)
+            {
+                spdlog::error("Failed to compile `{}`: {}", name, result.error().message);
+                co_return std::unexpected(result.error().kind == evm::CompileError::Kind::REJECTED
+                    ? pt::PTDeployError{.kind = pt::PTDeployError::Kind::INVALID_INPUT}
+                    : pt::PTDeployError{});
+            }
+            compiled.emplace(std::move(*result));
+            if(cache) cache->store(*compiled, unit_name, evm.getPTPath());
+        }
+        else
+        {
+            spdlog::debug("Verified local PT compilation for '{}'", name);
         }
 
         pt::Publication publication;
@@ -848,7 +863,8 @@ namespace dcn::loader
             entity_kind,
             std::move(ctor_prefix_args),
             std::move(registration),
-            std::move(dependencies));
+            std::move(dependencies),
+            true);
         if(!prepared)
         {
             co_return std::unexpected(prepared.error());

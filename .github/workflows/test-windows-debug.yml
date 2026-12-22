@@ -3,6 +3,9 @@ name: Test (Windows Debug)
 on:
   push:
 
+permissions:
+  contents: read
+
 jobs:
   test-windows-debug:
     runs-on: windows-latest
@@ -12,6 +15,7 @@ jobs:
       uses: actions/checkout@v4
       with:
         submodules: recursive
+        persist-credentials: false
 
     - name: Set up MSVC environment
       uses: ilammy/msvc-dev-cmd@v1
@@ -28,7 +32,8 @@ jobs:
     - name: Configure and build tests (Debug)
       run: |
         cmake -S . -B build-windows-debug -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DDECENTRALISED_ART_BUILD_TESTS=ON -DDECENTRALISED_ART_USE_SUBMODULE_PT=ON -DCMAKE_INSTALL_PREFIX=install-windows-debug -DCMAKE_BUILD_TYPE=Debug
-        cmake --build build-windows-debug --config Debug --target DecentralisedArtServerTests -j 4
+        # Report all independent compiler errors in one run. Ninja still exits nonzero on failure.
+        cmake --build build-windows-debug --config Debug --target DecentralisedArtServerTests -j 4 -- -k 0
 
     - name: Build executable (Debug)
       run: cmake --build build-windows-debug --config Debug --target DecentralisedArtServer -j 4

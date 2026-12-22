@@ -5,16 +5,35 @@ on:
 
 jobs:
   test-linux-debug:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      PYTHONDONTWRITEBYTECODE: "1"
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
         submodules: recursive
+        persist-credentials: false
 
+    - name: Verify PT and API gitlinks
+      run: python3 -B deploy/release/pack.py pins --clean
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
     - name: Install dependencies
-      run: sudo apt update && sudo apt install -y cmake build-essential libssl-dev npm
+      run: |
+        python3 -m pip install --disable-pip-version-check cmake==3.31.6
+        sudo apt-get update
+        sudo apt-get install -y g++-14 libssl-dev
 
     - name: Set up compiler cache
       uses: hendrikmuhs/ccache-action@v1.2
@@ -24,12 +43,34 @@ jobs:
         max-size: 2G
 
     - name: Configure and build tests (Debug)
+      working-directory: ${{ runner.temp }}
       run: |
-        cmake -S . -B build-linux-debug -DCMAKE_C_FLAGS=-m64 -DCMAKE_CXX_FLAGS=-m64 -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DDECENTRALISED_ART_BUILD_TESTS=ON -DDECENTRALISED_ART_USE_SUBMODULE_PT=ON -DCMAKE_INSTALL_PREFIX=install-linux-debug -DCMAKE_BUILD_TYPE=Debug
-        cmake --build build-linux-debug --config Debug --target DecentralisedArtServerTests -j 4
+        cmake -S "$GITHUB_WORKSPACE" -B build-agent \
+          -DCMAKE_C_FLAGS=-m64 -DCMAKE_CXX_FLAGS=-m64 \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+          -DDECENTRALISED_ART_BUILD_TESTS=ON -DDECENTRALISED_ART_USE_SUBMODULE_PT=ON \
+          -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/install-agent" -DCMAKE_BUILD_TYPE=Debug
+        cmake --build build-agent --config Debug --target dcn_check_pins
+        cmake --build build-agent --config Debug --target DecentralisedArtServerTests -j 4
 
     - name: Build executable (Debug)
-      run: cmake --build build-linux-debug --config Debug --target DecentralisedArtServer -j 4
+      working-directory: ${{ runner.temp }}
+      run: cmake --build build-agent --config Debug --target DecentralisedArtServer -j 4
 
     - name: Run tests
-      run: ctest --test-dir build-linux-debug/tests -C Debug -j 4 --output-on-failure
+      working-directory: ${{ runner.temp }}
+      run: ctest --test-dir build-agent/tests -C Debug -j 4 --output-on-failure --no-tests=error
+
+    - name: Report checkout state on failure
+      if: failure()
+      run: |
+        git status --porcelain --ignore-submodules=none
+        git submodule status --recursive
+
+  # Reuse the tested push SHA directly. Review branches cannot prepare releases.
+  verify-main-package:
+    needs: test-linux-debug
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-linux-release.yml

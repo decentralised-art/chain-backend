@@ -1,0 +1,30 @@
+{
+  "name": "@decentralised-art/contracts-api",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "test:native": "DCN_NATIVE_TEST_BINARY=../build-agent/DecentralisedArtServer node --test --test-concurrency=1 test/api.test.mjs test/cli.test.mjs",
+    "test:events": "node scripts/native-events.mjs",
+    "bench:native": "node scripts/native-performance.mjs",
+    "test:replay": "node scripts/replay.mjs 10000",
+    "test:soak": "node scripts/soak.mjs",
+    "storage": "node src/storage.mjs",
+    "start": "node src/server.mjs",
+    "test:stack": "node test/stack.mjs"
+  },
+  "dependencies": {
+    "ethers": "6.16.0",
+    "solc-26": "npm:solc@0.8.26",
+    "solc-28": "npm:solc@0.8.28",
+    "solc-29": "npm:solc@0.8.29",
+    "solc-30": "npm:solc@0.8.30"
+  },
+  "devDependencies": {
+    "hardhat": "2.28.6"
+  }
+}

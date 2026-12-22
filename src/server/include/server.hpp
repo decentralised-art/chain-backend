@@ -65,6 +65,16 @@ namespace dcn::server
         	Server(asio::io_context & io_context, asio::ip::tcp::endpoint endpoint);
             ~Server() = default;
 
+            // Standalone PT accepts the same /chain/* aliases as a combined server.
+            void acceptChainPrefix() { _accept_chain_prefix = true; }
+
+            void mount(std::string prefix, HandlerDefinition handler, std::size_t body_limit)
+            {
+                _prefix = std::move(prefix);
+                _mounted = std::move(handler);
+                _mounted_limit = body_limit;
+            }
+
             /**
              * Listens for incoming TCP connections on the specified port.
              *
@@ -207,6 +217,10 @@ namespace dcn::server
 
             asio::ip::tcp::acceptor _acceptor;
             Router _router;
+            std::string _prefix;
+            bool _accept_chain_prefix = false;
+            HandlerDefinition _mounted;
+            std::size_t _mounted_limit = 0;
 
             std::chrono::milliseconds _idle_interval;
             std::size_t _max_body_size = DEFAULT_MAX_BODY_SIZE;

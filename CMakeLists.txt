@@ -16,7 +16,23 @@ project("${PROJECT_NAME}"
 option(DECENTRALISED_ART_ENABLE_INSTALL "Enable install rule" OFF)
 option(DECENTRALISED_ART_BUILD_TESTS "Build tests" OFF)
 option(DECENTRALISED_ART_BUILD_STRESS_TESTS "Build stress test module" OFF)
-option(DECENTRALISED_ART_USE_SUBMODULE_PT "Use submodule PT" OFF)
+option(DECENTRALISED_ART_USE_SUBMODULE_PT "Use submodule PT" ON)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT DECENTRALISED_ART_USE_SUBMODULE_PT)
+        message(FATAL_ERROR "Linux builds require the PT and API specification gitlinks")
+    endif()
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    set(DCN_SOURCE_STAMP "${CMAKE_BINARY_DIR}/dcn-source.json")
+    set(DCN_CHECK_PINS "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/deploy/release/pack.py"
+                       pins --repo "${CMAKE_CURRENT_SOURCE_DIR}")
+    execute_process(COMMAND ${DCN_CHECK_PINS} --write "${DCN_SOURCE_STAMP}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+    # The source checkout must still match the configuration at build time.
+    add_custom_target(dcn_check_pins
+        COMMAND ${DCN_CHECK_PINS} --expect "${DCN_SOURCE_STAMP}"
+        VERBATIM)
+endif()
 
 # --------------------------------------------------------------------------
 set(CMAKE_INSTALL_MESSAGE "LAZY")
@@ -30,6 +46,10 @@ message(STATUS "bin directory ${CMAKE_INSTALL_BINDIR}")
 
 include(cmake/compile_options.cmake)
 include(cmake/dependencies.cmake)
+if(TARGET dcn_check_pins)
+    add_dependencies(pt_npm_configure dcn_check_pins)
+    install(FILES "${DCN_SOURCE_STAMP}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
 
 # Project-only MSVC flags. Set after the dependencies so third-party targets keep
 # their own warning settings instead of getting conflicting ones.
@@ -91,6 +111,7 @@ target_link_libraries("${PROJECT_NAME}Lib"
         "${PROJECT_PREFIX}::File"
         "${PROJECT_PREFIX}::Auth"
         "${PROJECT_PREFIX}::API"
+        "${PROJECT_PREFIX}::Contracts"
         "${PROJECT_PREFIX}::EVM"
         "${PROJECT_PREFIX}::Loader"
         "${PROJECT_PREFIX}::Registry"

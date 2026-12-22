@@ -40,7 +40,14 @@ namespace dcn::http
         Date,
         Expect,
 
-        Origin
+        Origin,
+        ContractsKey,
+        Project,
+        NoSniff,
+        TransferEncoding,
+        JobId,
+        RequestId,
+        RetryAfter
     };
 
     /**
@@ -92,6 +99,13 @@ struct std::formatter<dcn::http::Header> : std::formatter<std::string> {
         // O
         case dcn::http::Header::Origin: return formatter<string>::format("Origin", ctx);
 
+        case dcn::http::Header::RetryAfter: return formatter<string>::format("Retry-After", ctx);
+        case dcn::http::Header::JobId: return formatter<string>::format("X-DCN-Job-Id", ctx);
+        case dcn::http::Header::RequestId: return formatter<string>::format("X-Request-Id", ctx);
+        case dcn::http::Header::ContractsKey: return formatter<string>::format("X-DCN-Contracts-Key", ctx);
+        case dcn::http::Header::Project: return formatter<string>::format("X-DCN-Project", ctx);
+        case dcn::http::Header::NoSniff: return formatter<string>::format("X-Content-Type-Options", ctx);
+        case dcn::http::Header::TransferEncoding: return formatter<string>::format("Transfer-Encoding", ctx);
         // Unknown
         case dcn::http::Header::Unknown:    return formatter<string>::format("Unknown", ctx);
     }
@@ -105,7 +119,7 @@ struct std::formatter<dcn::http::HeadersList> : std::formatter<std::string> {
     std::string headers_str = "";
     for(const auto& [header, header_value] : headers_list)
     {
-        headers_str += std::format("{}: {}\n", header, header_value);
+        headers_str += std::format("{}: {}\r\n", header, header_value);
     }
     return formatter<string>::format(headers_str, ctx);
   }

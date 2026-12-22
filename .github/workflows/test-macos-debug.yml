@@ -3,15 +3,19 @@ name: Test (macOS Debug)
 on:
   push:
 
+permissions:
+  contents: read
+
 jobs:
   test-macos-debug:
-    runs-on: macos-latest
+    runs-on: macos-26
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
         submodules: recursive
+        persist-credentials: false
 
     - name: Install dependencies
       run: brew install npm

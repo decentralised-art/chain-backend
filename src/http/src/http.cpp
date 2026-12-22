@@ -135,7 +135,8 @@ namespace dcn::parse
             if (it != std::string::npos) 
             {
                 header_key = header_buffer.substr(0, it);
-                header_value = header_buffer.substr(it + 2, it_end - it - 2);
+                const auto begin = header_buffer.find_first_not_of(" \t", it + 1);
+                header_value = begin == std::string::npos ? "" : header_buffer.substr(begin, it_end - begin);
                 http_request.addHeader(parse::parseHeaderFromString(header_key), header_value);
 
             }

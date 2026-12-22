@@ -15,7 +15,11 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
+        ref: ${{ github.event.workflow_run.head_sha }}
         submodules: recursive
+        persist-credentials: false
+    - name: Verify PT and API gitlinks
+      run: python3 -B deploy/release/pack.py pins
     
     - name: Install dependencies
       run: brew install npm

@@ -1,0 +1,20 @@
+[Unit]
+Description=DCN %i local service
+After=network.target
+StartLimitIntervalSec=180
+StartLimitBurst=8
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/dcn/%i.env
+ExecStart=/usr/bin/python3 -E -s -B %h/.local/lib/dcn/operations.py --profile %i --root %h/.local/share/dcn/releases --state %h/.local/share/dcn/%i --vault %h/.local/backups/dcn/%i run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

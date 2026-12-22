@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -76,6 +77,7 @@ namespace dcn::rpc
         std::size_t max_attempts = 4;
         std::uint64_t initial_backoff_ms = 200;
         std::uint64_t max_backoff_ms = 5000;
+        std::function<void(std::string_view, std::size_t)> on_response{};
     };
 
     // Provider-neutral JSON-RPC 2.0 client: matches response ids, classifies provider

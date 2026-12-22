@@ -1,0 +1,39 @@
+name: Test and package Contracts API
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'contracts/**'
+      - 'submodule/api-spec'
+      - '.github/workflows/contracts.yml'
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - run: npm run test:replay
+      - name: Archive the exact tested Git tree
+        run: |
+          git -C .. archive --format=tar HEAD contracts | gzip -n > ../contracts.tar.gz
+          cd ..
+          shasum -a 256 contracts.tar.gz > contracts.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contracts-source
+          path: |
+            contracts.tar.gz
+            contracts.tar.gz.sha256
+          if-no-files-found: error

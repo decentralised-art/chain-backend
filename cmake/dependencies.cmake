@@ -52,7 +52,7 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static libs only")
 # OpenSSL
 # ---------------------------------------------------------
 message(STATUS "Fetching dependency `OpenSSL` ...")
-find_package(OpenSSL)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto SSL)
 
 # ---------------------------------------------------------
 # spdlog
@@ -166,10 +166,16 @@ add_custom_target(check_protoc_version
 # json
 # ---------------------------------------------------------
 message(STATUS "Fetching dependency `json` ...")
+# MSVC diagnoses unreachable code inside byte_swap even for SYSTEM headers.
+# Use the upstream 3.12.0 fix (nlohmann/json#4749) without relaxing /WX.
+set(DCN_JSON_REVISION "v3.12.0")
+if(MSVC)
+    set(DCN_JSON_REVISION "c67d538274502163b55e8fb54b5c27c17764722d")
+endif()
 FetchContent_Declare(
     json
     GIT_REPOSITORY  "https://github.com/nlohmann/json.git"
-    GIT_TAG         "v3.12.0"
+    GIT_TAG         "${DCN_JSON_REVISION}"
     SYSTEM
     OVERRIDE_FIND_PACKAGE
 )
@@ -559,13 +565,18 @@ if(NOT NPM_EXECUTABLE)
     message(FATAL_ERROR "npm not found but required for PT npm install.")
 endif()
 
+if(DECENTRALISED_ART_USE_SUBMODULE_PT)
+    set(PT_NPM_INPUTS "${PT_SOLIDITY_DIR}/package.json" "${PT_SOLIDITY_DIR}/package-lock.json")
+endif()
 add_custom_command(
     OUTPUT ${PT_NPM_MARKER}
+    DEPENDS ${PT_NPM_INPUTS} "${CMAKE_SOURCE_DIR}/cmake/RunPTnpm.cmake"
     COMMAND ${CMAKE_COMMAND}
-        -DPT_SOLIDITY_DIR="${PT_SOLIDITY_DIR}"
-        -DNPM_EXECUTABLE="${NPM_EXECUTABLE}"
+        "-DPT_SOLIDITY_DIR=${PT_SOLIDITY_DIR}"
+        "-DNPM_EXECUTABLE=${NPM_EXECUTABLE}"
         -P "${CMAKE_SOURCE_DIR}/cmake/RunPTnpm.cmake"
     COMMAND ${CMAKE_COMMAND} -E touch "${PT_NPM_MARKER}"
+    VERBATIM
     COMMENT "Configuring PT repo"
 )
 

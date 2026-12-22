@@ -11,6 +11,21 @@ C++ chain API for decentralised.art.
 ## Module docs
 
 - [Events Pipeline](src/events/README.md)
+- [Local EVM Contracts API](submodule/api-spec/apis/chain/contracts/README.md) with a [pinned OpenAPI definition](submodule/api-spec/apis/chain/contracts/openapi.yaml)
+
+### Local EVM companion
+
+In `contracts/`, use Node.js 22.13+ and `npm ci --ignore-scripts`. Run `npm test` for the
+loopback suite. To try the temporary Hardhat chain and in-memory API, run
+`export DCN_CONTRACTS_API_KEY="$(openssl rand -hex 32)"` and `npm run test:stack`.
+The development chain has ID 31337 on port 18545. The service listens at
+`http://127.0.0.1:18787/chain/contracts`. Requests require the `X-DCN-Contracts-Key` header.
+Stop with Ctrl+C. Use only disposable development identities.
+
+For durable storage, reference-node checks, approval boundaries, tracing, disaster
+recovery and packaging, see [Operating Contracts API 0.4.0](contracts/OPERATIONS.md).
+The CLI listens on loopback. Compilation is disabled by default outside the test stack.
+The local PT connector and EVM relay require distinct accounts.
 
 ## Dependencies
 

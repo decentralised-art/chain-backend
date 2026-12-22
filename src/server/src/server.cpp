@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <exception>
 #include <format>
 #include <string_view>
@@ -9,13 +10,19 @@ namespace dcn::server
 {
     namespace
     {
-        http::Response sizeRejection(const http::Code code)
+        http::Response sizeRejection(const http::Code code, bool json = false)
         {
             http::Response response;
             response.setVersion("HTTP/1.1");
             response.setCode(code);
             response.setHeader(http::Header::Connection, "close");
-            response.setBodyWithContentLength(std::format("{}", code));
+            if(json)
+            {
+                response.setHeader(http::Header::ContentType, "application/json");
+                response.setHeader(http::Header::CacheControl, "no-store");
+                response.setBodyWithContentLength(R"({"code":"too_large","message":"Request exceeds limit"})");
+            }
+            else response.setBodyWithContentLength(std::format("{}", code));
             return response;
         }
     }
@@ -152,6 +159,28 @@ namespace dcn::server
 
             // Parse headers first
             request = parse::parseRequestFromString(full_request_data);
+            if((_mounted || _accept_chain_prefix) && request.getPath().getFullPath().starts_with("/chain/"))
+            {
+                auto p = request.getPath().getFullPath().substr(6);
+                if(!request.getPath().getQuery().empty()) p += "?" + request.getPath().getQuery();
+                request.setPath(std::move(p));
+            }
+            const auto path = request.getPath().getFullPath();
+            // A temporary PT registry copy serves only idempotent lookups, even on its private socket.
+            static const bool ptReader = std::getenv("DCN_PT_STANDBY") != nullptr;
+            if(ptReader && (request.getMethod() != http::Method::GET ||
+                !(path == "/version" || path == "/formats" || path.starts_with("/connector/") ||
+                  path.starts_with("/transformation/") || path.starts_with("/format/"))))
+            {
+                response.setVersion("HTTP/1.1");
+                response.setCode(http::Code::NotFound);
+                response.setHeader(http::Header::Connection, "close");
+                response.setBodyWithContentLength("404 Not Found");
+                co_await writeData(sock, std::format("{}", response));
+                co_return;
+            }
+            const bool mounted = _mounted && (path == _prefix || path.starts_with(_prefix + "/"));
+            const auto body_limit = mounted ? _mounted_limit : _max_body_size;
             const http::Request & const_request = request;
 
             // Determine expected body size
@@ -170,10 +199,10 @@ namespace dcn::server
                 }
 
                 // Refused before the body is read, so a declared size never has to fit in memory.
-                if(const auto rejection = requestSizeRejection(header_end_pos + 4, true, content_length, _max_body_size))
+                if(const auto rejection = requestSizeRejection(header_end_pos + 4, true, content_length, body_limit))
                 {
                     spdlog::warn("Refusing a {}-byte request body; the limit is {} bytes", content_length, _max_body_size);
-                    co_await writeData(sock, std::format("{}", sizeRejection(*rejection)));
+                    co_await writeData(sock, std::format("{}", sizeRejection(*rejection, mounted)));
                     co_return;
                 }
 
@@ -204,6 +233,13 @@ namespace dcn::server
                 spdlog::debug(std::format("Received request: {} {}", request.getMethod(), request.getPath()));
             }
 
+            if(mounted)
+            {
+                deadline = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+                response = co_await _mounted(const_request, {}, {});
+                co_await writeData(sock, std::format("{}", response));
+                co_return;
+            }
             auto [handler, route_args, query_args] = _router.findRoute(request);
 
             if (handler && handler->kind() == RouteHandlerFunc::Kind::Streaming)

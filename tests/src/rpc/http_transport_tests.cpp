@@ -1,15 +1,14 @@
-#include "unit-tests.hpp"
-
+#include "contracts_rpc.hpp"
 #include "events_test_harness.hpp"
-
-#include <memory>
-#include <string>
-#include <vector>
-
-#include <asio/experimental/awaitable_operators.hpp>
-
 #include "http_transport.hpp"
 #include "json_rpc.hpp"
+#include "unit-tests.hpp"
+
+#include <asio/experimental/awaitable_operators.hpp>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 using namespace dcn;
 using namespace dcn::tests;
@@ -89,6 +88,20 @@ namespace
         return response + "0\r\n\r\n";
     }
 
+    json contractsRead(const std::string& method, const json& params, std::string response)
+    {
+        asio::io_context io_context;
+        CannedHttpServer server(io_context, {std::move(response)});
+        auto provider = contracts::makeProvider(std::format("http://127.0.0.1:{}/rpc", server.endpoint().port));
+        std::jthread listener(
+            [&io_context](std::stop_token token)
+            {
+                std::stop_callback stop(token, [&io_context] { io_context.stop(); });
+                io_context.run();
+            });
+        return provider.call(method, params);
+    }
+
     const std::string RESULT_BODY = R"({"jsonrpc":"2.0","id":1,"result":"0x1"})";
 
     // Sends `count` requests one after another from a single coroutine: the canned server
@@ -137,6 +150,49 @@ TEST_F(UnitTest, Rpc_HttpClient_RefusesAResponseAboveTheSizeLimit)
         ASSERT_FALSE(response.has_value());
         EXPECT_EQ(response.error().kind, rpc::RpcError::Kind::LIMIT);
     }
+}
+
+TEST_F(UnitTest, Rpc_Contracts_AcceptsLargeBlockReceiptsAndFullTransactions)
+{
+    // Match the observed JSON response size of the 338 receipts in Ethereum block 26680015.
+    const std::string prefix = R"({"jsonrpc":"2.0","id":1,"result":[{"logs":[{"data":"0x)";
+    const std::string suffix = R"("}]}]})";
+    const std::size_t digits = 4'500'682 - prefix.size() - suffix.size();
+    const auto receipts = contractsRead(
+        "eth_getBlockReceipts", {"0x1971acf"}, httpResponse(200, "OK", prefix + std::string(digits, 'a') + suffix));
+    EXPECT_EQ(receipts.at(0).at("logs").at(0).at("data").get_ref<const std::string&>().size(), digits + 2);
+
+    const auto block =
+        contractsRead("eth_getBlockByNumber",
+                      {"0x1971acf", true},
+                      chunkedResponse({R"({"jsonrpc":"2.0","id":1,"result":{"transactions":[{"input":"0x)",
+                                       std::string(4u << 20, 'b'),
+                                       R"("}]}})"}));
+    EXPECT_EQ(block.at("transactions").at(0).at("input").get_ref<const std::string&>().size(), (4u << 20) + 2);
+}
+
+TEST_F(UnitTest, Rpc_Contracts_PreservesSeparateLimitsForBulkAndOrdinaryReads)
+{
+    auto checkLimit = [](const std::string& method, const json& params, std::size_t mib)
+    {
+        // A declared oversize must be rejected before attempting to read the absent body.
+        const auto response = std::format(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            (mib << 20) + 1);
+        try
+        {
+            (void)contractsRead(method, params, response);
+            FAIL() << method << " unexpectedly accepted oversized response";
+        }
+        catch (const contracts::Error& error)
+        {
+            EXPECT_EQ(error.code, "too_large") << method;
+        }
+    };
+    checkLimit("eth_getBlockReceipts", {"0x1"}, 32);
+    checkLimit("eth_getBlockByNumber", {"0x1", true}, 32);
+    checkLimit("eth_getBlockByNumber", {"0x1", false}, 4);
+    checkLimit("eth_chainId", json::array(), 4);
 }
 
 TEST_F(UnitTest, Rpc_HttpClient_TimesOutASilentServer)

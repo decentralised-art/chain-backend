@@ -13,14 +13,10 @@ if(WIN32)
     set(_npm_cmd cmd /c call "${NPM_EXECUTABLE}")
 endif()
 
-if(EXISTS "${PT_SOLIDITY_DIR}/package-lock.json")
-    set(_npm_args ci --no-audit --no-fund)
-elseif(EXISTS "${PT_SOLIDITY_DIR}/package.json")
-    set(_npm_args install --no-audit --no-fund)
-else()
-    message(STATUS "No package.json/package-lock.json in ${PT_SOLIDITY_DIR}, skipping npm install")
-    return()
+if(NOT EXISTS "${PT_SOLIDITY_DIR}/package-lock.json")
+    message(FATAL_ERROR "PT requires a committed package-lock.json")
 endif()
+set(_npm_args ci --ignore-scripts --no-audit --no-fund)
 
 execute_process(
     COMMAND ${_npm_cmd} ${_npm_args}

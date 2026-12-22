@@ -14,6 +14,7 @@ add_module(NAME "EVM"
         evmc
         evmone
         secp256k1
+        OpenSSL::Crypto
         nlohmann_json
         protobuf::libprotobuf
 )

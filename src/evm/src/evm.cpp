@@ -5,10 +5,13 @@
 #include "evm.hpp"
 
 #include <cctype>
+#include <cstdlib>
 #include <random>
 #include <regex>
+#include <sstream>
 
 #include <nlohmann/json.hpp>
+#include <openssl/sha.h>
 #include "utils.hpp"
 
 namespace dcn::evm
@@ -116,6 +119,35 @@ namespace dcn::evm
                 return std::nullopt;
             }
             return std::vector<std::uint8_t>(bytes->begin(), bytes->end());
+        }
+
+        std::optional<nlohmann::json> _verifiedBootstrap(
+            const std::filesystem::path & pt_path, const std::string & solc_version)
+        {
+            const char * expected = std::getenv("DCN_PT_BOOTSTRAP_SHA256");
+            if(!expected)
+                return std::nullopt;
+
+            const char * mode = std::getenv("DCN_SERVICE_MODE");
+            const auto path = pt_path / "bootstrap.json";
+            if(!mode || std::string_view(mode) != "pt" || !std::filesystem::is_regular_file(std::filesystem::symlink_status(path))
+               || std::filesystem::file_size(path) > 300'000)
+                throw std::runtime_error("Invalid managed PT bootstrap");
+
+            // Execute only the in-memory bytes checked against the trusted release manifest.
+            const auto raw = _readFile(path);
+            unsigned char hash[SHA256_DIGEST_LENGTH];
+            if(!raw || !SHA256(reinterpret_cast<const unsigned char *>(raw->data()), raw->size(), hash)
+               || evmc::hex(evmc::bytes_view(hash, sizeof(hash))) != expected)
+                throw std::runtime_error("PT bootstrap digest mismatch");
+            auto document = nlohmann::json::parse(*raw);
+            if(document.at("schema") != 1 || solc_version.empty() || document.at("solc") != solc_version
+               || document.at("evm") != std::string(SOLC_SETTINGS.evm_version)
+               || document.at("via_ir") != SOLC_SETTINGS.via_ir
+               || document.at("optimizer") != SOLC_SETTINGS.optimizer
+               || document.at("optimizer_runs") != SOLC_SETTINGS.optimizer_runs)
+                throw std::runtime_error("Incompatible PT bootstrap compiler settings");
+            return std::move(document.at("creation"));
         }
     }
 
@@ -760,38 +792,43 @@ namespace dcn::evm
         const auto  contracts_dir = _pt_path    / "contracts";
         const auto node_modules = _pt_path      / "node_modules";
         const auto  out_dir = _pt_out_path;
-        const auto proxy_out_dir = out_dir      / "proxy";
-
-        std::filesystem::create_directories(out_dir);
-        
-        // The registry and the runner sit behind the same proxy contract.
-        if(co_await compile(
-                contracts_dir / "proxy" / "PTContractProxy.sol",
-                proxy_out_dir,
-                contracts_dir,
-                node_modules) == false)
+        const auto bootstrap = _verifiedBootstrap(_pt_path, _solc_version);
+        const auto deployPt = [&](const std::string name, std::vector<std::uint8_t> args)
+            -> asio::awaitable<std::expected<chain::Address, chain::DeployError>>
         {
-            spdlog::error("Failed to compile contract proxy");
-            co_return false;
+            if(bootstrap)
+            {
+                std::istringstream code(bootstrap->at(name).get<std::string>());
+                co_return co_await deploy(code, _genesis_address, std::move(args), DEFAULT_GAS_LIMIT, 0);
+            }
+            co_return co_await deploy(out_dir / (name + ".bin"), _genesis_address, std::move(args), DEFAULT_GAS_LIMIT, 0);
+        };
+        if(bootstrap)
+        {
+            spdlog::info("Using verified PT bootstrap bytecode");
+        }
+        else
+        {
+            std::filesystem::create_directories(out_dir);
+            if(!co_await compile(contracts_dir / "proxy" / "PTContractProxy.sol", out_dir / "proxy", contracts_dir, node_modules))
+            {
+                spdlog::error("Failed to compile contract proxy");
+                co_return false;
+            }
         }
 
         { // deploy registry implementation + proxy
-            if(co_await compile(
+            if(!bootstrap && !co_await compile(
                     contracts_dir / "registry" / "RegistryBase.sol",
                     out_dir / "registry",
                     contracts_dir,
-                    node_modules) == false)
+                    node_modules))
             {
                 spdlog::error("Failed to compile registry");
                 co_return false;
             }
 
-            const auto registry_impl_address_res = co_await deploy(
-                    out_dir / "registry" / "RegistryBase.bin", 
-                    _genesis_address,
-                    {}, 
-                    DEFAULT_GAS_LIMIT, 
-                    0);
+            const auto registry_impl_address_res = co_await deployPt("registry/RegistryBase", {});
 
             if(!registry_impl_address_res)
                 co_return false;
@@ -799,12 +836,7 @@ namespace dcn::evm
             const auto registry_impl_address = registry_impl_address_res.value();
             spdlog::info("Registry implementation address: {}", evmc::hex(registry_impl_address));
 
-            const auto registry_proxy_address_res = co_await deploy(
-                    proxy_out_dir / "PTContractProxy.bin",
-                    _genesis_address,
-                    encodeAsArg(registry_impl_address),
-                    DEFAULT_GAS_LIMIT,
-                    0);
+            const auto registry_proxy_address_res = co_await deployPt("proxy/PTContractProxy", encodeAsArg(registry_impl_address));
 
             if(!registry_proxy_address_res)
                 co_return false;
@@ -814,23 +846,18 @@ namespace dcn::evm
         }
 
         { // deploy runner implementation + proxy
-            if(co_await compile(
+            if(!bootstrap && !co_await compile(
                     contracts_dir / "runner" /  "Runner.sol",
                     out_dir / "runner", 
                     contracts_dir,
-                    node_modules) == false)
+                    node_modules))
             {
                 spdlog::error("Failed to compile runner");
                 co_return false;
             }
             
             spdlog::debug("Deploy runner implementation");
-            const auto runner_impl_address_res = co_await deploy(
-                    out_dir / "runner" / "Runner.bin", 
-                    _genesis_address,
-                    {}, 
-                    DEFAULT_GAS_LIMIT, 
-                    0);
+            const auto runner_impl_address_res = co_await deployPt("runner/Runner", {});
 
             if(!runner_impl_address_res)
                 co_return false;
@@ -839,12 +866,7 @@ namespace dcn::evm
             spdlog::info("Runner implementation address: {}", evmc::hex(runner_impl_address));
 
             spdlog::debug("Deploy runner proxy");
-            const auto runner_proxy_address_res = co_await deploy(
-                    proxy_out_dir / "PTContractProxy.bin",
-                    _genesis_address,
-                    encodeAsArg(runner_impl_address),
-                    DEFAULT_GAS_LIMIT,
-                    0);
+            const auto runner_proxy_address_res = co_await deployPt("proxy/PTContractProxy", encodeAsArg(runner_impl_address));
 
             if(!runner_proxy_address_res)
                 co_return false;
