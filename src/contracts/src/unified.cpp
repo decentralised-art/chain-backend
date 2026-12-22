@@ -3,9 +3,10 @@
 #include "compiler.hpp"
 #include "contracts.hpp"
 #include "crypto.hpp"
+#include "demand.hpp"
+#include "demand_queue.hpp"
 #include "event_admission.hpp"
 #include "event_service.hpp"
-#include "demand.hpp"
 #include "graph.hpp"
 #include "history.hpp"
 #include "live_calls.hpp"
@@ -27,6 +28,8 @@ struct Input
 {
     std::string method, path, query, raw, op;
     int cost = 0;
+    size_t credential = 0;
+    std::string client, jobId;
 };
 std::string decode(const std::string& str)
 {
@@ -76,7 +79,7 @@ J parameters(const Input& req)
     }
     return params;
 }
-http::Response reply(int code, const J& value)
+http::Response wireReply(int code, const std::string& encoded)
 {
     http::Response res;
     res.setCode(static_cast<http::Code>(code))
@@ -86,23 +89,74 @@ http::Response reply(int code, const J& value)
         .setHeader(Header::ContentType, "application/json; charset=utf-8")
         .setHeader(Header::CacheControl, "no-store")
         .setHeader(Header::NoSniff, "nosniff")
-        .setBodyWithContentLength(value.dump(-1, ' ', false, J::error_handler_t::replace));
+        .setBodyWithContentLength(encoded);
     return res;
 }
-http::Response problem(const Error& e) { return reply(e.status, {{"message", e.what()}, {"code", e.code}}); }
+http::Response reply(int code, const J& value)
+{
+    auto res = wireReply(code, value.dump(-1, ' ', false, J::error_handler_t::replace));
+    if (value.is_object() && value.contains("retry_after_seconds") &&
+        value.at("retry_after_seconds").is_number_integer())
+        res.setHeader(Header::RetryAfter, value.at("retry_after_seconds").dump());
+    return res;
+}
+http::Response problem(const Error& e)
+{
+    J reason = {{"message", e.what()}, {"code", e.code}};
+    if (e.retryAfterSeconds > 0)
+        reason["retry_after_seconds"] = e.retryAfterSeconds;
+    else if (e.code == "demand_queue_full" || e.code == "ready_busy")
+        reason["retry_after_seconds"] = 1;
+    else if (e.code == "rpc_rate_limited" || e.code == "busy" || e.code == "rpc_method_unavailable" ||
+             e.code == "trace_unavailable")
+        reason["retry_after_seconds"] = 60;
+    else if (e.code == "rpc_timeout" || e.code == "node_unavailable" || e.code == "reference_unavailable")
+        reason["retry_after_seconds"] = 2;
+    return reply(e.status, reason);
+}
+http::Response requestFailure()
+{
+    try
+    {
+        throw;
+    }
+    catch (const Error& e)
+    {
+        return problem(e);
+    }
+    catch (const J::exception&)
+    {
+        return problem(Error(400, "Malformed or incomplete request"));
+    }
+    catch (...)
+    {
+        return problem(Error(500, "Contracts request failed", "internal_error"));
+    }
+}
+struct Submission
+{
+    std::shared_ptr<DemandQueue::Job> job;
+    bool detached = false;
+    bool automatic = false;
+};
 class Service
 {
     Settings settings;
     Stats stats;
-    int remaining, units, operators = 60;
+    int remaining, units, operators = 60, liveness = 60;
     Clock::time_point window = Clock::now();
-    EventAdmission admission;
-    std::mutex budget, writes, indexing, compileLock, demandWriter;
-    Connection initial;
+    EventAdmission admission, demandAdmission, cachedAdmission;
+    std::mutex budget, writes, indexing, compileLock, readiness;
+    DemandQueue demands;
+    Connection initial, demandConnection;
     std::vector<std::unique_ptr<Connection>> connections;
     std::mutex freeLock;
     std::vector<Context*> available;
-    asio::thread_pool workers {6};
+    // RPC-backed writes may serialize for a long time. Keep both execution
+    // slots and admission capacity for offline cache reads and monitoring.
+    static constexpr int generalThreads = 6, cacheThreads = 2, probeThreads = 2;
+    asio::thread_pool workers {generalThreads}, cacheWorkers {cacheThreads}, probeWorkers {probeThreads};
+    asio::thread_pool demandSubmit {1}, demandWork {1};
     std::condition_variable_any wake;
     std::jthread scanner;
     std::unique_ptr<EventService> events;
@@ -115,11 +169,13 @@ class Service
             return v.empty() ? std::string() : v.front();
         };
         const auto key = single(Header::ContractsKey);
-        const J* scopes = nullptr;
-        for (auto& grant : settings.grants)
-            if (crypto::equalConstantTime(key, grant.at("key").get_ref<const std::string&>()))
-                scopes = &grant.at("scopes");
-        if (!scopes) fail(401, "Contracts API key required", "unauthorized");
+        size_t owner = settings.grants.size();
+        for (size_t i = 0; i < settings.grants.size(); ++i)
+            if (crypto::equalConstantTime(key, settings.grants.at(i).at("key").get_ref<const std::string&>()))
+                owner = i;
+        if (owner == settings.grants.size()) fail(401, "Contracts API key required", "unauthorized");
+        const auto& grant = settings.grants.at(owner);
+        const auto& scopes = grant.at("scopes");
         const auto project = single(Header::Project);
         if (!project.empty() && project != settings.base.project) fail(403, "Wrong project", "project_mismatch");
         if (!req.getHeader(Header::TransferEncoding).empty()) fail(400, "Use Content-Length");
@@ -163,8 +219,28 @@ class Service
         if (!post && path != "/" + op && op != "deployments" && op != "observations" && op != "dependencies")
             fail(404, "Unknown route", "not_found");
         const auto has = [&](const std::string& permission)
-        { return std::find(scopes->begin(), scopes->end(), permission) != scopes->end(); };
-        const bool monitor = !post && (op == "metrics" || op == "ready") && has("admin");
+        { return std::find(scopes.begin(), scopes.end(), permission) != scopes.end(); };
+        const bool monitor =
+            !post && (op == "metrics" || op == "ready" || op == "health") && (has("monitor") || has("admin"));
+        Input input {post ? "POST" : "GET",
+                     path,
+                     req.getPath().getQuery(),
+                     req.getBody(),
+                     op,
+                     0,
+                     owner,
+                     grant.at("client").get<std::string>(),
+                     {}};
+        if (!post && op == "demand")
+        {
+            const auto body = parameters(input);
+            if (body.contains("job_id"))
+            {
+                fields(body, {"job_id"});
+                input.jobId = body.at("job_id").get<std::string>();
+                check(!input.jobId.empty(), "Expected a demand job identifier");
+            }
+        }
         static const std::map<std::string, std::string> names = {{"demand", "follow"},
                                                                  {"watch-refresh", "follow"},
                                                                  {"live-calls", "admin"},
@@ -174,11 +250,12 @@ class Service
                                                                  {"status", "confirm"},
                                                                  {"call", "read"},
                                                                  {"discover", "read"}};
-        const std::string scope = monitor              ? "admin"
-                                  : !post              ? (op == "metrics" ? "admin" : "read")
-                                  : names.contains(op) ? names.at(op)
-                                                       : op;
-        if (!has(scope) && !(post && (op == "demand" || op == "watch-refresh") && has("admin")))
+        const std::string scope = monitor                ? (has("monitor") ? "monitor" : "admin")
+                                  : !input.jobId.empty() ? "follow"
+                                  : !post                ? (op == "metrics" ? "admin" : "read")
+                                  : names.contains(op)   ? names.at(op)
+                                                         : op;
+        if (!has(scope) && !(scope == "follow" && (op == "demand" || op == "watch-refresh") && has("admin")))
             fail(403, "Missing project scope", "forbidden");
         static const std::map<std::string, int> costs = {{"demand", 5},
                                                          {"watch-refresh", 5},
@@ -203,9 +280,15 @@ class Service
                 remaining = settings.rpm;
                 units = settings.units;
                 operators = 60;
+                liveness = 60;
                 window = now;
             }
-            if (monitor)
+            if (monitor && op == "health")
+            {
+                if (liveness <= 0) fail(429, "Health probe budget exceeded", "busy");
+                --liveness;
+            }
+            else if (monitor)
             {
                 if (operators <= 0 || !(ticket = admission.tryAcquire(false, true)))
                     fail(429, "Monitoring budget exceeded", "busy");
@@ -213,8 +296,14 @@ class Service
             }
             else
             {
-                if (remaining <= 0 || units < cost || !(ticket = admission.tryAcquire(feed)))
-                    fail(429, "Project request budget exceeded", "busy");
+                const bool demandPost = post && op == "demand";
+                auto& gate = demandPost ? demandAdmission : op == "demand" ? cachedAdmission : admission;
+                if (remaining <= 0 || units < cost) fail(429, "Project request budget exceeded", "busy");
+                if (!(ticket = gate.tryAcquire(feed)))
+                {
+                    if (demandPost) fail(429, "On-demand queue full", "demand_queue_full");
+                    fail(429, "Project request capacity exceeded", "busy");
+                }
                 units -= cost;
                 --remaining;
             }
@@ -229,7 +318,8 @@ class Service
             if (settings.readOnly && op != "call" && op != "status" && op != "simulate" && op != "discover")
                 fail(503, "Writes unavailable on recovery snapshot", "recovery_read_only");
         }
-        return {post ? "POST" : "GET", path, req.getPath().getQuery(), req.getBody(), op, cost};
+        input.cost = cost;
+        return input;
     }
     J process(Context& c, const Input& input)
     {
@@ -238,14 +328,11 @@ class Service
         const auto& method = input.method;
         const bool post = method == "POST";
         J body = parameters(input);
-        if (settings.onDemand && settings.readOnly &&
-            (post || (op != "health" && op != "metrics" && op != "demand")))
+        if (settings.onDemand && settings.readOnly && (post || (op != "health" && op != "metrics" && op != "demand")))
             fail(503, "Only offline reads are available during on-demand recovery", "recovery_blocked");
         if (op == "demand")
         {
-            if (!post) return demandIndex(c, method, body, settings.demandScopes);
-            if (!settings.rpcBudget) fail(503, "Configure RPC cost limits before indexing", "budget_required");
-            std::lock_guard writer(demandWriter);
+            check(!post, "Demand writes require admission", 500);
             return demandIndex(c, method, body, settings.demandScopes);
         }
         if (op == "watch-refresh")
@@ -272,12 +359,18 @@ class Service
         }
         c.relay = settings.relayAllowed() && !settings.readOnly &&
                   row(c.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null();
-        if (op == "health" || op == "metrics" || op == "ready")
+        if (op == "metrics" || op == "ready")
         {
             fields(body, {});
-            if (op == "health") return {{"status", "ok"}, {"chain_id", c.chainId}, {"compilers", compilers}};
-            const auto load = admission.snapshot();
-            J result = op == "metrics" ? stats.snapshot(settings, c, load.active) : stats.ready(settings, c, load.active);
+            std::unique_lock probing(readiness, std::defer_lock);
+            if (op == "ready" && !probing.try_lock()) fail(429, "Readiness check in progress", "ready_busy");
+            auto load = admission.snapshot();
+            const auto cached = cachedAdmission.snapshot();
+            load.active += cached.active;
+            load.outstanding += cached.outstanding;
+            J result =
+                op == "metrics" ? stats.snapshot(settings, c, load.active) : stats.ready(settings, c, load.active);
+            result["queue"]["demand"] = demands.snapshot();
             if (events)
             {
                 result["queue"]["active"] = load.active;
@@ -285,9 +378,9 @@ class Service
                 result["queue"]["event_backlog"] = load.eventBacklog;
                 result["queue"]["outstanding"] = load.outstanding;
                 auto status = events->run(false, "/event-index", J::object());
-                if (op == "ready" && !settings.onDemand && (status.at("sync").at("phase") == "degraded" ||
-                                      status.at("sync").at("phase") == "pending" ||
-                                      status.at("sync").at("phase") == "catching_up"))
+                if (op == "ready" && !settings.onDemand &&
+                    (status.value("stale", false) || status.at("sync").at("phase") == "degraded" ||
+                     status.at("sync").at("phase") == "pending" || status.at("sync").at("phase") == "catching_up"))
                 {
                     result["ready"] = false;
                     result["alerts"].push_back("events_incomplete");
@@ -336,6 +429,89 @@ class Service
         if (op != "call") lock.lock();
         return transactions(c, path, body);
     }
+    asio::awaitable<Submission> submit(Input input)
+    {
+        if (!settings.rpcBudget) fail(503, "Configure RPC cost limits before indexing", "budget_required");
+        auto body = parameters(input);
+        check(!body.contains("async") || body.at("async").is_boolean(), "Expected boolean async");
+        const bool automatic = !body.contains("async");
+        const bool detached = body.value("async", false);
+        body.erase("async");
+        const auto key = demandKey(settings.base, body);
+        auto [job, launch] = demands.admit(input.credential, input.client, key, detached);
+        if (launch)
+        {
+            try
+            {
+                auto reservation = settings.rpcBudget->reserve(input.client);
+                asio::post(demandWork,
+                           [this, job, body = std::move(body), reservation = std::move(reservation)]() mutable
+                           {
+                               job->running = true;
+                               std::string data;
+                               std::exception_ptr error;
+                               try
+                               {
+                                   RpcBudget::Scope scope(job->client, std::move(reservation));
+                                   stats.startJob("demand");
+                                   const auto result = demandIndex(
+                                       demandConnection.ctx, "POST", body, settings.demandScopes,
+                                       [this](const std::string& method, const std::string& failure)
+                                       { stats.observeTrace(method, failure); });
+                                   data = result.dump(-1, ' ', false, J::error_handler_t::replace);
+                               }
+                               catch (...)
+                               {
+                                   error = std::current_exception();
+                               }
+                               stats.job("demand", !error);
+                               demands.finish(job, std::move(data), error);
+                           });
+            }
+            catch (...)
+            {
+                demands.finish(job, {}, std::current_exception(), false);
+                throw;
+            }
+        }
+        co_return Submission {std::move(job), detached, automatic};
+    }
+    asio::awaitable<http::Response> demandPost(Input input)
+    {
+        const auto start = Clock::now();
+        const int cost = input.cost;
+        http::Response res;
+        try
+        {
+            auto submission = co_await asio::co_spawn(demandSubmit, submit(std::move(input)), asio::use_awaitable);
+            const auto& job = submission.job;
+            if (!submission.detached)
+            {
+                // Yield the HTTP executor while the single writer owns the RPC and database work.
+                asio::steady_timer wait(co_await asio::this_coro::executor);
+                while (!job->ready())
+                {
+                    if (submission.automatic && demands.detachIfSlow(job, Clock::now() - start))
+                    {
+                        submission.detached = true;
+                        break;
+                    }
+                    wait.expires_after(20ms);
+                    co_await wait.async_wait(asio::use_awaitable);
+                }
+            }
+            res = submission.detached ? reply(202, job->pending()) : wireReply(200, job->result.get());
+        }
+        catch (...)
+        {
+            res = requestFailure();
+        }
+        stats.track("POST demand",
+                    static_cast<int>(res.getCode()),
+                    cost,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+        co_return res;
+    }
     asio::awaitable<http::Response> run(Input input)
     {
         Context* c;
@@ -348,19 +524,18 @@ class Service
         http::Response res;
         try
         {
-            res = reply(200, process(*c, input));
-        }
-        catch (const Error& e)
-        {
-            res = problem(e);
-        }
-        catch (const J::exception&)
-        {
-            res = problem(Error(400, "Malformed or incomplete request"));
+            RpcBudget::Scope scope(input.client);
+            if (!input.jobId.empty())
+            {
+                const auto job = demands.find(input.credential, input.jobId);
+                res = job->ready() ? wireReply(200, job->result.get()) : reply(202, job->pending());
+            }
+            else
+                res = reply(200, process(*c, input));
         }
         catch (...)
         {
-            res = problem(Error(500, "Contracts request failed", "internal_error"));
+            res = requestFailure();
         }
         {
             std::lock_guard g(freeLock);
@@ -446,8 +621,9 @@ public:
         , remaining(settings.rpm)
         , units(settings.units)
         , initial(settings, true)
+        , demandConnection(settings)
     {
-        for (int i = 0; i < 6; ++i)
+        for (int i = 0; i < generalThreads + cacheThreads + probeThreads; ++i)
         {
             connections.push_back(std::make_unique<Connection>(settings));
             available.push_back(&connections.back()->ctx);
@@ -461,6 +637,11 @@ public:
         wake.notify_all();
         if (scanner.joinable()) scanner.join();
         workers.join();
+        cacheWorkers.join();
+        probeWorkers.join();
+        demandSubmit.join();
+        demandWork.stop();
+        demandWork.join();
     }
     asio::awaitable<http::Response> handle(const http::Request& request)
     {
@@ -469,13 +650,23 @@ public:
         try
         {
             input = authorize(request, ticket);
+            if (input.op == "health")
+            {
+                fields(parameters(input), {});
+                stats.track("GET health", 200, input.cost, 0);
+                co_return reply(200, {{"status", "ok"}, {"chain_id", settings.base.chainId}, {"compilers", compilers}});
+            }
         }
         catch (const Error& e)
         {
             stats.track("denied", e.status, 0, 0);
             co_return problem(e);
         }
-        co_return co_await asio::co_spawn(workers, run(std::move(input)), asio::use_awaitable);
+        if (input.method == "POST" && input.op == "demand") co_return co_await demandPost(std::move(input));
+        auto& executor = input.op == "demand"                           ? cacheWorkers
+                         : input.op == "metrics" || input.op == "ready" ? probeWorkers
+                                                                         : workers;
+        co_return co_await asio::co_spawn(executor, run(std::move(input)), asio::use_awaitable);
     }
 };
 } // namespace

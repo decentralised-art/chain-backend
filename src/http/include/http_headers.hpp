@@ -45,7 +45,8 @@ namespace dcn::http
         Project,
         NoSniff,
         TransferEncoding,
-        RequestId
+        RequestId,
+        RetryAfter
     };
 
     /**
@@ -97,6 +98,7 @@ struct std::formatter<dcn::http::Header> : std::formatter<std::string> {
         // O
         case dcn::http::Header::Origin: return formatter<string>::format("Origin", ctx);
 
+        case dcn::http::Header::RetryAfter: return formatter<string>::format("Retry-After", ctx);
         case dcn::http::Header::RequestId: return formatter<string>::format("X-Request-Id", ctx);
         case dcn::http::Header::ContractsKey: return formatter<string>::format("X-DCN-Contracts-Key", ctx);
         case dcn::http::Header::Project: return formatter<string>::format("X-DCN-Project", ctx);

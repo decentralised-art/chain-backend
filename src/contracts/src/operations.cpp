@@ -16,6 +16,33 @@ int64_t nowMs()
         .count();
 }
 } // namespace
+// Transport counters include syntactically valid but unusable provider responses.
+// Demand availability is measured after checking transaction identities and trace data.
+void Stats::observeTrace(const std::string& method, const std::string& failure)
+{
+    std::lock_guard lock(guard);
+    auto& seen = observations[method];
+    if (failure.empty())
+        seen["last_success_ms"] = nowMs();
+    else
+    {
+        seen["last_failure_ms"] = nowMs();
+        seen["last_error"] = failure;
+    }
+}
+J Stats::traceTimes()
+{
+    std::lock_guard lock(guard);
+    J status = J::object();
+    for (const std::string method : {"trace_block", "trace_filter"})
+    {
+        J counters = observations.value(method, J::object());
+        status[method] = {{"last_success_ms", counters.value("last_success_ms", J(nullptr))},
+                          {"last_failure_ms", counters.value("last_failure_ms", J(nullptr))},
+                          {"last_error", counters.value("last_error", J(nullptr))}};
+    }
+    return status;
+}
 J probe(Context& c, const J& profile)
 {
     if (profile.is_null()) return {{"analysis", c.chainId == 31337}};
@@ -150,6 +177,8 @@ J Stats::snapshot(const Settings& s, Context& c, int active)
         result["queue"][name + "_running"] = jobs.contains(name) && jobs.at(name).contains("running_since");
     }
     result["rpc_budget"] = s.rpcBudget ? s.rpcBudget->snapshot() : J(nullptr);
+    result["database_readable"] = true;
+    if (s.onDemand) result["trace_methods"] = traceTimes();
     result["demand"] = demandStats(c);
     result["demand"]["only"] = s.onDemand;
     result["demand"]["max_scopes"] = s.demandScopes;
@@ -210,25 +239,54 @@ J Stats::ready(const Settings& s, Context& c, int active)
              {"graph_page", 500},
              {"max_lag", s.maxLag}}},
            {"capabilities", {{"read", false}, {"compile", s.mode != "off"}, {"relay", false}, {"analysis", false}}}};
+    // The local log follower does not run the full execution history scanner.
+    const bool eventsOnly = s.eventsEnabled && s.eventInterval && !s.interval && c.receiptsOnly && !s.onDemand;
+    r["event_only"] = eventsOnly;
+    r["on_demand"] = s.onDemand;
     try
     {
+        r["database_readable"] = false;
+        r["chain_verified"] = false;
+        r["database_readable"] = row(c.db, "SELECT COUNT(*) AS n FROM evm_project").at("n") == 1;
+        if (s.onDemand) r["trace_methods"] = traceTimes();
         int64_t head = tx::verifyChain(c, true);
+        r["chain_verified"] = true;
         r["tip"] = head;
         auto& features = r["capabilities"];
         features["read"] = true;
         features["relay"] = c.relay;
         auto probes = c.receiptsOnly ? J {{"analysis", false}} : probe(c, s.profile);
-        features["live_calls"] = true;
-        features["demand"] = bool(s.rpcBudget) && !s.readOnly;
-        r["on_demand"] = s.onDemand;
+        features["live_calls"] = !eventsOnly;
+        features["demand"] = bool(s.rpcBudget) && !s.readOnly && !eventsOnly;
         features["analysis"] = probes.at("analysis");
         probes.erase("analysis");
         r["probes"] = s.profile.is_null() || c.receiptsOnly ? J(nullptr) : probes;
-        if (s.onDemand)
+        if (s.onDemand || eventsOnly)
         {
             auto metrics = snapshot(s, c, active);
             r["queue"] = metrics.at("queue");
             r["alerts"] = J::array();
+            if (!r.at("database_readable").get<bool>()) r["alerts"].push_back("database_unavailable");
+            if (s.onDemand && !s.readOnly)
+            {
+                const auto height = std::min(head, s.profile.value("probe_height", head));
+                const bool fixed = s.profile.contains("probe_height") && s.profile.at("probe_height") == height;
+                auto probes = demandReadiness(c, height, fixed);
+                for (const auto& [method, item] : probes.items())
+                    observeTrace(method, item.value("reason", ""));
+                r["trace_methods"] = traceTimes();
+                for (auto& [method, item] : probes.items())
+                {
+                    r["trace_methods"][method].update(item);
+                    if (!item.at("available").get<bool>())
+                    {
+                        r["alerts"].push_back(method + "_unavailable");
+                        if (!r.contains("reason")) r["reason"] = item.at("reason");
+                        if (item.contains("retry_after_seconds")) r["retry_after_seconds"] = item.at("retry_after_seconds");
+                        features["demand"] = false;
+                    }
+                }
+            }
             if (s.readOnly || !row(c.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null())
                 r["alerts"].push_back("recovery_blocked");
             if (metrics["disk"]["free_bytes"] < 64 * 1024 * 1024) r["alerts"].push_back("disk_low");
@@ -318,6 +376,8 @@ J Stats::ready(const Settings& s, Context& c, int active)
     catch (const Error& e)
     {
         r["reason"] = e.code;
+        if (e.retryAfterSeconds > 0) r["retry_after_seconds"] = e.retryAfterSeconds;
+        if (s.onDemand) r["capabilities"]["demand"] = false;
     }
     catch (...)
     {

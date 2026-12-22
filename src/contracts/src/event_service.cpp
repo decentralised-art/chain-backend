@@ -146,6 +146,16 @@ J EventService::run(bool post, const std::string& path, const J& params)
     c.startBlock = source.startBlock;
     c.db = reader.get();
     auto result = readEventIndex(c, path, params);
+    if (path == "/event-index")
+    {
+        const auto tip = result.at("tip");
+        const auto latest = row(c.db, "SELECT ts FROM event_blocks WHERE height=?", {tip});
+        const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::system_clock::now().time_since_epoch()).count();
+        result["block_timestamp"] = latest.is_null() ? J(nullptr) : latest.at("ts");
+        result["age_seconds"] = latest.is_null() ? J(nullptr) : J(std::max<int64_t>(0, now - latest.at("ts").get<int64_t>()));
+        result["stale"] = latest.is_null() || result.at("age_seconds") > std::max(60, settings.eventInterval / 500 + 30);
+    }
     result["sync"] = snapshot();
     return result;
 }

@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from dcn_bridge import Upstream, key_for
+from dcn_bridge import Limited, Upstream, delay, fetch, key_for
 from dcn_mainnet import BUDGET, GENESIS, server, verify
 
 
@@ -77,6 +77,56 @@ class BridgeTests(unittest.TestCase):
         reply["id"] = None
         result = Upstream(provider, key, Mock(return_value=reply)).request(request)
         self.assertEqual(result, {"error": {"code": -32601, "message": "RPC error"}})
+
+    @patch("http.client.HTTPSConnection")
+    def test_permanent_http_failures_and_quota_are_not_transient(self, https):
+        provider = "CHAINNODES"
+        key = KEYS[provider]
+        request = rpc_request("eth_chainId")
+        response = https.return_value.getresponse.return_value
+        response.getheader.return_value = "120"
+        response.read.return_value = json.dumps({"error": {"message": "Monthly quota exhausted: " + key}}).encode()
+        for status, category in ((400, 400), (401, 401), (402, 402), (403, 403), (429, 402)):
+            with self.subTest(status=status):
+                response.status = status
+                upstream = Upstream(provider, key, fetch)
+                self.assertEqual(upstream.request(request), {"error": {"code": category, "message": "RPC error"}})
+                self.assertEqual(upstream.resume_at, 0)
+        for code in (-32000, -32005, -32077, 429):
+            error = dict(code=code, message="Monthly quota exhausted: " + key, data={"api_key": key})
+            transport = Mock(return_value=dict(jsonrpc="2.0", id=8, error=error))
+            self.assertEqual(Upstream(provider, key, transport).request(request),
+                             {"error": {"code": 402, "message": "RPC error"}})
+
+    @patch("http.client.HTTPSConnection")
+    def test_http_and_rpc_backoff_preserve_actual_delay(self, https):
+        provider = "CHAINNODES"
+        key = KEYS[provider]
+        request = rpc_request("eth_chainId")
+        response = https.return_value.getresponse.return_value
+        response.status = 429
+        response.getheader.return_value = "120"
+        response.read.return_value = b'{"error":{"code":429,"data":{"backoff_seconds":90}}}'
+        upstream = Upstream(provider, key, fetch)
+        with patch("dcn_bridge.time.monotonic", return_value=1000) as now:
+            with self.assertRaises(Limited) as raised:
+                upstream.request(request)
+            self.assertEqual(raised.exception.seconds, 120)
+            now.return_value = 1100.2
+            with self.assertRaises(Limited) as again:
+                upstream.request(request)
+            self.assertEqual(again.exception.seconds, 20)
+            https.assert_called_once()
+        error = dict(code=-32077, message=key, data={"backoff_seconds": 138, "api_key": key})
+        transport = Mock(return_value=dict(jsonrpc="2.0", id=8, error=error))
+        with self.assertRaises(Limited) as raised:
+            Upstream(provider, key, transport).request(request)
+        self.assertEqual(raised.exception.seconds, 138)
+        self.assertNotIn(key, str(raised.exception))
+        with patch("dcn_bridge.time.time", return_value=1):
+            self.assertEqual(delay("Thu, 01 Jan 1970 00:02:01 GMT"), 120)
+        self.assertEqual(delay("invalid"), 60)
+        self.assertEqual(delay("1"), 60)
 
 
 class Replay:
@@ -159,7 +209,7 @@ class MainnetReplayTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"
-            with server(state, KEYS, 0, transport=timeout_once) as client:
+            with server(state, KEYS, 0, transport=timeout_once, accounting=Path(tmp)/"account", aggregate=BUDGET) as client:
                 verify(client)
             self.assertEqual(len(failures), 1)
             import sqlite3
@@ -177,7 +227,7 @@ class MainnetReplayTests(unittest.TestCase):
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
             for _ in range(2):
-                with server(Path(tmp) / "state", KEYS, port, transport=replay) as client:
+                with server(Path(tmp) / "state", KEYS, port, transport=replay, accounting=Path(tmp)/"account", aggregate=BUDGET) as client:
                     with self.assertRaisesRegex(RuntimeError, "429 .*rpc_budget_exceeded"):
                         client("demand", dict(chain_id=1, height=FIRST, method="trace_block"))
                 self.assertEqual(len(replay.calls), 1)
@@ -186,7 +236,7 @@ class MainnetReplayTests(unittest.TestCase):
     @patch("http.client.HTTPSConnection", side_effect=AssertionError("External RPC disabled"))
     def test_idle_then_three_requests_and_cached_reads(self, https):
         replay = Replay(Path(os.environ["DCN_REPLAY"]))
-        with tempfile.TemporaryDirectory() as tmp, server(Path(tmp) / "state", KEYS, 0, transport=replay) as client:
+        with tempfile.TemporaryDirectory() as tmp, server(Path(tmp) / "state", KEYS, 0, transport=replay, accounting=Path(tmp)/"account", aggregate=BUDGET) as client:
             time.sleep(.25)
             self.assertEqual(replay.calls, [])
             posts = []

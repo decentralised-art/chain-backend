@@ -53,8 +53,8 @@ J rpcPage(Context& c, const std::string& method, const J& parameters)
     }
     catch (const Error& e)
     {
-        if (e.rpcCode == -32601 || e.rpcCode == -32004)
-            fail(503, "Provider does not support " + method, "trace_unavailable");
+        if (e.code == "rpc_method_unavailable" || e.rpcCode == -32601 || e.rpcCode == -32004)
+            throw Error(503, "Provider does not support " + method, "trace_unavailable", e.rpcCode);
         throw;
     }
 }
@@ -231,7 +231,8 @@ struct Frames
     }
 };
 
-J load(Context& c, const J* block, int64_t first, int64_t last, const std::string& filter, const std::string& direction)
+J load(Context& c, const J* block, int64_t first, int64_t last, const std::string& filter,
+       const std::string& direction, bool probe = false)
 {
     Frames result(block, first, last, filter, direction == "in");
     try
@@ -246,20 +247,21 @@ J load(Context& c, const J* block, int64_t first, int64_t last, const std::strin
         else
         {
             const auto field = result.incoming ? "toAddress" : "fromAddress";
+            const auto count = probe ? size_t {1} : filterPage;
             J query = {{"fromBlock", quantity(first)},
                        {"toBlock", quantity(last)},
                        {field, J::array({filter})},
-                       {"count", filterPage}};
+                       {"count", count}};
             for (size_t after = 0;;)
             {
                 query["after"] = after;
                 auto page = rpcPage(c, "trace_filter", J::array({query}));
-                valid(page.size() <= filterPage, "Provider ignored trace page size");
+                valid(page.size() <= count, "Provider ignored trace page size");
                 limit(after + page.size() <= filterLimit);
                 for (const auto& item : page)
                     result.add(item);
                 after += page.size();
-                if (page.size() < filterPage) break;
+                if (probe || page.size() < count) break;
             }
         }
         return result.finish();
@@ -294,5 +296,42 @@ J fetchTraceRange(Context& c, int64_t first, int64_t last, const std::string& ac
           "Invalid trace filter range");
     check(direction == "in" || direction == "out", "Invalid trace direction");
     return load(c, nullptr, first, last, address(account), direction);
+}
+
+void probeTraceFilter(Context& c, const J& block, const J& frames)
+{
+    const auto height = indexValue(block.at("number"), execution::safeInteger);
+    const J* target = nullptr;
+    for (const auto& frame : frames)
+        if (frame.at("op") == "CALL")
+        {
+            target = &frame;
+            break;
+        }
+    // Blocks with only contract creations still have a known sender.
+    const bool incoming = target != nullptr;
+    if (!target && !frames.empty()) target = &frames.front();
+    const auto account = target ? target->at(incoming ? "to" : "from").get<std::string>()
+                                : "0x0000000000000000000000000000000000000000";
+    const auto sample = load(c, &block, height, height, account, incoming ? "in" : "out", true);
+    if (!target)
+    {
+        valid(block.at("transactions").empty() && sample.empty(), "Missing positive trace fixture");
+        return;
+    }
+    valid(!sample.empty(), "Filter missed a verified transaction");
+    // A sparse filter lacks the ancestor information needed to compare inherited reverts.
+    for (const auto& frame : frames)
+    {
+        bool matches = true;
+        for (const auto field : {"tx_hash", "trace_address", "op", "from", "to", "selector", "success"})
+            if (frame.at(field) != sample.front().at(field))
+            {
+                matches = false;
+                break;
+            }
+        if (matches) return;
+    }
+    fail(502, "Filtered frame differs from full trace", "trace_invalid");
 }
 } // namespace dcn::contracts

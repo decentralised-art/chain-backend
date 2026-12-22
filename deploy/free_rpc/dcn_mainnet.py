@@ -17,11 +17,13 @@ import sys
 import tempfile
 import time
 
+import dcn_limits
 from dcn_bridge import PROVIDERS, bridge, fetch, key_for
 
 ROOT = Path(__file__).resolve().parents[2]
 CREDENTIALS = Path.home() / ".config" / "dcn-local" / "mainnet-free"
 STATE = CREDENTIALS / "state"
+ACCOUNTING = CREDENTIALS / "accounting"
 GENESIS = "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
 PROJECT = "local-free"
 # A budget unit covers up to 40 Validation Cloud CU or a single Chainnodes read.
@@ -41,7 +43,7 @@ def credentials():
 
 
 def config(home, state, port, local_key, primary, control):
-    grant = dict(secret="DCN_KEY_LOCAL", scopes=["read", "follow"])
+    grant = dict(secret="DCN_KEY_LOCAL", scopes=["read", "follow"], client="reader")
     project = dict(project=PROJECT, port=port, senders=[], access=[grant])
     return dict(
         HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin",
@@ -50,34 +52,19 @@ def config(home, state, port, local_key, primary, control):
         DCN_PROJECTS=json.dumps(dict(chain_id=1, projects=[project], pt_senders=[])),
         DCN_CONTRACTS_ON_DEMAND="1", DCN_CONTRACTS_POLL_MS="0", DCN_CONTRACTS_EVENTS="0",
         DCN_CONTRACTS_CONFIRMATIONS="12", DCN_RELAY="off", DCN_COMPILER="off",
-        DCN_TRACE_PROFILE=json.dumps(dict(format="receipts-v1", genesis=GENESIS)),
-        DCN_CONTRACTS_RPC=primary, DCN_REFERENCE_RPC=control, DCN_RPC_BUDGET=json.dumps(BUDGET))
+        DCN_TRACE_PROFILE=json.dumps(dict(format="receipts-v1", genesis=GENESIS, probe_height=26679958)),
+        DCN_CONTRACTS_RPC=primary, DCN_REFERENCE_RPC=control)
 
 
 def usage():
-    db = STATE / "db" / PROJECT / "rpc-budget.sqlite"
-    if not db.is_file():
-        raise RuntimeError("Profil nie ma jeszcze zapisanego użycia.")
-    # A stopped WAL database may have neither -wal nor -shm. Only use immutable access
-    # when holding the launcher's shared lock, with no pending WAL.
-    with ExitStack() as stack:
-        lock = stack.enter_context((STATE / "run.lock").open("rb"))
-        uri = db.as_uri() + "?mode=ro"
-        try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            if not Path(str(db) + "-wal").exists():
-                uri = db.as_uri() + "?immutable=1"
-        except BlockingIOError:
-            pass
-        conn = sqlite3.connect(uri, uri=True)
-        stack.callback(conn.close)
-        daily, monthly, calls, rejected = conn.execute("""
-            SELECT COALESCE(SUM(CASE WHEN day=date('now') THEN cu ELSE 0 END), 0),
-                   COALESCE(SUM(cu),0), COALESCE(SUM(calls),0), COALESCE(SUM(rejected),0)
-            FROM rpc_usage WHERE substr(day,1,7)=strftime('%Y-%m','now')
-        """).fetchone()
-    print(f"Budżet lokalny (UTC) · dziś {daily}/{BUDGET['daily_cu']} · w miesiącu {monthly}/{BUDGET['monthly_cu']}")
-    print(f"Wywołania w miesiącu {calls} · odrzucone przez limit {rejected}")
+    for provider, counters in dcn_limits.usage(ACCOUNTING).items():
+        name = "Validation Cloud CU" if provider == "VC" else "Chainnodes RPC"
+        print(f"{name} · dziś UTC {counters['day']}/{counters['day_cap']} · "
+              f"miesiąc {counters['month']}/{counters['month_cap']} · odrzucone {counters['rejected']}")
+
+
+class Busy(RuntimeError):
+    """The monitor encountered a temporary admission limit."""
 
 
 class RetryableRead(RuntimeError):
@@ -92,11 +79,12 @@ def rpc_api(port, token, path, body=None):
                            json.dumps(body) if body else None, headers)
         res = connection.getresponse()
         value = json.loads(res.read())
-        if res.status != 200:
+        if res.status not in (200, 202):
             code = value.get("code", "api_error")
             error = f"HTTP {res.status} ({code})"
-            if code in ("node_unavailable", "provider_disagreement") or (
-                    code == "rpc_rejected" and value.get("message", "").endswith("provider returned HTTP 504")):
+            if res.status == 429 and code == "busy":
+                raise Busy(error)
+            if code in ("node_unavailable", "rpc_timeout"):
                 raise RetryableRead(error)
             raise RuntimeError(error)
         return value
@@ -118,14 +106,25 @@ def runtime(home):
 
 
 @contextmanager
-def server(state, keys, port, transport=fetch):
+def server(state, keys, port, transport=fetch, *, accounting=None, floors=None,
+           event_from=None, event_poll_ms=60000, aggregate=None):
     state = state.resolve()
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     if state.stat().st_mode & 0o077:
         raise RuntimeError("Katalog lokalny DCN musi mieć uprawnienia 700.")
-    if state == STATE.resolve() and (state / "established").exists() and not (
-            state / "db" / PROJECT / "rpc-budget.sqlite").is_file():
-        raise RuntimeError("Brak historii zużycia RPC. Uruchomienie zatrzymane.")
+    if transport is fetch and accounting is not None:
+        raise RuntimeError("Wymagana wspólna historia dla rzeczywistych RPC.")
+    accounting = ACCOUNTING if accounting is None else accounting
+    if (state / "accounted").exists() and not (accounting / "established").is_file():
+        raise RuntimeError("Brak historii rachunków. Uruchomienie zatrzymane.")
+    baseline = STATE if accounting == ACCOUNTING else state
+    if not (accounting / "established").exists() and (
+            (baseline / "established").exists() or
+            (baseline / "db" / PROJECT / "rpc-budget.sqlite").exists()):
+        if not all({"day_cu", "month_cu"} <= (floors or {}).get(name, {}).keys()
+                   for name in dcn_limits.POLICY):
+            raise RuntimeError("Wymagane uzgodnienie istniejących kont przez --usage-floor.")
+    events = event_from is not None
     with ExitStack() as stack:
         lock = stack.enter_context((state / "run.lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -136,12 +135,30 @@ def server(state, keys, port, transport=fetch):
             port = test.getsockname()[1]
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=state)))
         binary = runtime(home)
-        urls = [stack.enter_context(bridge(p, keys[p], transport)) for p in ('VALIDATION_CLOUD', 'CHAINNODES')]
+        providers = ("CHAINNODES", "VALIDATION_CLOUD") if events else ("VALIDATION_CLOUD", "CHAINNODES")
+        urls = [stack.enter_context(bridge(p, keys[p], transport, logs=events)) for p in providers]
         token = secrets.token_urlsafe(32)
+        monitor = secrets.token_urlsafe(32)
         env = config(home, state, port, token, *urls)
+        inventory = json.loads(env["DCN_PROJECTS"])
+        inventory["projects"][0]["access"].append(
+            dict(secret="DCN_KEY_SUPERVISOR", scopes=["monitor"], client="monitor"))
+        env.update(DCN_KEY_SUPERVISOR=monitor, DCN_PROJECTS=json.dumps(inventory),
+                   DCN_RPC_ACCOUNTS=json.dumps(dcn_limits.ledger(accounting, events, floors)))
+        if aggregate is not None:
+            env["DCN_RPC_BUDGET"] = json.dumps(aggregate)
+        if events:
+            env.update(DCN_CONTRACTS_ON_DEMAND="0", DCN_CONTRACTS_EVENTS="1",
+                       DCN_CONTRACTS_EVENT_FROM=str(event_from), DCN_CONTRACTS_INDEX_FROM=str(event_from),
+                       DCN_CONTRACTS_EVENT_POLL_MS=str(event_poll_ms), DCN_CONTRACTS_EVENT_BATCH="12",
+                       DCN_CONTRACTS_EVENT_KEEP_BLOCKS="7200")
         access = state / "client.json"
         def client(path, body=None):
             return rpc_api(port, token, path, body)
+
+        def inspect(path="health"):
+            return rpc_api(port, monitor, path)
+        client.monitor = inspect
 
         proc = subprocess.Popen([binary, "--port", str(port), "--events-chain-id", "1"],
                                 cwd=home, env=env, stdin=subprocess.DEVNULL,
@@ -150,7 +167,7 @@ def server(state, keys, port, transport=fetch):
             deadline = time.monotonic() + 70
             while proc.poll() is None and time.monotonic() < deadline:
                 try:
-                    if client("health").get("chain_id") == 1:
+                    if inspect().get("chain_id") == 1:
                         break
                 except (ConnectionError, http.client.HTTPException):
                     pass
@@ -160,7 +177,10 @@ def server(state, keys, port, transport=fetch):
             with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as fd:
                 json.dump(dict(port=port, project=PROJECT, token=token), fd)
             os.replace(fd.name, access)
+            (accounting / "established").touch(mode=0o600)
+            (state / "accounted").touch(mode=0o600)
             (state / "established").touch(mode=0o600)
+            client.running = lambda: proc.poll() is None
             yield client
         finally:
             access.unlink(missing_ok=True)
@@ -179,7 +199,7 @@ def verify(client):
     outgoing = "0xc2803bb723a726c269e1ea58985b6166cc7297d1"
 
     def probe(method, **params):
-        query = dict(chain_id=1, method=method, limit=500, refresh=True, **params)
+        query = {"chain_id": 1, "method": method, "limit": 500, "refresh": True, "async": False, **params}
         for attempt in range(3):
             try:
                 result = client("demand", query)
@@ -208,13 +228,43 @@ def verify(client):
     print("Zgodne z próbką. Test nie gwarantuje kompletności innych bloków.")
 
 
+def supervise(client, *, wait=time.sleep, report=None):
+    failures = 0
+    while not wait(15):
+        if not client.running():
+            raise RuntimeError("Proces serwera zakończył pracę.")
+        try:
+            if client.monitor().get("chain_id") != 1:
+                raise RuntimeError("Nieprawidłowa sieć monitora.")
+            failures = 0
+            status = "ok"
+        except Busy:
+            status = "busy"
+        except (OSError, http.client.HTTPException):
+            failures += 1
+            if failures >= 4:
+                raise
+            status = "transient"
+        if report:
+            report(status)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--usage", action="store_true", help="Pokaż lokalne liczniki bez użycia sieci.")
     mode.add_argument("--check", action="store_true", help="Sprawdź trzy próbki mainnet i zakończ.")
+    parser.add_argument("--usage-floor", nargs=4, type=int,
+                        metavar=("VC_DAY", "VC_MONTH", "CN_DAY", "CN_MONTH"),
+                        help="Podnieś lokalne liczniki do co najmniej wartości z paneli, bez obniżania salda.")
     args = parser.parse_args()
+    floors = {}
+    if args.usage_floor is not None:
+        if args.usage or min(args.usage_floor) < 0:
+            parser.error("Podaj liczniki nieujemne przy starcie serwera.")
+        vd, vm, cd, cm = args.usage_floor
+        floors = dict(VC=dict(day_cu=vd, month_cu=vm), CN=dict(day_cu=cd, month_cu=cm))
     if args.usage:
         usage()
         return
@@ -222,15 +272,13 @@ def main():
     def stop(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
-    with server(STATE, credentials(), PORT) as client:
+    with server(STATE, credentials(), PORT, floors=floors) as client:
         if args.check:
             verify(client)
             return
         print(f"Ethereum mainnet · http://127.0.0.1:{PORT}/chain/contracts/demand", flush=True)
         print(f"Dostęp lokalny w {STATE / 'client.json'}. Ctrl+C zatrzymuje serwer.", flush=True)
-        while True:
-            time.sleep(15)
-            client("health")
+        supervise(client)
 
 
 if __name__ == "__main__":

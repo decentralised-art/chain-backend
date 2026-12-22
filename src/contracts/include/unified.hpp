@@ -42,11 +42,14 @@ struct Stats
 {
     std::mutex guard;
     J totals;
+    J observations = J::object();
     int64_t lastProgress = 0, lastRevision = -1, lastHeight = -1;
     explicit Stats(const Settings&);
     void track(const std::string&, int status, int cost, int64_t duration);
     void startJob(const std::string&);
     void job(const std::string&, bool);
+    void observeTrace(const std::string& method, const std::string& failure);
+    J traceTimes();
     J snapshot(const Settings&, Context&, int active);
     J ready(const Settings&, Context&, int active);
 };

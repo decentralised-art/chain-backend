@@ -16,6 +16,7 @@ struct Error : std::runtime_error
     std::string code;
     int rpcCode;
     bool retryProvider = false;
+    int retryAfterSeconds = 0;
     Error(int s, const std::string& msg, std::string k = "invalid_request", int r = 0)
         : std::runtime_error(msg), status(s), code(std::move(k)), rpcCode(r)
     {
@@ -47,7 +48,8 @@ uint64_t number(const J&);
 std::string hashHex(const std::string&);
 std::string lower(std::string);
 extern thread_local int traceBudgetMiB;
-J tip(Context&);
+bool compatibleHeadHeights(const Context&, uint64_t primary, uint64_t control);
+J tip(Context&, uint64_t* commonHeight = nullptr);
 std::string base64url(const std::string&);
 std::string unbase64url(const std::string&);
 J header(const Rpc&, const J& tag);

@@ -1,10 +1,10 @@
 #include "event_index.hpp"
 
-#include "contracts_rpc.hpp"
 #include "decoded_event.hpp"
 #include "hex.hpp"
 #include "history_internal.hpp"
 #include "sqlite/statement.hpp"
+#include "tx_internal.hpp"
 #include "utils.hpp"
 
 #include <algorithm>
@@ -70,10 +70,10 @@ struct EventBlock
     std::string bloom;
 };
 
-EventBlock eventBlock(Context& c, const J& tag)
+EventBlock eventBlock(const Rpc& rpc, const J& tag)
 {
-    J b = c.rpc("eth_getBlockByNumber",
-                J::array({tag.is_number_integer() ? J(quantity(tag.get<uint64_t>())) : tag, false}));
+    J b = rpc("eth_getBlockByNumber",
+              J::array({tag.is_number_integer() ? J(quantity(tag.get<uint64_t>())) : tag, false}));
     valid(b.is_object() && hexData(b.at("hash"), 32) && hexData(b.at("parentHash"), 32) &&
               b.at("transactions").is_array() && (!b.contains("logsBloom") || hexData(b.at("logsBloom"), 256)),
           "Invalid event block");
@@ -166,7 +166,7 @@ EventBatch fetchBatch(Context& c, const EventBlock& head, int64_t first, int64_t
     // prefix, never the number of records accepted from a single block.
     while (true)
     {
-        auto end = last == head.height ? head : eventBlock(c, last);
+        auto end = last == head.height ? head : eventBlock(c.rpc, last);
         try
         {
             const J filter = {{"fromBlock", quantity(first)}, {"toBlock", quantity(last)}};
@@ -176,6 +176,7 @@ EventBatch fetchBatch(Context& c, const EventBlock& head, int64_t first, int64_t
         }
         catch (const Error& e)
         {
+            if (e.status == 429) throw;
             const auto msg = lower(e.what());
             const bool narrow = (e.rpcCode == -32701 && msg.contains("specify an address")) ||
                                 e.code == "too_large" || e.rpcCode == -32005 || msg.contains("block range") ||
@@ -185,7 +186,7 @@ EventBatch fetchBatch(Context& c, const EventBlock& head, int64_t first, int64_t
             last = first + (last - first) / 2;
             continue;
         }
-        for (auto h = first; h < last; ++h) batch.blocks.push_back(eventBlock(c, h));
+        for (auto h = first; h < last; ++h) batch.blocks.push_back(eventBlock(c.rpc, h));
         batch.blocks.push_back(std::move(end));
         break;
     }
@@ -252,7 +253,12 @@ int64_t finality(Context& c, const EventBlock& head, const EventBatch& batch, in
     if (tag.is_null()) return -1;
     valid(tag.is_object() && hexData(tag.at("hash"), 32), "Malformed finalized event header");
     const auto n = static_cast<int64_t>(number(tag.at("number")));
-    if (n > head.height) fail(409, "Finalized height beyond event snapshot", "reorg");
+    // A faster primary can finalize the direct child of the common head.
+    // Require that link and still cap promotion at the agreed confirmation depth.
+    if (n > head.height &&
+        (!c.reference || !compatibleHeadHeights(c, n, head.height) || !tag.contains("parentHash") ||
+         !hexData(tag.at("parentHash"), 32) || lower(tag.at("parentHash")) != head.hash))
+        fail(409, "Finalized height beyond event snapshot", "reorg");
     if (n < c.startBlock) return -1;
     std::string expected;
     if (n == head.height)
@@ -333,8 +339,11 @@ try
     check(maxBlocks >= 1 && maxBlocks <= 128 && keepBlocks >= 0, "Invalid event index limits");
     const auto state = checkpoint(c);
     const int64_t previous = state.at("tip"), finalized = state.at("finalized");
-    verifyChain(c);
-    const auto head = eventBlock(c, "latest");
+    // Read through the common observed head. A later "latest" sample could
+    // advance beyond what the control node can validate before this commit.
+    uint64_t common = 0;
+    tx::verifyChain(c, false, c.reference ? &common : nullptr);
+    const auto head = eventBlock(c.rpc, c.reference ? J(common) : J("latest"));
     const auto shared = ancestor(c, previous, finalized, head);
     const auto first = shared + 1;
     EventBatch batch;
@@ -348,10 +357,19 @@ try
                         !row(c.db, "SELECT 1 FROM event_blocks WHERE height<? LIMIT 1", {floor}).is_null());
     if (rollback || !batch.blocks.empty() || sealed > finalized || prune)
     {
-        // Pin both ends of a range across the RPC reads, even when there were no logs.
-        const auto& expected = batch.blocks.empty() ? head.hash : batch.blocks.back().hash;
-        if (header(c.rpc, last).at("hash") != expected) fail(409, "Event range changed during read", "reorg");
-        if (c.reference && header(c.reference, last).at("hash") != expected)
+        // Pin the anchor and transaction order across the RPC reads, even for an empty batch.
+        const auto& expected = batch.blocks.empty() ? head : batch.blocks.back();
+        const auto matches = [&](const Rpc& node)
+        {
+            const auto checked = eventBlock(node, last);
+            return checked.hash == expected.hash &&
+                   std::ranges::equal(checked.transactions, expected.transactions, [](const J& a, const J& b)
+                   {
+                       return hexData(a, 32) && hexData(b, 32) && lower(a) == lower(b);
+                   });
+        };
+        if (!matches(c.rpc)) fail(409, "Event range changed during read", "reorg");
+        if (c.reference && !matches(c.reference))
             fail(503, "Event range disagrees with control node", "provider_disagreement");
         atomic(c.db, [&]
         {

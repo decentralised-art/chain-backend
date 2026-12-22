@@ -10,7 +10,7 @@ using std::string;
 
 namespace tx
 {
-uint64_t verifyChain(Context& c, bool needTip)
+uint64_t verifyChain(Context& c, bool needTip, uint64_t* commonHeight)
 {
     auto verify = [&](const Rpc& node)
     {
@@ -25,15 +25,18 @@ uint64_t verifyChain(Context& c, bool needTip)
         try
         {
             verify(c.reference);
-            return tip(c).at("number").get<uint64_t>();
+            return tip(c, commonHeight).at("number").get<uint64_t>();
         }
         catch (const Error& e)
         {
-            if (e.code == "provider_disagreement" || e.code == "rpc_budget_exceeded") throw;
+            if (e.code == "provider_disagreement" || e.status == 429 || e.code == "rpc_timeout" ||
+                e.code == "node_unavailable" || e.code == "rpc_invalid_request" ||
+                e.code == "rpc_method_unavailable" || e.code == "rpc_access_denied")
+                throw;
             fail(503, "Control node cannot verify the confirmed tip", "reference_unavailable");
         }
     }
-    return needTip ? tip(c).at("number").get<uint64_t>() : 0;
+    return needTip || commonHeight ? tip(c, commonHeight).at("number").get<uint64_t>() : 0;
 }
 
 void sameTransaction(const J& expected, const J& rpcTx)

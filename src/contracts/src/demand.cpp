@@ -5,8 +5,10 @@
 #include "tx_internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <set>
+#include <thread>
 
 namespace dcn::contracts
 {
@@ -260,7 +262,80 @@ bool installed(Context& c)
 {
     return !row(c.db, "SELECT name FROM sqlite_master WHERE type='table' AND name='evm_demand_scopes'").is_null();
 }
+
+bool refreshScope(Context& c, Query& q, int maxScopes, const TraceObservation& observe)
+{
+    const auto tipHeight = tx::verifyChain(c, true);
+    if (static_cast<uint64_t>(q.last) > tipHeight)
+        fail(409, "Requested block is not confirmed", "not_confirmed");
+    const auto block = readBlock(c, q.last);
+    const auto& anchor = block.at("hash");
+    invalidate(c, q.last, anchor);
+    if (!q.refresh && !lookup(c, q).is_null()) return true;
+
+    J frames;
+    try
+    {
+        frames = load(c, q, block);
+        const auto checked = readBlock(c, q.last);
+        if (checked.at("hash") != anchor)
+        {
+            invalidate(c, q.last, checked.at("hash"));
+            fail(409, "Block changed during trace", "reorg");
+        }
+        if (checked.at("transactions") != block.at("transactions"))
+            fail(502, "Transaction list changed for the same block hash", "bad_rpc_data");
+    }
+    catch (const Error& e)
+    {
+        if (observe) observe(q.source(), e.code);
+        throw;
+    }
+    if (observe) observe(q.source(), {});
+    save(c, q, anchor, frames, maxScopes);
+    // An explicit refresh selects the requested source even when a
+    // different cached provider method could also answer the query.
+    q.method = q.source();
+    return false;
+}
 } // namespace
+
+J demandReadiness(Context& c, int64_t height, bool fixedSample)
+{
+    const auto block = readBlock(c, height);
+    J status = J::object(), frames = J::array();
+    for (const std::string method : {"trace_block", "trace_filter"})
+    {
+        J item = {{"available", false}, {"height", height}};
+        try
+        {
+            if (method == "trace_block")
+                frames = fetchTraces(c, method, block, "", "");
+            else
+                probeTraceFilter(c, block, frames);
+            if (fixedSample && frames.empty())
+                fail(502, "Configured trace probe has no verified transactions", "trace_invalid");
+            item["available"] = true;
+        }
+        catch (const Error& e)
+        {
+            item["reason"] = e.code == "trace_unavailable" ? "rpc_method_unavailable" : e.code;
+            if (e.retryAfterSeconds > 0) item["retry_after_seconds"] = e.retryAfterSeconds;
+        }
+        status[method] = std::move(item);
+    }
+    // Both methods were sampled on the same block. Discard both outcomes if it changed.
+    if (status.at("trace_block").at("available") == true && status.at("trace_filter").at("available") == true &&
+        readBlock(c, height) != block)
+        fail(409, "Probe block changed during trace", "reorg");
+    return status;
+}
+
+std::string demandKey(Context& c, const J& request)
+{
+    const Query q(c, request, true);
+    return J::array({q.binding, q.limit, q.refresh}).dump();
+}
 
 void initDemand(Context& c)
 {
@@ -274,7 +349,7 @@ J demandStats(Context& c)
                {c.chainId});
 }
 
-J demandIndex(Context& c, const std::string& method, const J& request, int maxScopes)
+J demandIndex(Context& c, const std::string& method, const J& request, int maxScopes, const TraceObservation& observe)
 {
     const bool post = method == "POST";
     check(post || method == "GET", "Invalid method", 405);
@@ -283,28 +358,17 @@ J demandIndex(Context& c, const std::string& method, const J& request, int maxSc
     bool hit = true;
     if (post)
     {
-        const auto tipHeight = tx::verifyChain(c, true);
-        if (static_cast<uint64_t>(q.last) > tipHeight)
-            fail(409, "Requested block is not confirmed", "not_confirmed");
-        auto block = readBlock(c, q.last);
-        auto& anchor = block.at("hash");
-        invalidate(c, q.last, anchor);
-        hit = !q.refresh && !lookup(c, q).is_null();
-        if (!hit)
+        try
         {
-            auto frames = load(c, q, block);
-            const auto checked = header(c.rpc, q.last);
-            if (c.reference && header(c.reference, q.last).at("hash") != checked.at("hash"))
-                fail(503, "Nodes disagree after tracing", "provider_disagreement");
-            if (checked.at("hash") != anchor)
-            {
-                invalidate(c, q.last, checked.at("hash"));
-                fail(409, "Block changed during trace", "reorg");
-            }
-            save(c, q, anchor, frames, maxScopes);
-            // An explicit refresh selects the requested source even when a
-            // different cached provider method could also answer the query.
-            q.method = q.source();
+            hit = refreshScope(c, q, maxScopes, observe);
+        }
+        catch (const Error& e)
+        {
+            // Restart from chain identity and page zero once. Never mix pages
+            // across attempts or replay a rate limit, budget or consistency fault.
+            if (e.code != "rpc_timeout" && e.code != "node_unavailable") throw;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            hit = refreshScope(c, q, maxScopes, observe);
         }
     }
     sql(c.db, "SAVEPOINT demand_snapshot");

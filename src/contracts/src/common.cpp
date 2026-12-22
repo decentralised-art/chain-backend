@@ -4,6 +4,7 @@
 #include "hex.hpp"
 #include "keccak256.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <memory>
 #include <openssl/evp.h>
@@ -220,17 +221,31 @@ J pinned(const Rpc& rpc, const std::string& method, J args, const J& block)
     if (header(rpc, block.at("number"))["hash"] != block.at("hash")) fail(409, "Block changed during read", "reorg");
     return value;
 }
-J tip(Context& c)
+bool compatibleHeadHeights(const Context& c, uint64_t primary, uint64_t control)
 {
-    J latest = header(c.rpc, "latest");
-    uint64_t n = latest["number"];
-    auto t = c.confirmations ? header(c.rpc, n - std::min(n, static_cast<uint64_t>(c.confirmations))) : latest;
+    // With no confirmation depth both nodes must agree on the live head itself.
+    const uint64_t allowance = c.confirmations > 0 ? 1 : 0;
+    return std::max(primary, control) - std::min(primary, control) <= allowance;
+}
+
+J tip(Context& c, uint64_t* commonHeight)
+{
+    const auto latest = header(c.rpc, "latest");
+    auto common = latest.at("number").get<uint64_t>();
+    J other;
     if (c.reference)
     {
-        auto other = header(c.reference, "latest");
-        if (other["number"] != n || (c.confirmations ? header(c.reference, t["number"]) : other)["hash"] != t["hash"])
-            fail(503, "Nodes disagree about the confirmed chain", "provider_disagreement");
+        other = header(c.reference, "latest");
+        const auto control = other.at("number").get<uint64_t>();
+        if (!compatibleHeadHeights(c, common, control))
+            fail(503, "Provider heads exceed the permitted distance", "provider_disagreement");
+        common = std::min(common, control);
     }
-    return t;
+    const auto height = common - std::min(common, static_cast<uint64_t>(c.confirmations));
+    auto confirmed = c.confirmations ? header(c.rpc, height) : latest;
+    if (c.reference && (c.confirmations ? header(c.reference, height) : other).at("hash") != confirmed.at("hash"))
+        fail(503, "Nodes disagree about the confirmed chain", "provider_disagreement");
+    if (commonHeight) *commonHeight = common;
+    return confirmed;
 }
 } // namespace dcn::contracts

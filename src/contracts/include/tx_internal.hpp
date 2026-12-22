@@ -28,6 +28,6 @@ void anchor(Context&, const std::string& id, const J& block);
 void store(Context&, const std::string& id, const std::string& state, const J& result = nullptr, bool retry = false);
 int64_t claim(Context&, const std::string& id, const std::string& hash, int64_t retry);
 void sameTransaction(const J& expected, const J& rpcTx);
-uint64_t verifyChain(Context&, bool needTip = false);
+uint64_t verifyChain(Context&, bool needTip = false, uint64_t* commonHeight = nullptr);
 J observe(Context&, const J& item, const std::string& hash, uint64_t height);
 } // namespace dcn::contracts::tx

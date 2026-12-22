@@ -117,7 +117,8 @@ J EventRpcPool::run(Context& base, const std::function<J(Context&)>& action)
                         (message.contains("pruned") || message.contains("historical state unavailable") ||
                          message.contains("history is not available") || message.contains("missing trie node") ||
                          message.contains("header not found"));
-                    if (missingHistory || e.retryProvider || e.code == "node_unavailable" || e.code == "too_large" ||
+                    if (missingHistory || e.retryProvider || e.code == "node_unavailable" || e.code == "rpc_timeout" ||
+                        e.code == "too_large" ||
                         (e.code == "rpc_rejected" && (e.rpcCode == -32099 || e.rpcCode == -32603 ||
                                                       e.rpcCode == -32005 || e.rpcCode == 429 || e.rpcCode == -32701)))
                         failed = i;
@@ -141,7 +142,7 @@ J EventRpcPool::run(Context& base, const std::function<J(Context&)>& action)
             // Different heights can occur while a new block propagates. Verify
             // both nodes again once. Never vote away a conflicting block hash.
             if (e.code == "provider_disagreement" && primaryHeight && controlHeight &&
-                *primaryHeight != *controlHeight)
+                !compatibleHeadHeights(attempt, *primaryHeight, *controlHeight))
             {
                 if (!resampled)
                 {

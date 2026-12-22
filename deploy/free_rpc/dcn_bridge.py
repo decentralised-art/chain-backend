@@ -1,11 +1,13 @@
 """Read-only loopback transports for the DCN Contracts mainnet index."""
 import http.client
 import json
+import math
 import re
 import secrets
 import threading
 import time
 from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Provider tokens are single path segments, never URLs supplied to a transport.
@@ -26,12 +28,72 @@ def key_for(provider, value):
     return key
 
 
+class Limited(OSError):
+    def __init__(self, seconds):
+        super().__init__("HTTP 429")
+        self.seconds = seconds
+
+
+def delay(value):
+    try:
+        if isinstance(value, str) and not value.strip().isdigit():
+            # HTTP Retry-After also accepts an absolute HTTP date.
+            seconds = math.ceil(parsedate_to_datetime(value).timestamp() - time.time())
+        else:
+            seconds = math.ceil(float(value))
+        return min(86400, max(60, seconds))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 60
+
+
+def category(error):
+    """Classify before discarding provider text. Only known codes can leave this bridge."""
+    code = error.get("code")
+    if type(code) is not int:
+        code = -32000
+    text = str(error.get("message", "")).lower()
+    if code in (400, 401, 402, 403, -32600, -32601, -32602, -32700, -32004):
+        return code
+    if any(term in text for term in ("monthly", "daily request count", "quota", "usage limit", "credit limit")):
+        return 402
+    if code in (429, -32077):
+        return 429
+    if any(term in text for term in ("too many results", "too many logs", "block range", "response size",
+                                     "range too large", "query returned more than", "specify an address")):
+        return -32097
+    if code == -32005 or any(term in text for term in ("rate limit", "request rate", "too many requests", "throttl")):
+        return 429
+    if code == -32098 or "timeout" in text or "timed out" in text:
+        return -32098
+    if code in (-32603, -32099):
+        return -32099
+    return -32000
+
+
+def backoff(error):
+    data = error.get("data")
+    return delay(data.get("backoff_seconds") if isinstance(data, dict) else None)
+
+
 def fetch(provider, key, payload):
     host, path = PROVIDERS[provider]
     conn = http.client.HTTPSConnection(host, timeout=12)
     try:
         conn.request("POST", path + key_for(provider, key), payload, {"Content-Type": "application/json"})
         response = conn.getresponse()
+        if response.status == 429:
+            wait = delay(response.getheader("Retry-After"))
+            try:
+                body = json.loads(response.read(4096))
+            except (ValueError, OSError, http.client.HTTPException):
+                # A truncated error body must not discard the known HTTP rate limit.
+                body = {}
+            error = body.get("error", body) if isinstance(body, dict) else {}
+            if isinstance(error, dict):
+                if category(error) == 402:
+                    raise OSError("HTTP 402")
+                wait = max(wait, backoff(error))
+            raise Limited(wait)
         if response.status != 200:
             raise OSError("HTTP " + str(response.status))
         data = response.read(MAX_REPLY + 1)
@@ -43,34 +105,58 @@ def fetch(provider, key, payload):
 
 
 class Upstream:
-    def __init__(self, provider, key, transport):
+    def __init__(self, provider, key, transport, logs=False):
         self.provider, self.key, self.transport = provider, key_for(provider, key), transport
         self.lock = threading.Lock()
         self.next_call = 0
+        self.resume_at = 0
+        self.logs = logs and provider == "CHAINNODES"
+
+    def pause(self, seconds):
+        with self.lock:
+            now = time.monotonic()
+            self.resume_at = max(self.resume_at, now + seconds)
+            raise Limited(math.ceil(self.resume_at - now)) from None
 
     def request(self, obj):
         method = obj["method"]
         if (obj.get("jsonrpc") != "2.0" or not isinstance(obj.get("params"), list)
-                or not (method in READS or (self.provider == "VALIDATION_CLOUD" and method in TRACES))):
+                or not (method in READS or (self.logs and method == "eth_getLogs") or
+                        (self.provider == "VALIDATION_CLOUD" and method in TRACES))):
             raise ValueError("RPC method denied")
         # Forward exactly one request. Re-encode so duplicate JSON fields and batches cannot bypass the list.
         payload = json.dumps({k: obj[k] for k in ("method", "id", "params", "jsonrpc")}).encode()
         with self.lock:
+            now = time.monotonic()
+            if self.resume_at > now:
+                raise Limited(math.ceil(self.resume_at - now))
             time.sleep(max(0, self.next_call - time.monotonic()))
             self.next_call = time.monotonic() + 0.065
-        reply = self.transport(self.provider, self.key, payload)
+        try:
+            reply = self.transport(self.provider, self.key, payload)
+        except OSError as exc:
+            if isinstance(exc, Limited) or str(exc) == "HTTP 429":
+                self.pause(delay(getattr(exc, "seconds", 60)))
+            if str(exc) in ("HTTP 400", "HTTP 401", "HTTP 402", "HTTP 403", "HTTP 422"):
+                code = 400 if str(exc) == "HTTP 422" else int(str(exc)[-3:])
+                return {"error": {"code": code, "message": "RPC error"}}
+            if str(exc) in ("HTTP 504", "HTTP 408"):
+                raise TimeoutError() from None
+            raise
         if reply.get("jsonrpc") != "2.0" or (reply.get("id") != obj["id"] and not (
                 reply.get("id") is None and "error" in reply and "result" not in reply)):
             raise ValueError("Bad RPC response")
         if "error" in reply:
-            code = reply["error"].get("code")
-            return {"error": {"code": code if type(code) is int else -32000, "message": "RPC error"}}
+            code = category(reply["error"])
+            if code == 429:
+                self.pause(backoff(reply["error"]))
+            return {"error": {"code": code, "message": "RPC error"}}
         return {"result": reply["result"]}
 
 
 @contextmanager
-def bridge(provider, key, transport=fetch):
-    upstream = Upstream(provider, key, transport)
+def bridge(provider, key, transport=fetch, *, logs=False):
+    upstream = Upstream(provider, key, transport, logs)
     route = "/" + secrets.token_hex(24)
 
     class Handler(BaseHTTPRequestHandler):
@@ -92,10 +178,18 @@ def bridge(provider, key, transport=fetch):
             except Exception as exc:
                 why = str(exc) if type(exc) is OSError and re.fullmatch(r"HTTP \d{3}", str(exc)) else type(exc).__name__
                 print(f"{provider} – błąd RPC ({why})", flush=True)
-                if isinstance(exc, TimeoutError):
-                    self.send_error(504)
-                    return
-                reply = {"error": {"code": -32099, "message": "RPC unavailable"}}
+                if isinstance(exc, Limited):
+                    code = 429
+                elif isinstance(exc, TimeoutError):
+                    code = -32098
+                elif type(exc) is OSError and str(exc) == "response limit":
+                    code = -32097
+                else:
+                    code = -32099
+                reply = {"error": {"code": code, "message": "RPC unavailable"}}
+                if isinstance(exc, Limited):
+                    # The local JSON-RPC client accepts an error data string.
+                    reply["error"]["data"] = str(exc.seconds)
             data = json.dumps(dict(reply, id=seq, jsonrpc="2.0"), separators=(",", ":")).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

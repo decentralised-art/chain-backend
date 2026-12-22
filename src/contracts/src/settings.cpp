@@ -70,7 +70,9 @@ void selectProject(Settings& opts, unsigned port, const fs::path& dir)
             auto key = grant.at("secret").get<std::string>();
             check(std::regex_match(key, std::regex("DCN_KEY_[A-Z0-9_]+")) && secrets.insert(key).second,
                   "Invalid secret reference");
-            if (name == c.project) opts.grants.push_back({{"key", env(key.c_str())}, {"scopes", grant.at("scopes")}});
+            if (name == c.project)
+                opts.grants.push_back({{"key", env(key.c_str())}, {"scopes", grant.at("scopes")},
+                                       {"client", grant.value("client", key)}});
         }
         if (name == c.project)
         {
@@ -144,7 +146,7 @@ Settings::Settings(uint64_t chain, unsigned port)
     auto dir = fs::absolute(env("DCN_CONTRACTS_DIR", "data"));
     dir = fs::weakly_canonical(dir.parent_path()) / dir.filename();
     if (!readOnly) makeRoot(dir);
-    const J scopes = {"read", "compile", "simulate", "follow", "prepare", "send", "confirm", "admin"};
+    const J scopes = {"read", "compile", "simulate", "follow", "prepare", "send", "confirm", "admin", "monitor"};
     if (inventory)
     {
         selectProject(*this, port, dir);
@@ -166,6 +168,13 @@ Settings::Settings(uint64_t chain, unsigned port)
     for (auto& group : grants)
     {
         const auto k = group.at("key").get<std::string>();
+        if (!group.contains("client"))
+        {
+            check(!std::getenv("DCN_RPC_ACCOUNTS") || grants.size() == 1, "Stable quota client identifier required");
+            group["client"] = "credential-" + std::to_string(keys.size());
+        }
+        check(std::regex_match(group.at("client").get<std::string>(), std::regex("[A-Za-z0-9._-]{1,128}")),
+              "Invalid quota client identifier");
         check(k.size() >= 24 && k.size() <= 256 &&
                   std::ranges::all_of(k, [](unsigned char ch) { return ch >= 33 && ch <= 126; }) &&
                   keys.insert(k).second && group.at("scopes").is_array(),
@@ -175,11 +184,37 @@ Settings::Settings(uint64_t chain, unsigned port)
     }
     onDemand = configInt("DCN_CONTRACTS_ON_DEMAND", 0, 0, 1);
     demandScopes = configInt("DCN_DEMAND_CACHE_SCOPES", 512, 1, 100000);
-    if (std::getenv("DCN_RPC_BUDGET"))
+    if (std::getenv("DCN_RPC_BUDGET") || std::getenv("DCN_RPC_ACCOUNTS"))
     {
-        const auto config = J::parse(env("DCN_RPC_BUDGET"), nullptr, false);
-        check(!readOnly && config.is_object(), "RPC budget requires writable storage and a JSON object");
-        rpcBudget = makeRpcBudget((dir / "rpc-budget.sqlite").string(), config);
+        J config = nullptr, accounts = nullptr;
+        if (std::getenv("DCN_RPC_BUDGET"))
+        {
+            check(!readOnly, "Project RPC budget requires writable storage");
+            config = J::parse(env("DCN_RPC_BUDGET"), nullptr, false);
+            check(config.is_object(), "Expected an RPC budget");
+        }
+        if (std::getenv("DCN_RPC_ACCOUNTS"))
+        {
+            accounts = J::parse(env("DCN_RPC_ACCOUNTS"), nullptr, false);
+            check(accounts.is_object() && !ref.empty(), "Expected an RPC account policy with independent reference");
+            const auto quotaFile = fs::path(accounts.value("path", ""));
+            const auto relative = fs::weakly_canonical(quotaFile).lexically_relative(inventory ? dir.parent_path() : dir);
+            check(quotaFile.is_absolute() && !relative.empty() && *relative.begin() == "..",
+                  "RPC account ledger must be outside the project data root");
+            if (accounts.contains("guard_path"))
+            {
+                const auto guardFile = fs::path(accounts.at("guard_path").get<std::string>());
+                const auto guardRelative =
+                    fs::weakly_canonical(guardFile).lexically_relative(inventory ? dir.parent_path() : dir);
+                check(guardFile.is_absolute() && !guardRelative.empty() && *guardRelative.begin() == "..",
+                      "RPC account guard must be outside the project data root");
+            }
+            check(J::parse(env("DCN_CONTRACTS_EVENT_FALLBACK_RPCS", "[]")) == J::array(),
+                  "Unmetered fallback RPC disabled");
+            // Client attribution follows the worker executing a metered operation.
+            c.parallelRpc = false;
+        }
+        rpcBudget = makeRpcBudget((dir / "rpc-budget.sqlite").string(), config, accounts, c.project);
     }
     if (onDemand)
     {
@@ -192,13 +227,13 @@ Settings::Settings(uint64_t chain, unsigned port)
     if (!ref.empty())
     {
         check(ref != rpc && ref + "/" != rpc && rpc + "/" != ref, "Distinct reference required");
-        control = makeProvider(ref, rpcBudget);
+        control = makeProvider(ref, rpcBudget, true);
         c.reference = control.call;
     }
     if (interval)
     {
         indexPrimary = makeProvider(rpc, rpcBudget);
-        if (c.reference) indexControl = makeProvider(ref, rpcBudget);
+        if (c.reference) indexControl = makeProvider(ref, rpcBudget, true);
     }
     if (!env("DCN_TRACE_PROFILE").empty()) profile = J::parse(env("DCN_TRACE_PROFILE"));
     check(!onDemand || profile.is_object(), "On-demand mode requires a pinned profile");
@@ -208,7 +243,11 @@ Settings::Settings(uint64_t chain, unsigned port)
     if (!onDemand) verifyChain(c);
     if (c.receiptsOnly)
     {
-        fields(profile, {"format", "genesis"});
+        fields(profile, {"format", "genesis", "probe_height"});
+        if (profile.contains("probe_height"))
+            check(profile.at("probe_height").is_number_integer() && profile.at("probe_height") >= 0 &&
+                      profile.at("probe_height") <= 9007199254740991ULL,
+                  "Invalid receipt probe height");
         check(c.genesisHash.size() == 66 && c.genesisHash.starts_with("0x") &&
                   c.genesisHash.find_first_not_of("0123456789abcdef", 2) == std::string::npos,
               "Invalid receipts genesis");

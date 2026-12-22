@@ -220,6 +220,124 @@ TEST_F(EventSync, ControlNodeMustAgreeWithTheIndexedRange)
     reject("provider_disagreement");
 }
 
+TEST_F(EventSync, ConfirmedPairIndexesOnlyThroughTheLowerObservedHead)
+{
+    for (int i = 0; i < 4; ++i) append(1);
+    c.confirmations = 2;
+    missingTag = true;
+    auto behind = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getBlockByNumber" && params[0] == "latest") return chain.at(3);
+        return respond(method, params);
+    };
+    c.reference = behind;
+    auto result = sync();
+    EXPECT_EQ(result.at("head"), 3);
+    EXPECT_EQ(result.at("tip"), 3);
+    EXPECT_EQ(result.at("finalized"), 1);
+    EXPECT_EQ(filters.back().at("toBlock"), "0x3");
+    EXPECT_EQ(records().size(), 3u);
+    std::swap(c.rpc, c.reference);
+    EXPECT_EQ(sync().at("indexed"), 0);
+    c.rpc = c.reference;
+    EXPECT_EQ(sync().at("indexed"), 1);
+    EXPECT_EQ(records().size(), 4u);
+}
+
+TEST_F(EventSync, HashConflictsInsidePermittedDriftAreNeverRetriedOnSpare)
+{
+    for (int i = 0; i < 4; ++i) append(1);
+    c.confirmations = 2;
+    int calls = 0;
+    Provider spare;
+    spare.call = [&](const std::string& method, const J& params)
+    {
+        ++calls;
+        return respond(method, params);
+    };
+    for (const std::string point : {"0x1", "0x3"})
+    {
+        c.reference = [&, point](const std::string& method, const J& params)
+        {
+            if (method == "eth_getBlockByNumber" && params[0] == "latest") return chain.at(3);
+            auto h = respond(method, params);
+            if (method == "eth_getBlockByNumber" && params[0] == point) h["hash"] = id(1234);
+            return h;
+        };
+        EventRpcPool pool(c, {spare}, std::chrono::minutes(1));
+        EXPECT_THROW(pool.sync(c, 8, 0), Error);
+        EXPECT_EQ(pool.snapshot().at("head_retries"), 0);
+        EXPECT_EQ(pool.snapshot().at("switches"), 0);
+        EXPECT_EQ(state().at("tip"), -1);
+        EXPECT_TRUE(records().empty());
+    }
+    EXPECT_EQ(calls, 0);
+}
+
+TEST_F(EventSync, FasterPrimaryCannotAdvanceFinalityPastTheCommonConfirmationDepth)
+{
+    for (int i = 0; i < 4; ++i) append(1);
+    c.confirmations = 2;
+    finalized = 4;
+    c.reference = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getBlockByNumber" && params[0] == "latest") return chain.at(3);
+        return respond(method, params);
+    };
+    const auto parent = chain.back().at("parentHash");
+    chain.back()["parentHash"] = id(1234);
+    reject("reorg");
+    chain.back()["parentHash"] = parent;
+    const auto committed = sync();
+    EXPECT_EQ(committed.at("tip"), 3);
+    EXPECT_EQ(committed.at("finalized"), 1);
+}
+
+TEST_F(EventSync, HeadSkewBeyondOneBlockRejectsTheEntireRead)
+{
+    for (int i = 0; i < 4; ++i) append(1);
+    c.confirmations = 2;
+    c.reference = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getBlockByNumber" && params[0] == "latest") return chain.at(2);
+        return respond(method, params);
+    };
+    reject("provider_disagreement");
+    EXPECT_TRUE(filters.empty());
+}
+
+TEST_F(EventSync, RateLimitNeverTriggersRangeSplitting)
+{
+    append(1);
+    append(1);
+    int calls = 0;
+    c.rpc = [&](const std::string& method, const J& params)
+    {
+        if (method == "eth_getLogs")
+        {
+            ++calls;
+            throw Error(429, "Rate limited", "rpc_rate_limited", -32005);
+        }
+        return respond(method, params);
+    };
+    reject("rpc_rate_limited");
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(EventSync, ControlTransactionOrderMustMatchEvenForAnEmptyBlockOfLogs)
+{
+    append();
+    chain.back()["transactions"].push_back(id(500));
+    c.reference = [&](const std::string& method, const J& params)
+    {
+        auto block = respond(method, params);
+        if (method == "eth_getBlockByNumber" && params[0] == "0x1")
+            std::swap(block["transactions"][0], block["transactions"][1]);
+        return block;
+    };
+    reject("provider_disagreement");
+}
+
 TEST_F(EventSync, RestartRejectsHolesInRetainedHistory)
 {
     append(1);
