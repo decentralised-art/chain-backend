@@ -66,8 +66,8 @@ jobs:
         run: |
           package="$RUNNER_TEMP/dcn-release"
           other="$RUNNER_TEMP/dcn-comparison"
-          python3 -B deploy/release/pack.py create --install install-agent --out "$package"
-          python3 -B deploy/release/pack.py create --install install-agent --out "$other"
+          python3 -B deploy/release/pack.py create --precompile-pt --install install-agent --out "$package"
+          python3 -B deploy/release/pack.py create --precompile-pt --install install-agent --out "$other"
           python3 -B deploy/release/pack.py compare "$package" "$other"
           cmp "$package/manifest.json" "$other/manifest.json"
           echo "DCN_RELEASE_ROOT=$package" >> "$GITHUB_ENV"

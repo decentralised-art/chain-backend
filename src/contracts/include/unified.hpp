@@ -15,6 +15,7 @@ struct Settings
     std::shared_ptr<RpcBudget> rpcBudget;
     bool onDemand = false;
     int demandScopes = 512;
+    int cacheReadLimit = 128, cacheQueueMs = 2000;
     Provider primary, control, indexPrimary, indexControl;
     J grants = J::array(), profile = nullptr;
     std::string mode, stopFile, dbPath, journalPath;

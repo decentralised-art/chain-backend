@@ -31,6 +31,8 @@ struct Input
     size_t credential = 0;
     std::string client, jobId;
     bool localGraph = false;
+    Clock::time_point cacheQueuedAt {};
+    bool cachedRead() const { return method == "GET" && (op == "demand" || localGraph); }
 };
 std::string decode(const std::string& str)
 {
@@ -146,7 +148,8 @@ class Service
     Stats stats;
     int remaining, units, operators = 60, liveness = 60;
     Clock::time_point window = Clock::now();
-    EventAdmission admission, demandAdmission, cachedAdmission;
+    EventAdmission admission, demandAdmission;
+    CachedReadAdmission cachedAdmission;
     std::mutex budget, writes, indexing, compileLock, readiness;
     DemandQueue demands;
     Connection initial, demandConnection;
@@ -280,6 +283,7 @@ class Service
         const int cost = monitor ? 0 : post && costs.contains(op) ? costs.at(op) : 1;
         const bool feed = settings.eventsEnabled && EventAdmission::isFeed(post, path);
         if (feed) check(req.getBody().empty(), "Event feed GET requests cannot contain a body");
+        if (input.cachedRead()) check(input.raw.empty(), "Cached GET requests cannot contain a body");
         {
             // HTTP handlers may run on different IO threads. Reserve capacity and
             // debit the shared window together, without holding a lock across IO.
@@ -307,9 +311,13 @@ class Service
             else
             {
                 const bool demandPost = post && op == "demand";
-                auto& gate = demandPost ? demandAdmission : (op == "demand" || input.localGraph) ? cachedAdmission : admission;
                 if (remaining <= 0 || units < cost) fail(429, "Project request budget exceeded", "busy");
-                if (!(ticket = gate.tryAcquire(feed)))
+                if (input.cachedRead())
+                {
+                    ticket = cachedAdmission.acquire();
+                    input.cacheQueuedAt = now;
+                }
+                else if (!(ticket = (demandPost ? demandAdmission : admission).tryAcquire(feed)))
                 {
                     if (demandPost) fail(429, "On-demand queue full", "demand_queue_full");
                     fail(429, "Project request capacity exceeded", "busy");
@@ -378,11 +386,14 @@ class Service
             if (op == "ready" && !probing.try_lock()) fail(429, "Readiness check in progress", "ready_busy");
             auto load = admission.snapshot();
             const auto cached = cachedAdmission.snapshot();
-            load.active += cached.active;
-            load.outstanding += cached.outstanding;
+            const int cachedOutstanding = cached.at("outstanding").get<int>();
+            load.active += std::min(cachedOutstanding, cacheThreads);
+            load.outstanding += cachedOutstanding;
             J result =
                 op == "metrics" ? stats.snapshot(settings, c, load.active) : stats.ready(settings, c, load.active);
             result["queue"]["demand"] = demands.snapshot();
+            result["queue"]["cache_reads"] = cached;
+            result["queue"]["cache_reads"]["workers"] = cacheThreads;
             if (events)
             {
                 result["queue"]["active"] = load.active;
@@ -532,10 +543,11 @@ class Service
             c = available.back();
             available.pop_back();
         }
-        const auto start = Clock::now();
+        const auto start = input.cachedRead() ? input.cacheQueuedAt : Clock::now();
         http::Response res;
         try
         {
+            if (input.cachedRead()) cachedAdmission.checkWait(Clock::now() - start);
             RpcBudget::Scope scope(input.client);
             if (!input.jobId.empty())
             {
@@ -632,6 +644,7 @@ public:
         , stats(settings)
         , remaining(settings.rpm)
         , units(settings.units)
+        , cachedAdmission(settings.cacheReadLimit, settings.cacheQueueMs)
         , initial(settings, true)
         , demandConnection(settings)
     {
@@ -675,7 +688,7 @@ public:
             co_return problem(e);
         }
         if (input.method == "POST" && input.op == "demand") co_return co_await demandPost(std::move(input));
-        auto& executor = input.op == "demand" || input.localGraph       ? cacheWorkers
+        auto& executor = input.cachedRead()                            ? cacheWorkers
                          : input.op == "metrics" || input.op == "ready" ? probeWorkers
                                                                          : workers;
         co_return co_await asio::co_spawn(executor, run(std::move(input)), asio::use_awaitable);

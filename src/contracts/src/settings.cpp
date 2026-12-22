@@ -135,6 +135,8 @@ Settings::Settings(uint64_t chain, unsigned port)
     check(interval == 0 || interval >= 200, "Invalid index interval");
     rpm = configInt("DCN_RPM", 300, 1);
     units = configInt("DCN_UNITS", 3000, 1);
+    cacheReadLimit = configInt("DCN_CACHE_READ_LIMIT", cacheReadLimit, 1, 1024);
+    cacheQueueMs = configInt("DCN_CACHE_QUEUE_MS", cacheQueueMs, 1, 30000);
     maxLag = configInt("DCN_MAX_LAG", 16);
     c.relay = env("DCN_RELAY", chain == 31337 ? "enabled" : "off") == "enabled";
     check(!readOnly || !c.relay, "Disable relay for recovery");

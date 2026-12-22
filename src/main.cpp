@@ -639,7 +639,18 @@ static int _runContracts(const dcn::config::Config & cfg)
     try
     {
         asio::io_context io_context;
-        dcn::server::Server server(io_context, {asio::ip::address_v4::loopback(), asio::ip::port_type(cfg.port)});
+        auto listener = cfg.port;
+        // A recovery reader shares the pinned project identity but never the writer's socket.
+        if(const auto * alternate = std::getenv("DCN_READER_PORT"))
+        {
+            const auto port = dcn::parse::parseUint64Decimal(alternate);
+            const auto * recovery = std::getenv("DCN_RECOVERY_READ_ONLY");
+            if(!recovery || std::string_view(recovery) != "1" || !port || *port < 1024 || *port > 65535 ||
+               *port == cfg.port)
+                return 1;
+            listener = static_cast<unsigned>(*port);
+        }
+        dcn::server::Server server(io_context, {asio::ip::address_v4::loopback(), asio::ip::port_type(listener)});
         if(!_mountContracts(server, cfg)) return 1;
         server.setIdleInterval(5000ms);
         server.setMaxBodySize(cfg.max_request_body_size);

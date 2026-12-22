@@ -120,6 +120,54 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "platform"):
                 pack.verify(self.out)
 
+    def test_precompiled_pt_is_optional_authenticated_and_reproducible(self):
+        self.prepare()
+        (self.prefix / pack.PT_BOOTSTRAP).write_text("untrusted cache")
+        pack.create(self.prefix, self.out)
+        self.assertFalse((self.out / pack.PT_BOOTSTRAP).exists())
+        self.assertIsNone(pack.pt_bootstrap_digest(self.out, pack.digest(self.manifest)))
+        run = pack.subprocess.run
+        compiled = []
+
+        def fake_solc(args, **opts):
+            if args[0] == "git":
+                return run(args, **opts)
+            self.assertEqual(args[0], opts["cwd"] / pack.compiler(LINUX))
+            self.assertTrue(opts["check"])
+            if args[1] == "--version":
+                return mock.Mock(stdout="Version: 0.8.30+commit.73712a01.Linux.g++")
+            source = args[-1]
+            compiled.append(source.stem)
+            self.assertEqual(args[args.index("--evm-version") + 1], "shanghai")
+            self.assertEqual(args[args.index("--optimize-runs") + 1], "200")
+            self.assertIn("--optimize", args)
+            self.assertIn("--via-ir", args)
+            dest = Path(args[args.index("-o") + 1]) / (source.stem + ".bin")
+            dest.write_text("6000")
+
+        package = self.root / "compiled"
+        with mock.patch.object(pack, "SOLC_LINUX_SHA256", pack.digest(self.prefix / pack.compiler(LINUX))), \
+                mock.patch.object(pack.subprocess, "run", fake_solc):
+            a = pack.create(self.prefix, package, precompile=True)
+            b = pack.create(self.prefix, self.root / "repeat", precompile=True)
+        self.assertEqual(a, b)
+        self.assertEqual(compiled, ["PTContractProxy", "RegistryBase", "Runner"] * 2)
+        bootstrap = package / pack.PT_BOOTSTRAP
+        digest = pack.digest(package / "manifest.json")
+        self.assertEqual(pack.pt_bootstrap_digest(package, digest), pack.digest(bootstrap))
+        self.assertEqual(json.loads(bootstrap.read_bytes())["creation"], dict.fromkeys(pack.PT_ENTRYPOINTS, "6000"))
+        with self.assertRaisesRegex(ValueError, "Manifest digest mismatch"):
+            pack.pt_bootstrap_digest(package, "0" * 64)
+        bootstrap.write_bytes(bootstrap.read_bytes().replace(b"6000", b"6001"))
+        with self.assertRaisesRegex(ValueError, "differ"):
+            pack.verify(package, digest)
+
+    def test_refuse_unpinned_pt_compiler_before_invocation(self):
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "Unrecognized PT compiler"):
+            pack.create(self.prefix, self.out, precompile=True)
+        self.assertFalse(self.out.exists())
+
     def test_input_must_match_source_revision_and_architecture(self):
         self.prepare()
         for name, bad, error in [

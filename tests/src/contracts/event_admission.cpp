@@ -10,6 +10,101 @@ namespace dcn::contracts
 {
 namespace
 {
+TEST(CachedReadAdmission, CacheSaturationKeepsOrdinaryAndMonitorTicketsIndependent)
+{
+    CachedReadAdmission cache(128, 2000);
+    EventAdmission general;
+    std::vector<EventAdmission::Ticket> pending;
+    for (int i = 0; i < 128; ++i)
+        ASSERT_TRUE(pending.emplace_back(cache.acquire()));
+    try
+    {
+        auto slot = cache.acquire();
+        FAIL() << "Read admitted beyond capacity";
+    }
+    catch (const Error& e)
+    {
+        EXPECT_EQ(e.status, 429);
+        EXPECT_EQ(e.code, "cache_queue_full");
+        EXPECT_EQ(e.retryAfterSeconds, 1);
+    }
+    ASSERT_TRUE(general.tryAcquire(false));
+    ASSERT_TRUE(general.tryAcquire(false, true));
+    ASSERT_TRUE(general.tryAcquire(true));
+    pending.pop_back();
+    ASSERT_TRUE(cache.acquire());
+    pending.clear();
+    auto stats = cache.snapshot();
+    EXPECT_EQ(stats.at("limit"), 128);
+    EXPECT_EQ(stats.at("peak"), 128);
+    EXPECT_EQ(stats.at("rejected"), 1);
+    EXPECT_EQ(stats.at("expired"), 0);
+    EXPECT_EQ(stats.at("outstanding"), 0);
+}
+
+TEST(CachedReadAdmission, DeadlineReleasesCapacityWithoutRunningWork)
+{
+    using namespace std::chrono_literals;
+    CachedReadAdmission cache(1, 120);
+    bool ran = false;
+    try
+    {
+        auto ticket = cache.acquire();
+        cache.checkWait(120ms);
+        ran = true;
+    }
+    catch (const Error& e)
+    {
+        EXPECT_EQ(e.status, 429);
+        EXPECT_EQ(e.code, "cache_queue_expired");
+        EXPECT_EQ(e.retryAfterSeconds, 1);
+    }
+    ASSERT_FALSE(ran);
+    auto next = cache.acquire();
+    EXPECT_NO_THROW(cache.checkWait(119ms));
+    auto stats = cache.snapshot();
+    EXPECT_EQ(stats.at("limit"), 1);
+    EXPECT_EQ(stats.at("max_wait_ms"), 120);
+    EXPECT_EQ(stats.at("outstanding"), 1);
+    EXPECT_EQ(stats.at("expired"), 1);
+    EXPECT_EQ(stats.at("rejected"), 0);
+}
+
+TEST(CachedReadAdmission, ConcurrentBurstRespectsConfiguredLimitUntilIoReleasesTickets)
+{
+    std::array<std::array<EventAdmission::Ticket, 32>, 8> groups;
+    {
+        CachedReadAdmission cache(100, 500);
+        std::atomic_int wrongError {0};
+        std::vector<std::jthread> submitters;
+        for (auto& group : groups)
+            submitters.emplace_back([&cache, &group, &wrongError]
+            {
+                for (auto& ticket : group)
+                {
+                    try
+                    {
+                        ticket = cache.acquire();
+                    }
+                    catch (const Error& e)
+                    {
+                        if (e.code != "cache_queue_full") ++wrongError;
+                    }
+                }
+            });
+        submitters.clear();
+        EXPECT_EQ(wrongError.load(), 0);
+        EXPECT_EQ(cache.outstanding(), 100);
+        EXPECT_EQ(cache.snapshot().at("peak"), 100);
+        EXPECT_EQ(cache.snapshot().at("rejected"), 156);
+    }
+    int tickets = 0;
+    for (auto& group : groups)
+        for (auto& ticket : group)
+            if (ticket) ++tickets;
+    EXPECT_EQ(tickets, 100);
+}
+
 TEST(EventAdmission, OnlyFeedGetRoutesUseTheBacklog)
 {
     EXPECT_TRUE(EventAdmission::isFeed(false, "/events"));

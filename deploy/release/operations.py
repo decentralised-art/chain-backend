@@ -544,6 +544,12 @@ class Manager:
         require(isinstance(args, list) and all(isinstance(s, str) for s in args),
                 'DCN_SERVER_ARGS must be a JSON array of strings')
         env = dict(os.environ, DCN_SERVICE_MODE=self.profile)
+        env.pop('DCN_READER_PORT', None)
+        env.pop('DCN_PT_BOOTSTRAP_SHA256', None)
+        if self.profile == 'pt':
+            digest = pack.pt_bootstrap_digest(package, a['current'])
+            if digest:
+                env['DCN_PT_BOOTSTRAP_SHA256'] = digest
         if self.profile == 'contracts':
             env.setdefault('DCN_RELAY', 'off')
             env.update(DCN_CONTRACTS_DIR=str(primary), DCN_JOURNAL_DIR=str(self.state / 'journal'))

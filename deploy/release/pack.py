@@ -16,6 +16,9 @@ REPO = Path(__file__).resolve().parents[2]
 SUBMODULES = ("submodule/pt", "submodule/api-spec")
 SERVER = "bin/DecentralisedArtServer"
 STAMP = "bin/dcn-source.json"
+PT_BOOTSTRAP = "pt/bootstrap.json"
+PT_ENTRYPOINTS = ("proxy/PTContractProxy", "registry/RegistryBase", "runner/Runner")
+SOLC_LINUX_SHA256 = "f3e987dc6ecebd4bd350c48edcbc320b46cf9e3109bd3fc3d88f1acaf4c428f7"
 OZ = "pt/node_modules/@openzeppelin/contracts"
 RESOURCES = {
     "resources/html/simple_form.html", "resources/styles/simple_form.css",
@@ -128,9 +131,49 @@ def compiler(target):
     return "bin/solc-static-linux" if target == "linux-x86_64" else "bin/solc-macos"
 
 
+def precompile_pt(stage, target):
+    """Create only the three initial creation bytecodes using the packaged, pinned solc."""
+    require(target == "linux-x86_64", "Precompiled PT requires Linux x86_64")
+    solc = stage / compiler(target)
+    require(digest(solc) == SOLC_LINUX_SHA256, "Unrecognized PT compiler")
+    contracts, modules = stage / "pt/contracts", stage / "pt/node_modules"
+    opts = dict(cwd=stage, env={"LC_ALL": "C"}, stdin=subprocess.DEVNULL, check=True, timeout=120)
+    version = subprocess.run([solc, "--version"], stdout=subprocess.PIPE, text=True, **opts).stdout
+    match = re.search(r"\b(0\.8\.30\+commit\.[a-fA-F0-9]+)\b", version)
+    require(match, "Unknown PT compiler version")
+    code = {}
+    for name in PT_ENTRYPOINTS:
+        with tempfile.TemporaryDirectory(dir=stage.parent) as tmp:
+            subprocess.run([solc, "--evm-version", "shanghai", "--overwrite", "-o", tmp,
+                            "--bin", "--bin-runtime", "--abi", "--metadata", "--via-ir",
+                            "--optimize", "--optimize-runs", "200", "--base-path", contracts,
+                            "--include-path", modules, contracts / (name + ".sol")],
+                           stdout=subprocess.DEVNULL, **opts)
+            output = Path(tmp) / (Path(name).name + ".bin")
+            regular(output)
+            data = output.read_text(encoding="ascii")
+            require(len(data) <= 98304 and len(data) % 2 == 0 and re.fullmatch("[0-9a-f]+", data),
+                    f"Invalid creation bytecode: {name}")
+            code[name] = data
+    document = dict(schema=1, solc=match[1], evm="shanghai", via_ir=True, optimizer=True,
+                    optimizer_runs=200, creation=code)
+    path = stage / PT_BOOTSTRAP
+    path.write_bytes(canonical(document))
+    path.chmod(0o644)
+
+
+def pt_bootstrap_digest(package, expected_sha256):
+    """Pass the expected digest from an already verified release to the managed PT process."""
+    raw = (package / "manifest.json").read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == expected_sha256, "Manifest digest mismatch")
+    return next((entry["sha256"] for entry in json.loads(raw)["files"] if entry["path"] == PT_BOOTSTRAP), None)
+
+
 def expected_mode(name, target):
     if name in {SERVER, compiler(target)}:
         return 0o755
+    if target == "linux-x86_64" and name == PT_BOOTSTRAP:
+        return 0o644
     if name == "bin/build_timestamp" or name in (LINUX_LIBS if target == "linux-x86_64" else MAC_LIBS):
         return 0o644
     if name.startswith("resources/") and name.endswith((".html", ".js", ".css", ".svg", ".ico")):
@@ -241,7 +284,7 @@ def inputs(root, repo, target):
             yield path.relative_to(root).as_posix(), path
 
 
-def create(install, out, repo=REPO):
+def create(install, out, repo=REPO, *, precompile=False):
     source, output, checkout = Path(install).resolve(strict=True), Path(out).absolute(), Path(repo).resolve()
     target = host()
     metadata = pins(checkout, clean=target == "linux-x86_64")
@@ -266,6 +309,8 @@ def create(install, out, repo=REPO):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, dst)
             dst.chmod(mode)
+        if precompile:
+            precompile_pt(stage, target)
         stage.chmod(0o755)
         for path, is_dir in plain_tree(stage):
             if is_dir:
@@ -295,6 +340,7 @@ def main():
     build.add_argument("--repo", type=Path, default=REPO)
     build.add_argument("--install", type=Path, required=True)
     build.add_argument("--out", type=Path, required=True)
+    build.add_argument("--precompile-pt", action="store_true", help="Package verified Linux PT bootstrap bytecode")
     check = action.add_parser("verify")
     check.add_argument("path", type=Path)
     check.add_argument("--sha256")
@@ -312,7 +358,7 @@ def main():
         print(raw.decode().strip())
         return
     if args.action == "create":
-        create(args.install, args.out, args.repo)
+        create(args.install, args.out, args.repo, precompile=args.precompile_pt)
         path = args.out
     elif args.action == "compare":
         require(verify(args.first) == verify(args.second), "Release packages differ")
