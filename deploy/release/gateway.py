@@ -57,7 +57,7 @@ def configuration(profile, ports):
     nbthread 1
     stats socket unix@admin.sock level admin mode 600
     lua-load handoff.lua
-    tune.lua.session-timeout 35s
+    tune.lua.session-timeout 165s
 
 defaults
     mode http

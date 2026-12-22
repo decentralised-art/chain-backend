@@ -27,7 +27,10 @@ class Unit:
                             'X-DCN-Contracts-Key': os.environ['DCN_PROBE_KEY']}
 
     def control(self, action):
-        subprocess.run(['systemctl', '--user', action, self.unit], check=True, timeout=150)
+        # After stop, systemd may have collected the inactive unit. In that case
+        # reset-failed returns nonzero and the start counter is already gone.
+        # Always attempt the verified fallback. Its start and probes remain mandatory.
+        subprocess.run(['systemctl', '--user', action, self.unit], check=action != 'reset-failed', timeout=150)
 
     def start(self):
         self.control('start')

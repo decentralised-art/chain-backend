@@ -244,6 +244,16 @@ class GatewayTest(unittest.TestCase):
         self.system.assert_not_called()
         self.assertFalse((manager.state / 'maintenance.json').exists())
 
+    def test_unloaded_unit_cannot_block_recovery_start(self):
+        self.system.side_effect = None
+        self.system.return_value.returncode = 1
+        self.unit.control('reset-failed')
+        self.system.assert_called_with(['systemctl', '--user', 'reset-failed', 'dcn@contracts.service'],
+                                       check=False, timeout=150)
+        self.unit.control('start')
+        self.system.assert_called_with(['systemctl', '--user', 'start', 'dcn@contracts.service'],
+                                       check=True, timeout=150)
+
     def test_failed_process_aborts_readiness_early(self):
         self.http.return_value.request.side_effect = OSError()
         self.unit.control = Mock(side_effect=RuntimeError('process exited'))
