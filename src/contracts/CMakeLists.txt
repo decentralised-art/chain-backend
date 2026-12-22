@@ -16,5 +16,8 @@ add_module(NAME "Contracts"
         "${PROJECT_PREFIX}::EVM"
         "${PROJECT_PREFIX}::File"
         asio spdlog::spdlog secp256k1 evmc evmone nlohmann_json sqlite3
-        absl::flat_hash_map OpenSSL::Crypto pt_proto_gen
+        absl::flat_hash_map pt_proto_gen
 )
+
+# team_ledger.hpp also exposes the SHA-256 header to consumers.
+target_link_libraries(Contracts PUBLIC OpenSSL::Crypto)

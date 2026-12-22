@@ -52,7 +52,7 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static libs only")
 # OpenSSL
 # ---------------------------------------------------------
 message(STATUS "Fetching dependency `OpenSSL` ...")
-find_package(OpenSSL)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto SSL)
 
 # ---------------------------------------------------------
 # spdlog
