@@ -4,6 +4,8 @@
 #include "publication.hpp"
 #include "tx_internal.hpp"
 
+#include <algorithm>
+
 namespace dcn::contracts
 {
 namespace
@@ -83,7 +85,7 @@ string tx::verifySigned(const J& expected, const string& raw)
     data = data.subspan(start);
     for (const auto& field : fields)
     {
-        if (!std::ranges::starts_with(data, field))
+        if (data.size() < field.size() || !std::ranges::equal(data.first(field.size()), field))
             fail(409, "Transaction fields differ from the prepared intent", "transaction_mismatch");
         data = data.subspan(field.size());
     }
