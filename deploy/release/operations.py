@@ -135,8 +135,8 @@ def clone(source, target):
     """The service lock excludes writers. Fold committed WAL pages into each snapshot."""
     private(target)
     files = inventory(source)
-    # SQLite lease files carry no records and can retain an empty rollback
-    # journal after SIGKILL. A new process must acquire its own leases.
+    # SQLite writer leases and per-installation RPC hold identities are local
+    # to this writer. Copies must acquire new leases and cannot reclaim its holds.
     files = [name for name in files if not re.search(r'\.writer\.sqlite(?:-journal|-wal|-shm)?$', name)]
     databases = {name for name in files if database(source / name)}
     for name in files:
@@ -186,6 +186,16 @@ def lineage(primary, journal):
         with reader(mirror) as db:
             safe = db.execute('SELECT uuid,seq FROM safe_state WHERE project=? AND chain=?', (project, chain)).fetchone()
             require(safe and safe[0] == row[0] and safe[1] >= row[1], 'Stale or unrelated independent journal')
+            app = db.execute('PRAGMA application_id').fetchone()[0]
+            require(app in (0, 1145261642), 'Unrecognized recovery journal')
+        jobs = Path(str(mirror) + '.jobs.sqlite')
+        if app or jobs.exists():
+            with reader(jobs) as db:
+                require(db.execute('PRAGMA application_id').fetchone() == (1145261642,) and
+                        db.execute('PRAGMA user_version').fetchone() == (1,) and
+                        db.execute('SELECT project,chain,lineage FROM binding').fetchall() == [(project,chain,row[0])],
+                        'Missing or unrelated job ledger')
+                require(not db.execute('PRAGMA foreign_key_check').fetchone(), 'Invalid demand receipt')
         result[path.relative_to(primary).as_posix()] = list(safe)
     return result
 

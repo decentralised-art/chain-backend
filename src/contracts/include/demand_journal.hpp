@@ -102,7 +102,7 @@ public:
         native::privateSQLiteFile(filename, fresh);
         store = openDB(filename);
         db = store.get();
-        sql(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+        sql(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
         if (fresh || (!bound && row(db, "SELECT 1 FROM sqlite_schema LIMIT 1").is_null() &&
                       row(db, "PRAGMA application_id").at("application_id") == 0))
         {
@@ -138,9 +138,14 @@ public:
         }
         check(row(db, "PRAGMA application_id").at("application_id") == 1145261642 &&
                   row(db, "PRAGMA user_version").at("user_version") == 1 &&
+                  row(db, "SELECT count(*) n FROM binding").at("n") == 1 &&
                   !row(db, "SELECT 1 FROM binding WHERE project=? AND chain=? AND lineage=?", {project, chain, lineage})
                        .is_null(),
               "Wrong job journal identity or version",
+              503);
+        check(row(db, "PRAGMA quick_check(1)").at("quick_check") == "ok" &&
+                  row(db, "PRAGMA foreign_key_check").is_null(),
+              "Damaged job ledger",
               503);
         for (const auto& grant : grants)
         {

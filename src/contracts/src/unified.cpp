@@ -464,6 +464,8 @@ class Service
             fields(body, {});
             std::unique_lock probing(readiness, std::defer_lock);
             if (op == "ready" && !probing.try_lock()) fail(429, "Readiness check in progress", "ready_busy");
+            if (op == "ready" && !ledgerHealthy)
+                fail(503, "Restart required for job recovery", "job_store_unavailable");
             auto load = admission.snapshot();
             const auto cached = cachedAdmission.snapshot();
             const int cachedOutstanding = cached.at("outstanding").get<int>();
@@ -475,8 +477,6 @@ class Service
             result["queue"]["demand"]["handoff_enabled"] = handoff.has_value();
             result["queue"]["demand"]["durable"] = journal.has_value();
             result["queue"]["demand"]["store_healthy"] = ledgerHealthy.load();
-            if (op == "ready" && !ledgerHealthy)
-                fail(503, "Restart required for job recovery", "job_store_unavailable");
             result["queue"]["cache_reads"] = cached;
             result["queue"]["cache_reads"]["workers"] = cacheThreads;
             if (events)

@@ -316,6 +316,35 @@ TEST(DemandQueue, CancelledRunningRequestDoesNotCaptureNewSubmission)
     EXPECT_NE(first.job->id, second.job->id);
 }
 
+TEST_F(DemandJournalTest, LostResultKeepsKeyUntilExpiryAndThenDropsReceipts)
+{
+    DemandEnvelope e(context, payload);
+    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants);
+    ledger.create(0, e, "request", "job");
+    ASSERT_TRUE(ledger.start("job"));
+    ledger.finish("job", "{}", nullptr);
+    auto inspect = openDB(dbfile);
+    sql(inspect.get(), "UPDATE jobs SET bytes=0,result=NULL");
+    EXPECT_FALSE(ledger.history(0, {{"job_id", "job"}}).at("result_retained").get<bool>());
+    EXPECT_EQ(ledger.replay(0, e, "replay").at("state"), "succeeded");
+    sql(inspect.get(), "UPDATE jobs SET finished_at=unixepoch()-86400");
+    EXPECT_TRUE(ledger.poll(0, "job").is_null());
+    EXPECT_TRUE(ledger.replay(0, e, "again").is_null());
+    EXPECT_EQ(row(inspect.get(), "SELECT count(*) n FROM receipts").at("n"), 0);
+    ledger.create(0, e, "again", "fresh");
+    EXPECT_EQ(ledger.history(0, {{"request_id", "again"}}).at("job_id"), "fresh");
+}
+
+TEST_F(DemandJournalTest, RestoreHoldDoesNotResumePendingWork)
+{
+    DemandEnvelope e(context, payload);
+    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants);
+    ledger.create(0, e, "request", "job");
+    EXPECT_TRUE(ledger.recover(false).empty());
+    EXPECT_TRUE(ledger.recover(true).empty());
+    EXPECT_EQ(ledger.replay(0, e, "repeat").at("code"), "job_interrupted");
+}
+
 TEST_F(DemandJournalTest, RequestIdentityAndBudgetAreBoundToKey)
 {
     DemandJournal ledger(dbfile, "one", 31337, "lineage", grants);

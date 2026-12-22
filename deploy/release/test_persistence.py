@@ -141,7 +141,9 @@ class RestoreProcess(unittest.TestCase):
         initial = self.m.switch(self.updated)['backup']
         with self.run_server() as p:
             self.assertEqual(self.get(self.cached)['items'][0]['evidence_id'], expected)
-            self.get('demand', dict(query(HEIGHT), refresh=True))
+            repeat = dict(query(HEIGHT), refresh=True, idempotency_key="after-snapshot")
+            durable = self.get('demand', repeat)
+            submitted = self.get('jobs?limit=1')['items'][0]['request_id']
             p.kill()
             p.wait()
         live = attestation(self.m.state)
@@ -157,6 +159,10 @@ class RestoreProcess(unittest.TestCase):
         before = len(self.fixture.methods)
         with self.run_server():
             self.assertEqual(self.get(self.cached)['items'][0]['evidence_id'], expected)
+            # The primary snapshot predates this submission. Restoring it cannot
+            # roll back accepted keys, last results, or provider accounting.
+            self.assertEqual(self.get('demand', repeat), durable)
+            self.assertEqual(self.get('jobs?request_id='+submitted)['state'], 'succeeded')
         state = 'select uuid,hold,seq from evm_lineage'
         token, hold, seq = self.row('contracts.sqlite', state)
         self.assertTrue(hold)
@@ -211,6 +217,18 @@ class RestoreProcess(unittest.TestCase):
             self.m.restore(key)
         assignment.write_bytes(data)
         journal = self.m.state/'journal/.dcn-local-free-1.sqlite'
+        ledger = Path(str(journal)+'.jobs.sqlite')
+        ledger.rename(ledger.with_suffix('.held'))
+        for operation in (self.m.backup, lambda: self.m.restore(key)):
+            with self.assertRaises(ValueError):
+                operation()
+        ledger.with_suffix('.held').rename(ledger)
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute("UPDATE binding SET chain=2")
+        with self.assertRaisesRegex(ValueError, 'unrelated job ledger'):
+            self.m.restore(key)
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute("UPDATE binding SET chain=1")
         journal.rename(journal.with_suffix('.retained'))
         with self.assertRaises(ValueError):
             self.m.restore(key)
