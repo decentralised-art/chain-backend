@@ -166,10 +166,16 @@ add_custom_target(check_protoc_version
 # json
 # ---------------------------------------------------------
 message(STATUS "Fetching dependency `json` ...")
+# MSVC diagnoses unreachable code inside byte_swap even for SYSTEM headers.
+# Use the upstream 3.12.0 fix (nlohmann/json#4749) without relaxing /WX.
+set(DCN_JSON_REVISION "v3.12.0")
+if(MSVC)
+    set(DCN_JSON_REVISION "c67d538274502163b55e8fb54b5c27c17764722d")
+endif()
 FetchContent_Declare(
     json
     GIT_REPOSITORY  "https://github.com/nlohmann/json.git"
-    GIT_TAG         "v3.12.0"
+    GIT_TAG         "${DCN_JSON_REVISION}"
     SYSTEM
     OVERRIDE_FIND_PACKAGE
 )
