@@ -34,6 +34,9 @@ struct Count
 };
 class Network
 {
+    // A caller whose local authorization failed cannot decide another job's
+    // outcome. Only an actual provider attempt may be shared with waiters.
+    struct NotDispatched {};
     asio::io_context io;
     asio::executor_work_guard<asio::io_context::executor_type> guard = asio::make_work_guard(io);
     std::map<int, std::shared_ptr<rpc::JsonRpcClient>> clients;
@@ -131,6 +134,27 @@ public:
     }
     J invoke(const std::string& method, const J& params)
     {
+        for (;;)
+        {
+            RpcBudget::checkpoint();
+            try
+            {
+                auto result = invokeOnce(method, params);
+                // The shared future must already reflect the provider's result.
+                // Cancellation here affects only the job that initiated the call.
+                RpcBudget::checkpoint();
+                return result;
+            }
+            catch (const NotDispatched&)
+            {
+                // Re-elect an owner under the lock and check its own limits.
+            }
+        }
+    }
+
+private:
+    J invokeOnce(const std::string& method, const J& params)
+    {
         // Share only overlapping reads. An explicit recheck after a completed
         // read must always reach the provider, even within the same request.
         const bool shared = method == "trace_block" || method == "trace_filter" || method == "eth_chainId" ||
@@ -166,7 +190,13 @@ public:
                 }
             }
         }
-        if (wait.valid()) return wait.get();
+        if (wait.valid())
+        {
+            while (wait.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout)
+                RpcBudget::checkpoint();
+            RpcBudget::checkpoint();
+            return wait.get();
+        }
         const auto start = Clock::now();
         bool dispatched = false;
         auto finish = [&](const std::string& error)
@@ -251,13 +281,15 @@ public:
         catch (const Error& e)
         {
             finish(e.code);
-            if (shared) producer.set_exception(std::current_exception());
+            if (shared)
+                producer.set_exception(dispatched ? std::current_exception() : std::make_exception_ptr(NotDispatched{}));
             throw;
         }
         catch (...)
         {
             finish("transport_error");
-            if (shared) producer.set_exception(std::current_exception());
+            if (shared)
+                producer.set_exception(dispatched ? std::current_exception() : std::make_exception_ptr(NotDispatched{}));
             throw;
         }
     }

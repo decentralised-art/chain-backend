@@ -2,6 +2,7 @@
 
 #include "demand.hpp"
 #include "demand_handoff.hpp"
+#include "demand_journal.hpp"
 #include "http_headers.hpp"
 
 #include <array>
@@ -17,7 +18,7 @@ class DemandHandoffTest : public testing::Test
 {
 protected:
     const std::filesystem::path home = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
-                                      ("dcn-demand-" + base64url(crypto::randomBytes(18)));
+                                       ("dcn-demand-" + base64url(crypto::randomBytes(18)));
     const std::filesystem::path path = home / "demand-handoff.json";
     const std::string secret = base64url(crypto::randomBytes(24));
     J grants = J::array({{{"key", secret}, {"client", "one"}, {"scopes", J::array({"follow"})}}});
@@ -274,6 +275,146 @@ TEST(DemandQueue, SlowAutomaticWaiterCanPublishAnExistingSynchronousJobOnlyWhile
     EXPECT_FALSE(queue.detachIfSlow(done, 21s));
     EXPECT_THROW(queue.find(0, done->id), Error);
     EXPECT_EQ(done->result.get(), "done");
+}
+
+class DemandJournalTest : public DemandHandoffTest
+{
+protected:
+    const std::string dbfile = (home / "jobs.sqlite").string();
+    Context context;
+    J payload = {
+        {"chain_id", 31337}, {"height", 123}, {"idempotency_key", "A"}, {"max_rpc_calls", 2}, {"max_rpc_cu", 12}};
+};
+
+TEST_F(DemandJournalTest, RequireBoundLedgerAndCanonicalizeScopes)
+{
+    EXPECT_THROW(DemandJournal(dbfile, "one", 31337, "lineage", grants, true), Error);
+    grants[0]["scopes"] = J::array({"read", "follow"});
+    DemandEnvelope e(context, payload);
+    {
+        DemandJournal l(dbfile, "one", 31337, "lineage", grants);
+        l.create(0, e, "r1", "same");
+    }
+    grants[0]["scopes"] = J::array({"follow", "read"});
+    {
+        DemandJournal l(dbfile, "one", 31337, "lineage", grants, true);
+        EXPECT_EQ(l.replay(0, e, "r2").at("job_id"), "same");
+    }
+    grants[0]["scopes"] = J::array({"follow"});
+    DemandJournal l(dbfile, "one", 31337, "lineage", grants, true);
+    EXPECT_TRUE(l.recover(true).empty());
+    EXPECT_TRUE(l.poll(0, "same").is_null());
+}
+
+TEST(DemandQueue, CancelledRunningRequestDoesNotCaptureNewSubmission)
+{
+    DemandQueue q;
+    auto first = q.admit(0, "c", "same", true);
+    q.markCancelled(0, first.job->id);
+    auto second = q.admit(0, "c", "same", true);
+    EXPECT_TRUE(second.launch);
+    EXPECT_NE(first.job->id, second.job->id);
+}
+
+TEST_F(DemandJournalTest, RequestIdentityAndBudgetAreBoundToKey)
+{
+    DemandJournal ledger(dbfile, "one", 31337, "lineage", grants);
+    DemandEnvelope e(context, payload);
+    EXPECT_FALSE(e.query.contains("idempotency_key"));
+    EXPECT_TRUE(ledger.replay(0, e, "new").is_null());
+    ledger.create(0, e, "r0", "job1");
+    EXPECT_EQ(ledger.replay(0, e, "r1").at("job_id"), "job1");
+    auto changed = payload;
+    changed["max_rpc_cu"] = 13;
+    EXPECT_THROW(ledger.replay(0, DemandEnvelope(context, changed), "r2"), Error);
+    changed = payload;
+    changed["height"] = 124;
+    EXPECT_THROW(ledger.replay(0, DemandEnvelope(context, changed), "r3"), Error);
+    EXPECT_TRUE(ledger.start("job1"));
+    ledger.debit("job1", false, 10);
+    EXPECT_THROW(ledger.debit("job1", false, 3), Error);
+    ledger.debit("job1", true, 2);
+    EXPECT_THROW(ledger.debit("job1", true, 0), Error);
+    ledger.finish("job1", "{}", nullptr);
+    auto info = ledger.history(0, {{"request_id", "r1"}});
+    EXPECT_EQ(info.at("requests").size(), 2);
+    EXPECT_EQ(info.at("rpc_cu"), 12);
+    EXPECT_EQ(info.at("rpc_calls"), 2);
+    EXPECT_EQ(info.at("reference_calls"), 1);
+    EXPECT_EQ(ledger.cancel(0, "job1", "r4").at("state"), "succeeded");
+    EXPECT_EQ(ledger.replay(0, e, "r5").at("result"), "{}");
+}
+TEST_F(DemandJournalTest, ResumeOnlyUndispatchedAndNeverRerunUncertainAttempts)
+{
+    DemandEnvelope e(context, payload);
+    {
+        DemandJournal l(dbfile, "one", 31337, "lineage", grants);
+        l.create(0, e, "r1", "attempted");
+        ASSERT_TRUE(l.start("attempted"));
+        l.debit("attempted", false, 1);
+        e.key = "B";
+        l.create(0, e, "r2", "pending");
+        e.key = "C";
+        l.create(0, e, "r3", "running");
+        l.start("running");
+        e.key = "D";
+        l.create(0, e, "r4", "cancel");
+        EXPECT_EQ(l.cancel(0, "cancel", "r5").at("state"), "cancelled");
+        EXPECT_FALSE(l.start("cancel"));
+    }
+    EXPECT_THROW(DemandJournal(dbfile, "one", 31337, "other", grants), Error);
+    DemandJournal l(dbfile, "one", 31337, "lineage", grants);
+    const auto pending = l.recover(true);
+    ASSERT_EQ(pending.size(), 2);
+    EXPECT_EQ(pending.at(0).at("job_id"), "pending");
+    EXPECT_EQ(pending.at(1).at("job_id"), "running");
+    EXPECT_EQ(l.poll(0, "attempted").at("state"), "interrupted");
+    EXPECT_EQ(l.replay(0, e, "r6").at("state"), "cancelled");
+    EXPECT_EQ(l.history(0, {{"limit", "2"}}).at("next_before"), 3);
+    EXPECT_EQ(l.history(0, {{"before", "3"}}).at("items").size(), 2);
+    EXPECT_THROW(l.history(0, {{"limit", "0"}}), Error);
+}
+TEST_F(DemandJournalTest, CancelledAttemptCannotCommitOrSpendMore)
+{
+    DemandJournal l(dbfile, "one", 31337, "lineage", grants);
+    DemandEnvelope e(context, payload);
+    l.create(0, e, "r1", "job");
+    l.start("job");
+    l.debit("job", false, 5);
+    EXPECT_EQ(l.cancel(0, "job", "r2").at("rpc_calls"), 1);
+    EXPECT_THROW(l.debit("job", false, 1), Error);
+    EXPECT_THROW(l.checkpoint("job"), Error);
+    EXPECT_THROW(l.finish("job", "{}", nullptr), Error);
+    EXPECT_EQ(l.poll(0, "job").at("state"), "cancelled");
+    EXPECT_EQ(l.poll(0, "job").at("rpc_cu"), 5);
+}
+TEST_F(DemandJournalTest, RotatedCredentialCannotReadOrResume)
+{
+    DemandEnvelope e(context, payload);
+    {
+        DemandJournal l(dbfile, "one", 31337, "lineage", grants);
+        l.create(0, e, "r1", "job");
+    }
+    grants[0]["key"] = base64url(crypto::randomBytes(24));
+    DemandJournal l(dbfile, "one", 31337, "lineage", grants);
+    EXPECT_TRUE(l.recover(true).empty());
+    EXPECT_TRUE(l.poll(0, "job").is_null());
+    EXPECT_THROW(l.history(0, {{"request_id", "r1"}}), Error);
+    EXPECT_THROW(l.cancel(0, "job", "r2"), Error);
+}
+TEST_F(DemandJournalTest, RejectMalformedLimitsAndKey)
+{
+    for (const J& value : J::array({-1, 1.5, "0", nullptr, true, UINT64_MAX}))
+    {
+        payload["max_rpc_cu"] = value;
+        EXPECT_THROW((void)DemandEnvelope(context, payload), Error);
+    }
+    payload["max_rpc_cu"] = 0;
+    for (const J& key : J::array({"", std::string(129, 'x'), "white space", 123}))
+    {
+        payload["idempotency_key"] = key;
+        EXPECT_THROW((void)DemandEnvelope(context, payload), Error);
+    }
 }
 
 TEST(DemandQueue, RetryAfterHeaderRoundTrips)

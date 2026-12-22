@@ -23,6 +23,8 @@ namespace dcn::parse
         if (utils::equalsIgnoreCase(header_str, "X-DCN-Project")) return http::Header::Project;
         if (utils::equalsIgnoreCase(header_str, "X-Content-Type-Options")) return http::Header::NoSniff;
         if (utils::equalsIgnoreCase(header_str, "Transfer-Encoding")) return http::Header::TransferEncoding;
+        if (utils::equalsIgnoreCase(header_str, "X-DCN-Job-Id")) return http::Header::JobId;
+        if (utils::equalsIgnoreCase(header_str, "X-Request-Id")) return http::Header::RequestId;
         if (utils::equalsIgnoreCase(header_str, "Retry-After")) return http::Header::RetryAfter;
         return http::Header::Unknown;
     }

@@ -30,16 +30,13 @@ public:
         friend class DemandQueue;
         friend class DemandHandoff;
         Job(size_t credential, const std::string& account, const std::string& restoredId)
-            : owner(credential)
-            , retain(true)
-            , client(account)
-            , id(restoredId)
-            , result(completion.get_future().share())
+            : owner(credential), retain(true), client(account), id(restoredId), result(completion.get_future().share())
         {
         }
         const size_t owner;
         const std::string canonical;
         bool retain;
+        bool cancelled = false;
         std::promise<std::string> completion;
         Clock::time_point expires;
         size_t bytes = 0;
@@ -49,12 +46,12 @@ public:
         const std::shared_future<std::string> result;
         std::atomic<bool> running {false};
 
-        Job(size_t credential, std::string account, std::string key, bool detached)
+        Job(size_t credential, std::string account, std::string key, bool detached, const std::string& restoredId = {})
             : owner(credential)
             , canonical(std::move(key))
             , retain(detached)
             , client(std::move(account))
-            , id(base64url(crypto::randomBytes(18)))
+            , id(restoredId.empty() ? base64url(crypto::randomBytes(18)) : restoredId)
             , result(completion.get_future().share())
         {
         }
@@ -69,14 +66,18 @@ public:
         std::shared_ptr<Job> job;
         bool launch;
     };
-    Admission admit(size_t owner, const std::string& client, const std::string& canonical, bool detached)
+    Admission admit(size_t owner,
+                    const std::string& client,
+                    const std::string& canonical,
+                    bool detached,
+                    const std::string& restoredId = {})
     {
         std::lock_guard lock(mutex);
         prune(Clock::now());
         size_t outstanding = 0;
         for (auto& job : active)
         {
-            if (job->owner == owner && job->canonical == canonical)
+            if (!job->cancelled && job->owner == owner && job->canonical == canonical)
             {
                 if (detached) job->retain = true;
                 ++coalesced;
@@ -89,9 +90,15 @@ public:
             ++rejected;
             fail(429, "On-demand queue full", "demand_queue_full");
         }
-        auto job = std::make_shared<Job>(owner, client, canonical, detached);
+        auto job = std::make_shared<Job>(owner, client, canonical, detached, restoredId);
         active.push_back(job);
         return {std::move(job), true};
+    }
+    void markCancelled(size_t owner, const std::string& id)
+    {
+        std::lock_guard lock(mutex);
+        for (auto& job : active)
+            if (job->owner == owner && job->id == id) job->cancelled = true;
     }
     // A caller waiting in automatic mode can join a synchronous job. Publish
     // its ID only if finish() has not already discarded the polling record.

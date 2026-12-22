@@ -1,4 +1,5 @@
 #include "demand.hpp"
+#include "rpc_budget.hpp"
 
 #include <gtest/gtest.h>
 
@@ -579,6 +580,42 @@ TEST_F(DemandIndex, ReferenceErrorsKeepTheirMeaningAndTimeoutRetriesAtMostOnce)
     EXPECT_EQ(checks, 3);
     EXPECT_EQ(traces, 0);
     EXPECT_EQ(demandStats(c).at("scopes"), 0);
+}
+
+TEST_F(DemandIndex, ReferenceVerificationPreservesLocalJobErrors)
+{
+    c.reference = [](const std::string&, const J&) -> J { fail(409, "Stop", "job_cancelled"); };
+    rejects([&] { post(single); }, 409, "job_cancelled");
+    c.reference = [](const std::string&, const J&) -> J { fail(503, "Offline", "job_store_unavailable"); };
+    rejects([&] { post(single); }, 503, "job_store_unavailable");
+    EXPECT_EQ(traces, 0);
+}
+
+TEST_F(DemandIndex, CancellationDuringBackoffPreventsSecondAttempt)
+{
+    int attempts = 0;
+    c.rpc = [&](const std::string&, const J&) -> J
+    {
+        ++attempts;
+        fail(504, "Timeout", "rpc_timeout");
+    };
+    RpcBudget::Scope scope("client", {}, {}, [&]
+    { if (attempts) fail(409, "Stop", "job_cancelled"); });
+    rejects([&] { post(single); }, 409, "job_cancelled");
+    EXPECT_EQ(attempts, 1);
+    EXPECT_EQ(demandStats(c).at("scopes"), 0);
+}
+
+TEST_F(DemandIndex, CancellationBeforePublicationRollsBackUpdatedFrames)
+{
+    const auto prior = post(single).at("items");
+    single["refresh"] = true;
+    RpcBudget::Scope scope("client", {}, {}, [&]
+    { if (!sqlite3_get_autocommit(c.db)) fail(409, "Stop", "job_cancelled"); });
+    rejects([&] { post(single); }, 409, "job_cancelled");
+    EXPECT_TRUE(sqlite3_get_autocommit(c.db));
+    EXPECT_EQ(get(query).at("items"), prior);
+    EXPECT_EQ(row(c.db, "SELECT id FROM evm_demand_scopes").at("id"), 1);
 }
 
 TEST_F(DemandIndex, AChangedTransactionListAtTheFinalPinBlocksCommit)

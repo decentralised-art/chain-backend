@@ -2,6 +2,7 @@
 
 #include "history_internal.hpp"
 #include "parity_traces.hpp"
+#include "rpc_budget.hpp"
 #include "tx_internal.hpp"
 
 #include <algorithm>
@@ -242,6 +243,7 @@ J load(Context& c, const Query& q, const J& block)
 
 void save(Context& c, const Query& q, const J& anchor, const J& frames, int maxScopes)
 {
+    RpcBudget::checkpoint();
     const auto source = q.source();
     const auto account = source == "trace_filter" ? q.account : "";
     const auto direction = source == "trace_filter" ? q.direction : "";
@@ -297,6 +299,7 @@ void save(Context& c, const Query& q, const J& anchor, const J& frames, int maxS
               ) WHERE position>? OR total>500000
             )
         )SQL", {c.chainId, maxScopes});
+        RpcBudget::checkpoint();
     });
 }
 
@@ -330,7 +333,9 @@ bool refreshScope(Context& c, Query& q, int maxScopes, const TraceObservation& o
     }
     catch (const Error& e)
     {
-        if (observe) observe(q.source(), e.code);
+        if (observe && e.code != "job_cancelled" && e.code != "job_store_unavailable" &&
+            e.code != "job_budget_exceeded")
+            observe(q.source(), e.code);
         throw;
     }
     if (observe) observe(q.source(), {});
@@ -409,7 +414,12 @@ J demandIndex(Context& c, const std::string& method, const J& request, int maxSc
             // Restart from chain identity and page zero once. Never mix pages
             // across attempts or replay a rate limit, budget or consistency fault.
             if (e.code != "rpc_timeout" && e.code != "node_unavailable") throw;
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            for (int i = 0; i < 4; ++i)
+            {
+                RpcBudget::checkpoint();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            RpcBudget::checkpoint();
             hit = refreshScope(c, q, maxScopes, observe);
         }
     }

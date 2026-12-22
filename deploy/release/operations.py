@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -67,6 +68,27 @@ def checksum(path):
         for chunk in iter(lambda: f.read(1024 * 1024), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+def local_pt_cache(state, package, sha):
+    """Reuse only local deployments built against exactly these PT sources and compiler."""
+    manifest = (package / 'manifest.json').read_bytes()
+    require(hashlib.sha256(manifest).hexdigest() == sha, 'Unexpected PT manifest')
+    inputs = sorted((item['path'], item['sha256']) for item in json.loads(manifest)['files']
+                    if item['path'].startswith('pt/') or item['path'] == pack.compiler('linux-x86_64'))
+    folder = private(state / 'compile-cache')
+    key = folder / 'key'
+    if not key.exists() and not key.is_symlink():
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as temp:
+            temp.write(secrets.token_bytes(32))
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, key)
+        sync(folder)
+    info = key.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+            and info.st_size == 32 and info.st_mode & 0o777 == 0o600, 'Invalid PT cache key')
+    return dict(DCN_PT_CACHE_DIR=str(folder), DCN_PT_INPUT_ID=hashlib.sha256(pack.canonical(inputs)).hexdigest())
 
 
 def inventory(folder):
@@ -550,10 +572,16 @@ class Manager:
         if self.profile == 'contracts' and env.get('DCN_CONTRACTS_ON_DEMAND') == '1':
             env['DCN_DEMAND_HANDOFF'] = str(working / 'demand-handoff.json')
         env.pop('DCN_PT_BOOTSTRAP_SHA256', None)
+        env.pop('DCN_PT_CACHE_DIR', None)
+        env.pop('DCN_PT_INPUT_ID', None)
         if self.profile == 'pt':
             digest = pack.pt_bootstrap_digest(package, a['current'])
             if digest:
                 env['DCN_PT_BOOTSTRAP_SHA256'] = digest
+                try:
+                    env.update(local_pt_cache(self.state, package, a['current']))
+                except (ValueError, OSError):
+                    print('Local PT cache unavailable. Recompiling from source.', file=sys.stderr)
         if self.profile == 'contracts':
             env.setdefault('DCN_RELAY', 'off')
             env.update(DCN_CONTRACTS_DIR=str(primary), DCN_JOURNAL_DIR=str(self.state / 'journal'))

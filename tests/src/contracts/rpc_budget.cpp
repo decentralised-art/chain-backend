@@ -1,9 +1,11 @@
 #include "contracts_rpc.hpp"
+#include "demand.hpp"
 #include "unified.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <gtest/gtest.h>
 #include <thread>
 
@@ -27,6 +29,7 @@ protected:
     {
         created = std::filesystem::create_directory(dir);
         ASSERT_TRUE(created);
+        std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
     }
     void TearDown() override
     {
@@ -187,6 +190,163 @@ TEST_F(RpcBudgetTest, BudgetWriteFailureStopsProvider)
     EXPECT_TRUE(provider.snapshot().empty());
 }
 
+TEST_F(RpcBudgetTest, JobSeesEveryDispatchedCallEvenAtZeroPriceAndNestedScopesRestoreTheOwner)
+{
+    auto meter = makeRpcBudget(path, config);
+    auto prices = meter->pricing();
+    EXPECT_EQ(prices.at("unit"), "configured_cu");
+    EXPECT_EQ(prices.at("primary"), prices.at("reference"));
+    EXPECT_EQ(prices.at("primary").at("methods"), config.at("methods"));
+    EXPECT_EQ(prices.at("primary").at("default_cu"), 25);
+    int calls = 0;
+    int64_t spent = 0;
+    {
+        RpcBudget::Scope scope("client", {}, [&](const std::string&, bool control, int64_t cu)
+        {
+            if (calls == 2) fail(429, "Call cap", "job_budget_exceeded");
+            EXPECT_EQ(control, calls == 1);
+            ++calls;
+            spent += cu;
+        });
+        meter->charge("trace_filter");
+        {
+            RpcBudget::Scope other("independent");
+            meter->charge("eth_chainId");
+        }
+        meter->charge("eth_chainId", true);
+        EXPECT_THROW(meter->charge("trace_block"), Error);
+    }
+    meter->charge("trace_block");
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(spent, 40);
+    EXPECT_EQ(meter->snapshot()["used_day_cu"], 60);
+    EXPECT_EQ(meter->snapshot()["methods"]["trace_block"]["calls_day"], 1);
+    EXPECT_EQ(meter->snapshot()["methods"]["eth_chainId"]["calls_day"], 2);
+}
+
+TEST_F(RpcBudgetTest, JobRefusalOrStoreFailureDoesNotReachTransportOrLeavePendingRead)
+{
+    auto meter = makeRpcBudget(path, config);
+    auto provider = makeProvider("http://127.0.0.1:1", meter);
+    int attempts = 0;
+    RpcBudget::Scope scope("client", {}, [&](const std::string&, bool, int64_t)
+    {
+        if (++attempts == 1) fail(409, "Cancelled", "job_cancelled");
+        fail(503, "Job store offline", "job_store_unavailable");
+    });
+    for (const auto* expected : {"job_cancelled", "job_store_unavailable"})
+    {
+        try
+        {
+            provider.call("trace_block", {"0x1"});
+            FAIL() << "A rejected job must not be sent";
+        }
+        catch (const Error& e)
+        {
+            EXPECT_EQ(e.code, expected);
+        }
+    }
+    EXPECT_EQ(attempts, 2);
+    EXPECT_TRUE(provider.snapshot().empty());
+    EXPECT_EQ(meter->snapshot()["used_day_cu"], 0);
+}
+
+TEST_F(RpcBudgetTest, FailedAttemptStillCountsAndRetryCannotExceedJobCapWithParallelRpcEnabled)
+{
+    auto storage = openDB((dir / "index.sqlite").string());
+    Context c;
+    c.db = storage.get();
+    c.parallelRpc = true;
+    c.chainId = 1;
+    initDemand(c);
+    auto meter = makeRpcBudget(path, {{"daily_cu", 100}, {"monthly_cu", 100}, {"default_cu", 2}});
+    int paid = 0, sent = 0, controls = 0, traces = 0;
+    auto dispatch = [&](bool reference, const std::string& method) -> J
+    {
+        meter->charge(method, reference);
+        ++sent;
+        if (method == "eth_chainId") return "0x1";
+        if (method == "eth_getBlockByNumber")
+            return {{"number", "0x1"}, {"hash", "0x" + std::string(64, '1')}, {"transactions", J::array()}};
+        EXPECT_EQ(method, "trace_block");
+        ++traces;
+        fail(504, "Timed out", "rpc_timeout");
+    };
+    c.rpc = [&](const std::string& m, const J&) { return dispatch(false, m); };
+    c.reference = [&](const std::string& m, const J&) { return dispatch(true, m); };
+    RpcBudget::Scope scope("client", {}, [&](const std::string&, bool control, int64_t cu)
+    {
+        if (paid == 7) fail(429, "Call cap", "job_budget_exceeded");
+        EXPECT_EQ(cu, 2);
+        ++paid;
+        if (control) ++controls;
+    });
+    try
+    {
+        demandIndex(c, "POST", {{"chain_id", 1}, {"height", 1}}, 10);
+        FAIL() << "Retry exceeded the request cap";
+    }
+    catch (const Error& e)
+    {
+        EXPECT_EQ(e.code, "job_budget_exceeded");
+    }
+    EXPECT_EQ(paid, 7);
+    EXPECT_EQ(sent, paid);
+    EXPECT_EQ(controls, 3);
+    EXPECT_EQ(traces, 1);
+    EXPECT_EQ(meter->snapshot()["used_day_cu"], 14);
+    EXPECT_EQ(demandStats(c).at("scopes"), 0);
+}
+
+TEST_F(RpcBudgetTest, CoalescedWaitersCanCancelOrRecheckTheirOwnPolicyBeforeDispatch)
+{
+    using namespace std::chrono_literals;
+    auto meter = makeRpcBudget(path, config);
+    auto provider = makeProvider("http://127.0.0.1:1", meter);
+    const auto request = [&]() -> std::string
+    {
+        try { provider.call("trace_block", {"0x2"}); }
+        catch (const Error& error) { return error.code; }
+        return "unexpected_success";
+    };
+    std::promise<void> blocked, release;
+    auto ready = blocked.get_future();
+    auto resume = release.get_future();
+    auto first = std::async(std::launch::async, [&]
+    {
+        RpcBudget::Scope scope("first", {}, [&](const std::string&, bool, int64_t)
+        {
+            blocked.set_value();
+            if (resume.wait_for(10s) != std::future_status::ready) fail(500, "Timeout");
+            fail(409, "Cancelled", "job_cancelled");
+        });
+        return request();
+    });
+    ASSERT_EQ(ready.wait_for(5s), std::future_status::ready);
+    auto second = std::async(std::launch::async, [&]
+    {
+        RpcBudget::Scope scope("second", {}, [](const std::string&, bool, int64_t)
+        { fail(429, "No allowance", "job_budget_exceeded"); });
+        return request();
+    });
+    int waits = 0;
+    {
+        RpcBudget::Scope scope("third", {}, {}, [&]
+        { if (++waits > 1) fail(409, "Stop waiting", "job_cancelled"); });
+        EXPECT_EQ(request(), "job_cancelled");
+        EXPECT_GT(waits, 1);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (provider.snapshot()["trace_block"]["coalesced"] != 2 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(10ms);
+    release.set_value();
+    EXPECT_EQ(first.get(), "job_cancelled");
+    EXPECT_EQ(second.get(), "job_budget_exceeded");
+    EXPECT_EQ(provider.snapshot()["trace_block"]["coalesced"], 2);
+    EXPECT_EQ(provider.snapshot()["trace_block"]["calls"], 0);
+    EXPECT_EQ(meter->snapshot()["used_day_cu"], 0);
+}
+
 class RpcAccountsTest : public RpcBudgetTest
 {
 protected:
@@ -299,6 +459,94 @@ TEST_F(RpcAccountsTest, FailedAdmissionLeavesOtherPoolUnchangedAndStrandedHoldsE
     EXPECT_EQ(a->snapshot()["providers"]["CN"]["reserved_cu"], 2);
 }
 
+TEST_F(RpcAccountsTest, RestartReclaimsOnlyUnspentUnitsBeforeReadmittingQueuedJobs)
+{
+    policy["providers"]["VC"]["daily_cu"] = 60;
+    auto active = open();
+    active->reclaimJobs("lineage");
+    auto stranded = active->reserve("A");
+    {
+        RpcBudget::Scope scope("A", stranded);
+        active->charge("other");
+        active->charge("eth_chainId", true);
+    }
+    // Keep the hold in storage as a SIGKILL would. Before reclaim, even
+    // this same client's well-budgeted queued job cannot be admitted.
+    active.reset();
+    auto restored = open();
+    rejected([&] { open()->reserve("A"); });
+    const auto before = restored->snapshot();
+    EXPECT_EQ(before["providers"]["VC"]["reserved_cu"], 20);
+    EXPECT_EQ(before["providers"]["CN"]["reserved_cu"], 1);
+    restored->reclaimJobs("lineage");
+    const auto after = restored->snapshot();
+    EXPECT_EQ(after["providers"]["VC"]["used_day_cu"], 20);
+    EXPECT_EQ(after["providers"]["CN"]["used_day_cu"], 1);
+    EXPECT_EQ(after["providers"]["VC"]["reserved_cu"], 0);
+    EXPECT_EQ(after["providers"]["CN"]["reserved_cu"], 0);
+    auto replacement = restored->reserve("A");
+    EXPECT_THROW(restored->reclaimJobs("lineage"), Error);
+    stranded.reset();
+    EXPECT_EQ(restored->snapshot()["providers"]["VC"]["reserved_cu"], 40);
+    RpcBudget::Scope scope("A", replacement);
+    restored->charge("trace_block");
+    EXPECT_EQ(restored->snapshot()["providers"]["VC"]["used_day_cu"], 60);
+    rejected([&] { restored->charge("other"); });
+}
+
+TEST_F(RpcAccountsTest, ReclaimIgnoresOtherWriterProjectLineageAndLegacyHoldsSharingOneAccount)
+{
+    for (auto& provider : policy["providers"])
+        for (auto cap : {"daily_cu", "monthly_cu", "client_daily_cu", "client_monthly_cu"})
+            provider[cap] = 1000;
+    const auto remote = dir / "separate-host";
+    ASSERT_TRUE(std::filesystem::create_directory(remote));
+    std::filesystem::permissions(remote, std::filesystem::perms::owner_all);
+    auto otherWriter = makeRpcBudget((remote / "rpc-budget.sqlite").string(), nullptr, policy, "a");
+    otherWriter->reclaimJobs("lineage");
+    auto otherProject = open("ab");
+    otherProject->reclaimJobs("lineage");
+    auto otherLineage = open();
+    otherLineage->reclaimJobs("different");
+    auto legacy = open();
+    auto local = open();
+    local->reclaimJobs("lineage");
+    auto a = otherWriter->reserve("A");
+    auto b = otherProject->reserve("A");
+    auto c = otherLineage->reserve("A");
+    auto d = legacy->reserve("A");
+    auto e = local->reserve("A");
+    auto f = local->reserve("B");
+    EXPECT_THROW(legacy->reclaimJobs("lineage"), Error);
+    auto restored = open();
+    EXPECT_EQ(restored->snapshot()["providers"]["VC"]["reserved_cu"], 240);
+    restored->reclaimJobs("lineage");
+    EXPECT_EQ(restored->snapshot()["providers"]["VC"]["reserved_cu"], 160);
+    EXPECT_EQ(restored->snapshot()["providers"]["CN"]["reserved_cu"], 8);
+    for (auto* hold : {&a, &b, &c, &d}) hold->reset();
+    EXPECT_EQ(restored->snapshot()["providers"]["VC"]["reserved_cu"], 0);
+    EXPECT_EQ(restored->snapshot()["providers"]["CN"]["reserved_cu"], 0);
+}
+
+TEST_F(RpcAccountsTest, ReclaimChecksLedgerGuardAndDoesNotRequireProviderAccounts)
+{
+    auto standalone = makeRpcBudget(path, config);
+    EXPECT_NO_THROW(standalone->reclaimJobs("lineage"));
+    EXPECT_FALSE(std::filesystem::exists(path + ".writer.sqlite"));
+    auto a = open();
+    EXPECT_THROW(a->reclaimJobs(""), Error);
+    a->reclaimJobs("lineage");
+    auto old = a->reserve("A");
+    auto b = open();
+    {
+        auto pin = openDB(ledger + ".pin");
+        sql(pin.get(), "UPDATE rpc_guard SET sequence=sequence+1");
+    }
+    EXPECT_THROW(b->reclaimJobs("lineage"), Error);
+    auto storage = openDB(ledger);
+    EXPECT_EQ(row(storage.get(), "SELECT count(*) n FROM rpc_account_holds").at("n"), 2);
+}
+
 TEST_F(RpcAccountsTest, ReconciliationCannotRefundCallsOrResetTheMonth)
 {
     policy["floors"] = {{"VC", {{"day_cu", 20}, {"month_cu", 140}}}};
@@ -323,6 +571,51 @@ TEST_F(RpcAccountsTest, AccountAndProjectLimitsBothApply)
     auto p = a->snapshot();
     EXPECT_EQ(p["used_day_cu"], 20);
     EXPECT_EQ(p["providers"]["VC"]["used_day_cu"], 40);
+}
+
+TEST_F(RpcAccountsTest, JobDebitUsesProviderSpecificPricesAndRefusalPreservesBothLedgersAndHolds)
+{
+    auto meter = makeRpcBudget(path, config, policy, "alpha");
+    auto prices = meter->pricing();
+    EXPECT_EQ(prices["primary"]["default_cu"], 20);
+    EXPECT_EQ(prices["primary"]["methods"]["trace_block"], 40);
+    EXPECT_EQ(prices["reference"]["default_cu"], 1);
+    EXPECT_TRUE(prices["reference"]["methods"].is_object());
+    EXPECT_FALSE(prices.contains("providers"));
+    std::vector<int64_t> paid;
+    {
+        RpcBudget::Scope scope("client", meter->reserve("client"), [&](const std::string& method, bool control, int64_t cu)
+        {
+            if (method == "other") fail(429, "Stop", "job_budget_exceeded");
+            EXPECT_EQ(control, method == "eth_chainId");
+            paid.push_back(cu);
+        });
+        meter->charge("trace_block");
+        meter->charge("eth_chainId", true);
+        const auto before = meter->snapshot();
+        EXPECT_THROW(meter->charge("other", true), Error);
+        EXPECT_THROW(meter->charge("other"), Error);
+        EXPECT_EQ(meter->snapshot(), before);
+        EXPECT_EQ(before.at("providers").at("CN").at("reserved_cu"), 1);
+        EXPECT_EQ(before.at("used_day_cu"), 20);
+    }
+    EXPECT_EQ(paid, (std::vector<int64_t>{40, 1}));
+    EXPECT_EQ(meter->snapshot()["providers"]["CN"]["reserved_cu"], 0);
+}
+
+TEST_F(RpcAccountsTest, JobCounterOnlyRunsForApprovedCharges)
+{
+    int calls = 0;
+    RpcBudget::Scope scope("client", {}, [&](const std::string&, bool, int64_t) { ++calls; });
+    auto first = open();
+    first->charge("trace_block");
+    rejected([&] { first->charge("trace_block"); });
+    EXPECT_EQ(calls, 1);
+    config["daily_cu"] = 1;
+    auto next = makeRpcBudget(path, config, policy, "b");
+    rejected([&] { next->charge("trace_block"); });
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(next->snapshot()["providers"]["VC"]["used_day_cu"], 40);
 }
 
 TEST_F(RpcAccountsTest, ProviderRefusalDoesNotConsumeProjectAllowance)

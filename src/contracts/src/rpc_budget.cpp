@@ -1,5 +1,7 @@
 #include "rpc_budget.hpp"
 
+#include "crypto.hpp"
+#include "private_sqlite.hpp"
 #include "unified.hpp"
 
 #include <algorithm>
@@ -164,9 +166,13 @@ struct RpcBudget::Ledger
     std::mutex guard;
     Database db {nullptr, sqlite3_close_v2};
     std::string primary, reference, project, instance;
+    const std::filesystem::path writerFile;
+    std::string jobPrefix;
+    bool started = false;
     std::map<std::string, Rates> providers;
 
-    Ledger(const J& accounts, const std::string& projectId, const std::string& projectFile) : project(projectId)
+    Ledger(const J& accounts, const std::string& projectId, const std::string& projectFile)
+        : project(projectId), writerFile(projectFile + ".writer.sqlite")
     {
         namespace fs = std::filesystem;
         fields(accounts, {"path", "guard_path", "primary", "reference", "initialize", "providers", "floors"});
@@ -285,9 +291,44 @@ struct RpcBudget::Ledger
         check(validLabel(client), "Invalid quota client");
         return project + ":" + client;
     }
+    void reclaimJobs(const std::string& lineage)
+    {
+        std::lock_guard lock(guard);
+        check(!started && validLabel(lineage) && writerFile.is_absolute(), "Invalid RPC writer startup", 503);
+        // The caller already holds both writer leases. A private, stable nonce
+        // belongs to this deployment, not the shared provider account. Like the
+        // lease files, it is excluded from snapshots (*.writer.sqlite), so a
+        // restored copy cannot reclaim another writer's in-flight reservations.
+        native::privateSQLiteFile(writerFile, !std::filesystem::exists(writerFile));
+        auto writer = openDB(writerFile.string());
+        sql(writer.get(), "PRAGMA synchronous=FULL;");
+        atomic(writer.get(), [&]
+        {
+            sql(writer.get(), "CREATE TABLE IF NOT EXISTS rpc_writer(id INTEGER PRIMARY KEY CHECK(id=1), "
+                              "nonce TEXT NOT NULL);"
+                              "INSERT OR IGNORE INTO rpc_writer VALUES(1,hex(randomblob(32)));");
+        });
+        const auto nonce = row(writer.get(), "SELECT nonce FROM rpc_writer WHERE id=1").at("nonce").get<std::string>();
+        check(nonce.size() == 64 && nonce.find_first_not_of("0123456789ABCDEF") == nonce.npos,
+              "Invalid RPC writer identity", 503);
+        const auto tag = crypto::hmacSha256(nonce, J::array({"dcn-job-hold-v1", project, lineage}).dump());
+        const auto prefix = "J1." + base64url(std::string(tag.begin(), tag.end())) + ".";
+        atomic(db.get(), [&]
+        {
+            validate();
+            // Legacy untagged holds are deliberately left to expire. Never
+            // refund usage or delete a different project's or writer's holds.
+            sql(db.get(), "DELETE FROM rpc_account_holds WHERE substr(token,1,length(?))=? AND instr(client,?)=1",
+                {prefix, prefix, project + ":"});
+            if (sqlite3_changes(db.get())) advance();
+        });
+        jobPrefix = prefix;
+        started = true;
+    }
     std::string hold(const std::string& client)
     {
         std::lock_guard lock(guard);
+        started = true;
         const std::string label = owner(client);
         auto* conn = db.get();
         std::string token;
@@ -306,7 +347,7 @@ struct RpcBudget::Ledger
                            return;
                        }
                    }
-                   token = row(conn, "SELECT hex(randomblob(16)) AS token").at("token").get<std::string>();
+                   token = jobPrefix + row(conn, "SELECT hex(randomblob(16)) AS token").at("token").get<std::string>();
                    for (const auto& [name, cap] : providers)
                        sql(conn,
                            "INSERT INTO rpc_account_holds(token,provider,client,day,cu,expires) VALUES "
@@ -355,7 +396,13 @@ struct RpcBudget::Ledger
                    advance();
                    // An account refusal must leave the project allowance intact. A project
                    // refusal throws here and rolls back both the account debit and any hold.
-                   if (!denied && meter.db) meter.chargeProject(method);
+                   if (!denied)
+                   {
+                       if (meter.db)
+                           meter.chargeProject(method, control, price);
+                       else
+                           debitJob(method, control, price);
+                   }
                });
         if (denied) fail(429, "RPC account or client quota exhausted", "rpc_budget_exceeded");
     }
@@ -439,20 +486,43 @@ struct RpcBudget::Reservation
 };
 
 thread_local RpcBudget::Scope* RpcBudget::scope = nullptr;
-RpcBudget::Scope::Scope(std::string clientId, std::shared_ptr<Reservation> reservation)
-    : client(std::move(clientId)), ticket(std::move(reservation)), previous(scope)
+RpcBudget::Scope::Scope(std::string clientId,
+                        std::shared_ptr<Reservation> reservation,
+                        std::function<void(const std::string&, bool, int64_t)> onDebit,
+                        std::function<void()> onCheck)
+    : client(std::move(clientId)), ticket(std::move(reservation)), debit(std::move(onDebit)),
+      checkJob(std::move(onCheck)), previous(scope)
 {
     scope = this;
 }
 RpcBudget::Scope::~Scope() { scope = previous; }
+
+void RpcBudget::reclaimJobs(const std::string& lineage)
+{
+    if (ledger) ledger->reclaimJobs(lineage);
+}
 
 std::shared_ptr<RpcBudget::Reservation> RpcBudget::reserve(const std::string& client)
 {
     return ledger ? std::make_shared<Reservation>(ledger, client) : nullptr;
 }
 
+void RpcBudget::checkpoint()
+{
+    if (scope && scope->checkJob) scope->checkJob();
+}
+
+void RpcBudget::debitJob(const std::string& method, bool reference, int64_t cu)
+{
+    // The durable attempt is the point of no return. A callback rejection rolls
+    // back both quotas and the hold. A crash before dispatch can overcount one
+    // reserved attempt, but cannot allow a dispatched attempt to be forgotten.
+    if (scope && scope->debit) scope->debit(method, reference, cu);
+}
+
 void RpcBudget::charge(const std::string& method, bool reference)
 {
+    checkpoint();
     if (ledger)
     {
         const auto ticket = scope ? scope->ticket : nullptr;
@@ -460,7 +530,18 @@ void RpcBudget::charge(const std::string& method, bool reference)
                        ticket && ticket->ledger == ledger ? ticket->token : "", *this);
     }
     else if (db)
-        chargeProject(method);
+        chargeProject(method, reference, cost(method));
+}
+
+J RpcBudget::pricing() const
+{
+    const auto schedule = [&](bool reference)
+    {
+        if (!ledger) return J {{"default_cu", defaultCost}, {"methods", prices}};
+        const auto& rates = ledger->providers.at(reference ? ledger->reference : ledger->primary);
+        return J {{"default_cu", rates.fallback}, {"methods", rates.prices}};
+    };
+    return {{"unit", "configured_cu"}, {"primary", schedule(false)}, {"reference", schedule(true)}};
 }
 J RpcBudget::snapshot()
 {
@@ -509,7 +590,7 @@ int64_t RpcBudget::cost(const std::string& method) const
     return it == prices.end() ? defaultCost : it->second;
 }
 
-void RpcBudget::chargeProject(const std::string& method)
+void RpcBudget::chargeProject(const std::string& method, bool reference, int64_t jobCost)
 {
     const auto price = cost(method);
     std::lock_guard lock(guard);
@@ -536,6 +617,7 @@ void RpcBudget::chargeProject(const std::string& method)
                 calls=calls+excluded.calls, cu=cu+excluded.cu, rejected=rejected+excluded.rejected
         )SQL",
                    {day, method, !denied, denied ? 0 : price, denied});
+               if (!denied) debitJob(method, reference, jobCost);
            });
     if (denied) fail(429, "RPC cost would exceed the daily or monthly allowance", "rpc_budget_exceeded");
 }

@@ -5,6 +5,7 @@
 #include "crypto.hpp"
 #include "demand.hpp"
 #include "demand_handoff.hpp"
+#include "demand_journal.hpp"
 #include "demand_queue.hpp"
 #include "event_admission.hpp"
 #include "event_service.hpp"
@@ -33,6 +34,7 @@ struct Input
     int cost = 0;
     size_t credential = 0;
     std::string client, jobId;
+    std::string requestId = base64url(crypto::randomBytes(16));
     bool localGraph = false;
     Clock::time_point cacheQueuedAt {};
     bool cachedRead() const { return method == "GET" && (op == "demand" || localGraph); }
@@ -144,6 +146,7 @@ struct Submission
     std::shared_ptr<DemandQueue::Job> job;
     bool detached = false;
     bool automatic = false;
+    J replay;
 };
 class Service
 {
@@ -155,6 +158,15 @@ class Service
     CachedReadAdmission cachedAdmission;
     std::mutex budget, writes, indexing, compileLock, readiness;
     DemandQueue demands;
+    std::optional<DemandJournal> journal;
+    std::mutex scheduling;
+    std::atomic_bool ledgerHealthy {true};
+    struct Waiting
+    {
+        std::shared_ptr<DemandQueue::Job> job;
+        std::shared_ptr<RpcBudget::Reservation> reservation;
+    };
+    std::map<std::string, Waiting> waiting;
     std::optional<DemandHandoff> handoff;
     Connection initial, demandConnection;
     std::vector<std::unique_ptr<Connection>> connections;
@@ -193,6 +205,7 @@ class Service
         const bool post = req.getMethod() == http::Method::POST;
         if (!post && req.getMethod() != http::Method::GET) fail(405, "Unsupported method", "bad_method");
         static const std::set<std::string> posts = {"demand",
+                                                    "cancel",
                                                     "watch-refresh",
                                                     "compile",
                                                     "watch",
@@ -208,6 +221,8 @@ class Service
                                                     "live-calls",
                                                     "index"};
         static const std::set<std::string> gets = {"demand",
+                                                   "jobs",
+                                                   "capabilities",
                                                    "health",
                                                    "ready",
                                                    "metrics",
@@ -267,12 +282,16 @@ class Service
                                                                  {"status", "confirm"},
                                                                  {"call", "read"},
                                                                  {"discover", "read"}};
-        const std::string scope = monitor                ? (has("monitor") ? "monitor" : "admin")
+        const bool jobRoute = op == "jobs" || op == "cancel";
+        const bool catalog = op == "capabilities";
+        const std::string scope = jobRoute               ? "follow"
+                                  : monitor              ? (has("monitor") ? "monitor" : "admin")
                                   : !input.jobId.empty() ? "follow"
                                   : !post                ? (op == "metrics" ? "admin" : "read")
                                   : names.contains(op)   ? names.at(op)
                                                          : op;
-        if (!has(scope) && !(scope == "follow" && (op == "demand" || op == "watch-refresh") && has("admin")))
+        if (!catalog && !has(scope) &&
+            !(scope == "follow" && (op == "demand" || op == "watch-refresh" || jobRoute) && has("admin")))
             fail(403, "Missing project scope", "forbidden");
         static const std::map<std::string, int> costs = {{"demand", 5},
                                                          {"watch-refresh", 5},
@@ -350,6 +369,63 @@ class Service
         const auto& method = input.method;
         const bool post = method == "POST";
         J body = parameters(input);
+        if (op == "capabilities")
+        {
+            fields(body, {});
+            const auto& scopes = settings.grants.at(input.credential).at("scopes");
+            const auto has = [&](const std::string& scope)
+            { return std::find(scopes.begin(), scopes.end(), scope) != scopes.end(); };
+            const bool enabled = journal.has_value() && ledgerHealthy && (has("follow") || has("admin"));
+            J info = {{"chain_id", c.chainId},
+                      {"project", c.project},
+                      {"scopes", scopes},
+                      {"read_only", settings.readOnly},
+                      {"demand",
+                       {{"submit", enabled},
+                        {"cached_read", has("read")},
+                        {"history", enabled},
+                        {"cancel", enabled},
+                        {"idempotency", enabled},
+                        {"retention_seconds", 86400},
+                        {"result_cache_bytes", 67108864},
+                        {"max_history_jobs", 50000},
+                        {"max_request_receipts", 100000},
+                        {"max_range_blocks", 2048},
+                        {"max_page_size", 500},
+                        {"max_active", 32},
+                        {"max_per_client", 8},
+                        {"limits", J::array({"max_rpc_calls", "max_rpc_cu"})},
+                        {"restart", "resume_undispatched_only"}}},
+                      {"graph", {{"demand", has("read")}, {"complete", false}}},
+                      {"compile", has("compile") && settings.mode != "off" && !settings.readOnly},
+                      {"simulate", has("simulate") && !(settings.readOnly && settings.onDemand)},
+                      {"relay",
+                       has("send") && !settings.readOnly && settings.relayAllowed() &&
+                           row(c.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null()},
+                      {"events", has("read") && settings.eventsEnabled && !(settings.onDemand && settings.readOnly)},
+                      {"cache_read_limit", settings.cacheReadLimit},
+                      {"cache_queue_ms", settings.cacheQueueMs}};
+            if (enabled) info["demand"]["pricing"] = settings.rpcBudget->pricing();
+            return info;
+        }
+        if (op == "jobs" || op == "cancel")
+        {
+            if (!journal) fail(503, "Durable job service unavailable", "jobs_unavailable");
+            if (op == "jobs") return journal->history(input.credential, body);
+            fields(body, {"job_id"});
+            const auto id = body.at("job_id").get<std::string>();
+            std::lock_guard lock(scheduling);
+            auto state = journal->cancel(input.credential, id, input.requestId);
+            if (state.at("state") == "cancelled") demands.markCancelled(input.credential, id);
+            if (auto it = waiting.find(id); it != waiting.end())
+            {
+                auto cancelled = it->second.job;
+                waiting.erase(it);
+                demands.finish(
+                    cancelled, {}, std::make_exception_ptr(Error(409, "Demand job cancelled", "job_cancelled")));
+            }
+            return state;
+        }
         if (input.localGraph)
             return op == "dependencies" ? graph(c, method, path, body) : history(c, method, path, body);
         if (settings.onDemand && settings.readOnly && (post || (op != "health" && op != "metrics" && op != "demand")))
@@ -397,6 +473,10 @@ class Service
                 op == "metrics" ? stats.snapshot(settings, c, load.active) : stats.ready(settings, c, load.active);
             result["queue"]["demand"] = demands.snapshot();
             result["queue"]["demand"]["handoff_enabled"] = handoff.has_value();
+            result["queue"]["demand"]["durable"] = journal.has_value();
+            result["queue"]["demand"]["store_healthy"] = ledgerHealthy.load();
+            if (op == "ready" && !ledgerHealthy)
+                fail(503, "Restart required for job recovery", "job_store_unavailable");
             result["queue"]["cache_reads"] = cached;
             result["queue"]["cache_reads"]["workers"] = cacheThreads;
             if (events)
@@ -457,83 +537,218 @@ class Service
         if (op != "call") lock.lock();
         return transactions(c, path, body);
     }
+    static http::Response storedReply(const J& stored)
+    {
+        const auto& id = stored.at("job_id");
+        if (stored.at("finished_at").is_null())
+            return reply(202, {{"job_id", id}, {"state", stored.at("state")}, {"retry_after_seconds", 1}});
+        if (stored.at("http_status") == 200)
+        {
+            if (stored.at("result").is_null())
+                return problem(Error(409, "Original result evicted. No RPC was repeated", "job_result_evicted"));
+            return wireReply(200, stored.at("result").get_ref<const std::string&>());
+        }
+        Error failure(stored.at("http_status"), stored.at("message"), stored.at("code"));
+        failure.retryAfterSeconds = stored.at("retry");
+        return problem(failure);
+    }
+    void execute(const std::shared_ptr<DemandQueue::Job>& job, const J& body)
+    {
+        std::string data;
+        std::optional<Error> failure;
+        try
+        {
+            std::shared_ptr<RpcBudget::Reservation> reservation;
+            {
+                std::lock_guard lock(scheduling);
+                auto it = waiting.find(job->id);
+                if (it == waiting.end()) return;
+                reservation = std::move(it->second.reservation);
+                waiting.erase(it);
+                check(journal->start(job->id), "Unexpected job state", 503);
+                job->running = true;
+            }
+            RpcBudget::Scope scope(
+                job->client,
+                std::move(reservation),
+                [this, job](const std::string&, bool ref, int64_t cu) { journal->debit(job->id, ref, cu); },
+                [this, job] { journal->checkpoint(job->id); });
+            stats.startJob("demand");
+            const auto result = demandIndex(demandConnection.ctx,
+                                            "POST",
+                                            body,
+                                            settings.demandScopes,
+                                            [this](const std::string& method, const std::string& reason)
+                                            { stats.observeTrace(method, reason); });
+            data = result.dump(-1, ' ', false, J::error_handler_t::replace);
+        }
+        catch (const Error& e)
+        {
+            failure = e;
+        }
+        catch (...)
+        {
+            failure.emplace(500, "Contracts request failed", "internal_error");
+        }
+        std::lock_guard lock(scheduling);
+        try
+        {
+            journal->finish(job->id, data, failure ? &*failure : nullptr);
+        }
+        catch (const Error& e)
+        {
+            failure = e;
+        }
+        catch (...)
+        {
+            failure.emplace(503, "Failed to persist job", "job_store_unavailable");
+        }
+        if (failure && failure->code == "job_store_unavailable")
+        {
+            try
+            {
+                journal->finish(job->id, {}, &*failure);
+            }
+            catch (const Error& e)
+            {
+                if (e.code != "job_cancelled") ledgerHealthy = false;
+            }
+            catch (...)
+            {
+                ledgerHealthy = false;
+            }
+        }
+        stats.job("demand", !failure);
+        demands.finish(job, std::move(data), failure ? std::make_exception_ptr(*failure) : nullptr);
+    }
+    void schedule(const std::shared_ptr<DemandQueue::Job>& job,
+                  J query,
+                  std::shared_ptr<RpcBudget::Reservation> reservation)
+    {
+        waiting.emplace(job->id, Waiting {job, std::move(reservation)});
+        try
+        {
+            asio::post(demandWork, [this, job, body = std::move(query)] { execute(job, body); });
+        }
+        catch (...)
+        {
+            waiting.erase(job->id);
+            throw;
+        }
+    }
+    void recoverJobs(bool enabled)
+    {
+        std::lock_guard lock(scheduling);
+        for (const auto& item : journal->recover(enabled))
+        {
+            const size_t owner = item.at("credential");
+            const auto id = item.at("job_id").get<std::string>();
+            const auto client = settings.grants.at(owner).at("client").get<std::string>();
+            const auto key = item.at("canonical").get<std::string>() + ":" +
+                             (item.at("idem").is_null() ? "" : item.at("idem").get<std::string>());
+            std::shared_ptr<DemandQueue::Job> job;
+            try
+            {
+                auto submission = demands.admit(owner, client, key, true, id);
+                check(submission.launch, "Duplicate recovered job", 503);
+                job = submission.job;
+                auto query = J::parse(item.at("payload").get_ref<const std::string&>());
+                check(J::array({demandKey(settings.base, query), item.at("max_calls"), item.at("max_cu")}).dump() ==
+                          item.at("canonical").get<std::string>(),
+                      "Job configuration changed",
+                      409);
+                schedule(job, std::move(query), settings.rpcBudget->reserve(client));
+            }
+            catch (const Error& e)
+            {
+                journal->finish(id, {}, &e);
+                if (job) demands.finish(job, {}, std::current_exception(), false);
+            }
+        }
+    }
     asio::awaitable<Submission> submit(Input input)
     {
-        if (!settings.rpcBudget) fail(503, "Configure RPC cost limits before indexing", "budget_required");
+        if (!settings.rpcBudget || !journal) fail(503, "Configure RPC cost limits before indexing", "budget_required");
         auto body = parameters(input);
         check(!body.contains("async") || body.at("async").is_boolean(), "Expected boolean async");
         const bool automatic = !body.contains("async");
         const bool detached = body.value("async", false);
         body.erase("async");
-        const auto key = demandKey(settings.base, body);
-        auto [job, launch] = demands.admit(input.credential, input.client, key, detached);
-        if (launch)
+        DemandEnvelope e(settings.base, std::move(body));
+        std::lock_guard lock(scheduling);
+        if (!ledgerHealthy) fail(503, "Job recovery required", "job_store_unavailable");
+        J prior = journal->replay(input.credential, e, input.requestId);
+        if (!prior.is_null()) co_return Submission {nullptr, detached, automatic, std::move(prior)};
+        auto [job, launch] =
+            demands.admit(input.credential, input.client, journal->coalescingKey(input.credential, e), detached);
+        if (!launch)
+            journal->joined(input.requestId, job->id);
+        else
         {
+            bool recorded = false;
             try
             {
                 auto reservation = settings.rpcBudget->reserve(input.client);
-                asio::post(demandWork,
-                           [this, job, body = std::move(body), reservation = std::move(reservation)]() mutable
-                           {
-                               job->running = true;
-                               std::string data;
-                               std::exception_ptr error;
-                               try
-                               {
-                                   RpcBudget::Scope scope(job->client, std::move(reservation));
-                                   stats.startJob("demand");
-                                   const auto result = demandIndex(
-                                       demandConnection.ctx, "POST", body, settings.demandScopes,
-                                       [this](const std::string& method, const std::string& failure)
-                                       { stats.observeTrace(method, failure); });
-                                   data = result.dump(-1, ' ', false, J::error_handler_t::replace);
-                               }
-                               catch (...)
-                               {
-                                   error = std::current_exception();
-                               }
-                               stats.job("demand", !error);
-                               demands.finish(job, std::move(data), error);
-                           });
+                journal->create(input.credential, e, input.requestId, job->id);
+                recorded = true;
+                schedule(job, std::move(e.query), std::move(reservation));
             }
             catch (...)
             {
                 demands.finish(job, {}, std::current_exception(), false);
+                if (recorded)
+                {
+                    Error failure(503, "Could not schedule job", "job_store_unavailable");
+                    journal->finish(job->id, {}, &failure);
+                }
                 throw;
             }
         }
-        co_return Submission {std::move(job), detached, automatic};
+        co_return Submission {std::move(job), detached, automatic, nullptr};
     }
     asio::awaitable<http::Response> demandPost(Input input)
     {
         const auto start = Clock::now();
         const int cost = input.cost;
+        const auto requestId = input.requestId;
+        std::string id;
         http::Response res;
         try
         {
             auto submission = co_await asio::co_spawn(demandSubmit, submit(std::move(input)), asio::use_awaitable);
-            const auto& job = submission.job;
-            if (!submission.detached)
+            if (!submission.replay.is_null())
             {
-                // Yield the HTTP executor while the single writer owns the RPC and database work.
-                asio::steady_timer wait(co_await asio::this_coro::executor);
-                while (!job->ready())
-                {
-                    if (submission.automatic && demands.detachIfSlow(job, Clock::now() - start))
-                    {
-                        submission.detached = true;
-                        break;
-                    }
-                    wait.expires_after(20ms);
-                    co_await wait.async_wait(asio::use_awaitable);
-                }
+                id = submission.replay.at("job_id").get<std::string>();
+                res = storedReply(submission.replay);
             }
-            res = submission.detached ? reply(202, job->pending()) : wireReply(200, job->result.get());
+            else
+            {
+                const auto& job = submission.job;
+                id = job->id;
+                if (!submission.detached)
+                {
+                    // Yield the HTTP executor while the single writer owns the RPC and database work.
+                    asio::steady_timer wait(co_await asio::this_coro::executor);
+                    while (!job->ready())
+                    {
+                        if (submission.automatic && demands.detachIfSlow(job, Clock::now() - start))
+                        {
+                            submission.detached = true;
+                            break;
+                        }
+                        wait.expires_after(20ms);
+                        co_await wait.async_wait(asio::use_awaitable);
+                    }
+                }
+                res = submission.detached ? reply(202, job->pending()) : wireReply(200, job->result.get());
+            }
         }
         catch (...)
         {
             res = requestFailure();
         }
+        res.setHeader(Header::RequestId, requestId);
+        if (!id.empty()) res.setHeader(Header::JobId, id);
         stats.track("POST demand",
                     static_cast<int>(res.getCode()),
                     cost,
@@ -556,8 +771,17 @@ class Service
             RpcBudget::Scope scope(input.client);
             if (!input.jobId.empty())
             {
-                const auto job = demands.find(input.credential, input.jobId);
-                res = job->ready() ? wireReply(200, job->result.get()) : reply(202, job->pending());
+                const auto stored = journal ? journal->poll(input.credential, input.jobId) : J(nullptr);
+                if (!ledgerHealthy && !stored.is_null() && stored.at("finished_at").is_null())
+                    fail(503, "Job recovery required", "job_store_unavailable");
+                if (!stored.is_null())
+                    res = storedReply(stored);
+                else
+                {
+                    const auto job = demands.find(input.credential, input.jobId);
+                    res = job->ready() ? wireReply(200, job->result.get()) : reply(202, job->pending());
+                }
+                res.setHeader(Header::JobId, input.jobId);
             }
             else
                 res = reply(200, process(*c, input));
@@ -570,6 +794,7 @@ class Service
             std::lock_guard g(freeLock);
             available.push_back(c);
         }
+        res.setHeader(Header::RequestId, input.requestId);
         stats.track(input.method + " " + input.op,
                     static_cast<int>(res.getCode()),
                     input.cost,
@@ -662,9 +887,25 @@ public:
         if (const auto* path = std::getenv("DCN_DEMAND_HANDOFF"); path && !settings.readOnly)
         {
             const auto* mode = std::getenv("DCN_SERVICE_MODE");
-            check(mode && std::string_view(mode) == "contracts", "Demand handoff requires a dedicated Contracts service");
+            check(mode && std::string_view(mode) == "contracts",
+                  "Demand handoff requires a dedicated Contracts service");
             handoff.emplace(path, settings.base.project, settings.base.chainId, settings.dbPath, settings.grants);
             handoff->consume(demands);
+        }
+        if (!settings.readOnly && settings.rpcBudget)
+        {
+            auto lineage = row(initial.ctx.db, "SELECT uuid FROM evm_lineage").at("uuid").get<std::string>();
+            const auto binding = row(initial.ctx.db, "PRAGMA guard.application_id").at("application_id");
+            check(binding == 0 || binding == 1145261642, "Unexpected recovery journal application", 503);
+            journal.emplace(settings.journalPath + ".jobs.sqlite",
+                            settings.base.project,
+                            settings.base.chainId,
+                            lineage,
+                            settings.grants,
+                            binding != 0);
+            if (binding == 0) sql(initial.ctx.db, "PRAGMA guard.application_id=1145261642");
+            settings.rpcBudget->reclaimJobs(lineage);
+            recoverJobs(row(initial.ctx.db, "SELECT hold FROM evm_lineage WHERE hold IS NOT NULL").is_null());
         }
         if (settings.interval) scanner = std::jthread([this](std::stop_token t) { poll(t); });
     }
@@ -711,9 +952,9 @@ public:
             co_return problem(e);
         }
         if (input.method == "POST" && input.op == "demand") co_return co_await demandPost(std::move(input));
-        auto& executor = input.cachedRead()                            ? cacheWorkers
+        auto& executor = input.cachedRead()                             ? cacheWorkers
                          : input.op == "metrics" || input.op == "ready" ? probeWorkers
-                                                                         : workers;
+                                                                        : workers;
         co_return co_await asio::co_spawn(executor, run(std::move(input)), asio::use_awaitable);
     }
 };
