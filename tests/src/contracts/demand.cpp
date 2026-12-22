@@ -15,7 +15,7 @@ protected:
     const std::string tx = "0x" + std::string(64, 'c'), other = "0x" + std::string(64, 'd');
     std::string hash = "0x" + std::string(64, '1');
     int requests = 0, traces = 0, maxScopes = 10;
-    bool empty = false, change = false, badTx = false;
+    bool empty = false, changeBlockHash = false, badTx = false;
     J single = {{"chain_id", 1}, {"height", 10}};
     J query = {{"chain_id", "1"}, {"height", "10"}};
 
@@ -49,7 +49,7 @@ protected:
             EXPECT_EQ(method, "trace_block");
             const auto h = number(p.at(0));
             auto result = J::array({call(h, false), call(h, true)});
-            if (change) hash = other;
+            if (changeBlockHash) hash = other;
             return result;
         };
         c.reference = c.rpc;
@@ -408,11 +408,11 @@ TEST_F(DemandIndex, ReorgInvalidatesDescendantsAndRejectsRacingWrite)
     post(single);
     single["height"] = 10;
     single["refresh"] = true;
-    change = true;
+    changeBlockHash = true;
     rejects([&] { post(single); }, 409, "reorg");
     EXPECT_EQ(demandStats(c).at("scopes"), 0);
     EXPECT_EQ(row(c.db, "SELECT count(*) n FROM evm_demand_items").at("n"), 0);
-    change = false;
+    changeBlockHash = false;
     EXPECT_EQ(post(single).at("anchor_hash"), other);
 }
 

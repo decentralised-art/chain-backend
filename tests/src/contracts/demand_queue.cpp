@@ -28,10 +28,16 @@ protected:
 
     void SetUp() override
     {
-        if constexpr (std::filesystem::path::preferred_separator != '/') GTEST_SKIP();
-        created = std::filesystem::create_directory(home);
-        ASSERT_TRUE(created);
-        std::filesystem::permissions(home, std::filesystem::perms::owner_all);
+        if constexpr (std::filesystem::path::preferred_separator == '/')
+        {
+            created = std::filesystem::create_directory(home);
+            ASSERT_TRUE(created);
+            std::filesystem::permissions(home, std::filesystem::perms::owner_all);
+        }
+        else
+        {
+            GTEST_SKIP() << "Handoff requires POSIX file permissions";
+        }
     }
     void TearDown() override
     {
