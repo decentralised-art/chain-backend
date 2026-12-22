@@ -8,6 +8,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -99,7 +100,7 @@ class RestoreProcess(unittest.TestCase):
 
     def row(self, table, sql):
         path = self.m.primary(self.m.active()) / d.PROJECT / table
-        with sqlite3.connect(path.as_uri() + '?immutable=1', uri=True) as db:
+        with closing(sqlite3.connect(path.as_uri() + '?immutable=1', uri=True)) as db, db:
             return db.execute(sql).fetchone()
 
     def test_supervised_upgrade_backup_and_rollback_on_real_http(self):
@@ -214,7 +215,7 @@ class RestoreProcess(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.m.restore(key)
         journal.with_suffix('.retained').rename(journal)
-        with sqlite3.connect(self.m.state/'guard/accounting.pin') as db:
+        with closing(sqlite3.connect(self.m.state/'guard/accounting.pin')) as db, db:
             db.execute("UPDATE rpc_guard SET sequence=0")
         with self.assertRaises(ValueError):
             self.m.restore(key)

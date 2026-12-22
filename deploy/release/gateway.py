@@ -82,6 +82,7 @@ backend reads
     server primary 127.0.0.1:{ports['primary']}
 
 backend standby
+    http-response set-header X-DCN-Reader 1
     server reader 127.0.0.1:{ports['reader']}
 """
 
@@ -153,6 +154,7 @@ def reader(profile):
         stamp = pack.pt_bootstrap_digest(package, current['current'])
         require(stamp, 'PT continuity requires a verified bootstrap package')
         env['DCN_PT_BOOTSTRAP_SHA256'] = stamp
+        env['DCN_PT_STANDBY'] = '1'
         dest = private(Path.cwd() / 'storage')
         registry_copy(manager.primary(current) / 'registry.sqlite', dest / 'registry.sqlite')
         port = ports['reader']

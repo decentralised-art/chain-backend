@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <exception>
 #include <format>
 #include <string_view>
@@ -165,6 +166,19 @@ namespace dcn::server
                 request.setPath(std::move(p));
             }
             const auto path = request.getPath().getFullPath();
+            // A temporary PT registry copy serves only idempotent lookups, even on its private socket.
+            static const bool ptReader = std::getenv("DCN_PT_STANDBY") != nullptr;
+            if(ptReader && (request.getMethod() != http::Method::GET ||
+                !(path == "/version" || path == "/formats" || path.starts_with("/connector/") ||
+                  path.starts_with("/transformation/") || path.starts_with("/format/"))))
+            {
+                response.setVersion("HTTP/1.1");
+                response.setCode(http::Code::NotFound);
+                response.setHeader(http::Header::Connection, "close");
+                response.setBodyWithContentLength("404 Not Found");
+                co_await writeData(sock, std::format("{}", response));
+                co_return;
+            }
             const bool mounted = _mounted && (path == _prefix || path.starts_with(_prefix + "/"));
             const auto body_limit = mounted ? _mounted_limit : _max_body_size;
             const http::Request & const_request = request;

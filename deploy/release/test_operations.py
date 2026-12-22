@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -77,7 +78,7 @@ class LocalOperator(unittest.TestCase):
         m, unit = self.m, self.unit
 
         def failed_migration():
-            with sqlite3.connect(self.primary/'registry.sqlite') as db:
+            with closing(sqlite3.connect(self.primary/'registry.sqlite')) as db, db:
                 db.execute("create table incompatible(id)")
             raise RuntimeError('failed smoke after DDL')
 
@@ -156,7 +157,7 @@ class LocalOperator(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.approve_pt(A)
         for folder, count in [(new, 1), (self.primary, 2)]:
-            with sqlite3.connect(folder/'registry.sqlite') as db:
+            with closing(sqlite3.connect(folder/'registry.sqlite')) as db, db:
                 self.assertEqual(db.execute('select count(*) from evidence').fetchone()[0], count)
         self.assertNotIn('pt_review', m.approve_pt(key))
 
@@ -191,10 +192,10 @@ class LocalOperator(unittest.TestCase):
         for name, table in [('guard/accounting.pin', 'rpc_guard'), ('accounting/rpc-accounts.sqlite', 'rpc_policy')]:
             path = self.home/name
             path.parent.mkdir()
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.executescript('CREATE TABLE '+table+'(id,instance,sequence); INSERT INTO '+table+' VALUES (1, "id",1)')
         self.assertEqual(attestation(self.home), ('id', 1))
-        with sqlite3.connect(self.home/'guard/accounting.pin') as db:
+        with closing(sqlite3.connect(self.home/'guard/accounting.pin')) as db, db:
             db.execute('UPDATE rpc_guard SET sequence=2')
         with self.assertRaises(ValueError):
             attestation(self.home)
