@@ -46,14 +46,15 @@ def expand_quality(db):
 def prepare_quality(manager, before, target):
     if manager.profile != 'contracts' or target == before['current']:
         return
+    # cycle() verified both manifests and stopped the primary before this step.
+    files = list(manager.primary(before).rglob('contracts.sqlite'))
+    if not files:
+        return
+
     def spec(sha):
         path = manager.store / sha / 'manifest.json'
         return json.loads(path.read_text())['submodules']['submodule/api-spec']
     if spec(before['current']) != TEAM_SPEC or spec(target) != QUALITY_SPEC:
-        return
-    # cycle() verified both manifests and stopped the primary before this step.
-    files = list(manager.primary(before).rglob('contracts.sqlite'))
-    if not files:
         return
     manager.backup()
     for path in files:
