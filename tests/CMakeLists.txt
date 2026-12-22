@@ -133,6 +133,7 @@ add_executable("${UNIT_TEST_TARGET}"
     "src/contracts/demand.cpp"
     "src/contracts/demand_queue.cpp"
     "src/contracts/parity_traces.cpp"
+    "src/contracts/quality.cpp"
     "src/contracts/rpc_budget.cpp"
     "src/contracts/tx_tests.cpp"
 
