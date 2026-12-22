@@ -158,7 +158,7 @@ namespace dcn::server
 
             // Parse headers first
             request = parse::parseRequestFromString(full_request_data);
-            if(_mounted && request.getPath().getFullPath().starts_with("/chain/"))
+            if((_mounted || _accept_chain_prefix) && request.getPath().getFullPath().starts_with("/chain/"))
             {
                 auto p = request.getPath().getFullPath().substr(6);
                 if(!request.getPath().getQuery().empty()) p += "?" + request.getPath().getQuery();

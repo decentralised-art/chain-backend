@@ -5,16 +5,35 @@ on:
 
 jobs:
   test-linux-debug:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      PYTHONDONTWRITEBYTECODE: "1"
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
         submodules: recursive
+        persist-credentials: false
 
+    - name: Verify PT and API gitlinks
+      run: python3 -B deploy/release/pack.py pins --clean
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
     - name: Install dependencies
-      run: sudo apt update && sudo apt install -y cmake build-essential libssl-dev npm
+      run: |
+        python3 -m pip install --disable-pip-version-check cmake==3.31.6
+        sudo apt-get update
+        sudo apt-get install -y g++-14 libssl-dev
 
     - name: Set up compiler cache
       uses: hendrikmuhs/ccache-action@v1.2

@@ -559,13 +559,18 @@ if(NOT NPM_EXECUTABLE)
     message(FATAL_ERROR "npm not found but required for PT npm install.")
 endif()
 
+if(DECENTRALISED_ART_USE_SUBMODULE_PT)
+    set(PT_NPM_INPUTS "${PT_SOLIDITY_DIR}/package.json" "${PT_SOLIDITY_DIR}/package-lock.json")
+endif()
 add_custom_command(
     OUTPUT ${PT_NPM_MARKER}
+    DEPENDS ${PT_NPM_INPUTS} "${CMAKE_SOURCE_DIR}/cmake/RunPTnpm.cmake"
     COMMAND ${CMAKE_COMMAND}
-        -DPT_SOLIDITY_DIR="${PT_SOLIDITY_DIR}"
-        -DNPM_EXECUTABLE="${NPM_EXECUTABLE}"
+        "-DPT_SOLIDITY_DIR=${PT_SOLIDITY_DIR}"
+        "-DNPM_EXECUTABLE=${NPM_EXECUTABLE}"
         -P "${CMAKE_SOURCE_DIR}/cmake/RunPTnpm.cmake"
     COMMAND ${CMAKE_COMMAND} -E touch "${PT_NPM_MARKER}"
+    VERBATIM
     COMMENT "Configuring PT repo"
 )
 

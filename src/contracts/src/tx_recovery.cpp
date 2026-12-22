@@ -138,9 +138,11 @@ bool acceptable(const J& record)
     return state == "mined" || state == "reverted" || state == "replaced";
 }
 
-bool portableRestore(Context& c, const J& ack, const J& owner, const J& records, const J& start)
+bool acknowledges(const Context& c, const J& ack, const J& owner)
 {
-    if (!ack.is_object() || c.allowlist.empty() || !ack.contains("nonces") || !ack.at("nonces").is_object())
+    if (!ack.is_object() || !ack.contains("nonces") || !ack.at("nonces").is_object() ||
+        !ack.contains("chain_id") || !ack.at("chain_id").is_number_integer() ||
+        !owner.at("hold").is_string() || owner.at("hold").get_ref<const string&>().empty())
         return false;
     J expected = {{"hold", owner.at("hold")},
                   {"uuid", owner.at("uuid")},
@@ -150,6 +152,12 @@ bool portableRestore(Context& c, const J& ack, const J& owner, const J& records,
                   {"mcp_reconciled", true}};
     for (const auto& [key, value] : expected.items())
         if (!ack.contains(key) || ack.at(key) != value) return false;
+    return true;
+}
+
+bool portableRestore(Context& c, const J& records, const J& start)
+{
+    if (c.allowlist.empty() || !c.reference) return false;
     for (const auto& record : records)
         if (!c.allowlist.contains(record.at("sender").get<string>())) return false;
     J index = historyStatus(c);
@@ -170,6 +178,47 @@ bool portableRestore(Context& c, const J& ack, const J& owner, const J& records,
     )SQL",
                {c.chainId})
         .is_null();
+}
+
+bool cacheOnlyRestore(Context& c)
+{
+    // A receipts-v1 cache cannot prove execution coverage or reconcile a sender.
+    // Only an empty writer journal can be acknowledged without contacting the chain.
+    if (!c.receiptsOnly || c.genesisHash.empty()) return false;
+    verifyHistoryPolicy(c);
+    for (const string name : tables)
+    {
+        const string condition = name == "evm_anchor_revision" ? " WHERE revision<>0 OR verified<>0" : "";
+        for (const string prefix : {"main.", "guard.safe_"})
+            if (!row(c.db, "SELECT 1 FROM " + prefix + name + condition + " LIMIT 1").is_null()) return false;
+    }
+    return true;
+}
+
+void advanceGuard(sqlite3* db, const J& safe)
+{
+    require(safe.at("seq") < 9007199254740991LL, "Journal sequence exhausted");
+    sql(db, "UPDATE guard.safe_state SET seq=seq+1 WHERE uuid=? AND seq=?", {safe.at("uuid"), safe.at("seq")});
+    require(sqlite3_changes(db) == 1, "Could not record restore decision");
+}
+
+void releaseHold(Context& c, const J& owner)
+{
+    // Advance both sequences on consumption. Restoring even an unmarked copy from
+    // before acknowledgement will now issue a new challenge from the newer mirror.
+    atomic(c.db,
+           [&]
+           {
+               const auto safe = lineage(c.db, "guard.safe_state");
+               require(!safe.is_null() && safe.at("project") == c.project && safe.at("chain") == c.chainId &&
+                           safe.at("genesis") == c.genesisHash && safe.at("uuid") == owner.at("uuid") &&
+                           safe.at("seq") == owner.at("seq"),
+                       "Independent journal changed during reconciliation");
+               sql(c.db, "UPDATE main.evm_lineage SET hold=NULL,seq=seq+1 WHERE uuid=? AND hold=? AND seq=?",
+                   {owner.at("uuid"), owner.at("hold"), owner.at("seq")});
+               require(sqlite3_changes(c.db) == 1, "Restore challenge changed during reconciliation");
+               advanceGuard(c.db, safe);
+           });
 }
 } // namespace
 
@@ -192,7 +241,7 @@ void attachRecovery(Context& c, const string& journalPath, bool startup)
     bool fresh = prior.is_null();
     bool restore = !row(db, "SELECT 1 FROM main.evm_restore").is_null();
     require(startup || (!fresh && !restore), "Startup reconciliation required");
-    require(!fresh || !restore || c.chainId == 31337, "Cannot reconcile restore without journal identifier");
+    require(!fresh || !restore, "Cannot reconcile restore without journal identifier");
     auto file = std::filesystem::absolute(journalPath);
     native::privateSQLiteFile(file, fresh);
     sql(db, "ATTACH DATABASE ? AS guard", {file.string()});
@@ -228,7 +277,11 @@ void attachRecovery(Context& c, const string& journalPath, bool startup)
                 sql(db, "DELETE FROM main." + it->name);
             for (const auto& replica : copies)
                 replica.restore(db);
-            sql(db, "UPDATE main.evm_lineage SET seq=?,hold=?", {safe.at("seq"), newId()});
+            // Mirror triggers are installed only after restoring the rows. Record the
+            // challenge itself so that a pre-hold primary cannot silently undo it.
+            sql(db, "UPDATE main.evm_lineage SET seq=?+1,hold=?", {safe.at("seq"), newId()});
+            require(sqlite3_changes(db) == 1, "Could not record restore challenge");
+            advanceGuard(db, safe);
             require(row(db, "PRAGMA main.foreign_key_check").is_null(), "Inconsistent restored state");
         }
         if (restore) sql(db, "DELETE FROM main.evm_restore");
@@ -256,11 +309,20 @@ void attachRecovery(Context& c, const string& journalPath, bool startup)
     }
 }
 
-void reconcileRestore(Context& c, const std::set<string>& pt, const J& ack)
+void reconcileRestore(Context& c, const std::set<string>& pt, const J& ack, bool onDemand)
 {
     auto owner = lineage(c.db, "main.evm_lineage");
     if (owner.is_null() || owner.at("hold").is_null()) return;
+    const bool enabled = c.relay;
     c.relay = false;
+    if (enabled || !acknowledges(c, ack, owner)) return;
+    const auto& nonces = ack.at("nonces");
+    if (onDemand)
+    {
+        if (pt.empty() && c.allowlist.empty() && nonces.empty() && cacheOnlyRestore(c)) releaseHold(c, owner);
+        return;
+    }
+    if (!row(c.db, "SELECT 1 FROM evm_recovery LIMIT 1").is_null()) return;
     auto wallets = c.allowlist;
     for (const auto& raw : pt)
         if (!wallets.insert(address(raw)).second) return;
@@ -276,22 +338,27 @@ void reconcileRestore(Context& c, const std::set<string>& pt, const J& ack)
         if (!record.at("tx_hash").is_null() && !acceptable(record) && record.at("state") != "prepared") return;
         wallets.insert(address(record.at("sender")));
     }
+    if (nonces.size() != wallets.size()) return;
     const auto height = tx::verifyChain(c, true);
     auto start = header(c.rpc, height);
-    if (c.chainId != 31337 && !portableRestore(c, ack, owner, records, start)) return;
+    if (c.reference && header(c.reference, height).at("hash") != start.at("hash")) return;
+    if (c.chainId != 31337 && !portableRestore(c, records, start)) return;
     assertCatalogue(c);
     for (const auto& wallet : wallets)
     {
         const auto latest = number(c.rpc("eth_getTransactionCount", {wallet, "latest"}));
         if (number(c.rpc("eth_getTransactionCount", {wallet, "pending"})) != latest) return;
-        if (c.chainId != 31337 && (!ack.at("nonces").contains(wallet) || ack.at("nonces").at(wallet) != latest)) return;
-        if (c.reference && number(c.reference("eth_getTransactionCount", {wallet, "latest"})) != latest) return;
+        if (!nonces.contains(wallet) || !nonces.at(wallet).is_number_integer() || nonces.at(wallet) != latest) return;
+        if (c.reference && (number(c.reference("eth_getTransactionCount", {wallet, "latest"})) != latest ||
+                            number(c.reference("eth_getTransactionCount", {wallet, "pending"})) != latest))
+            return;
         for (const auto& record : records)
             if (record.at("sender").get<string>() == wallet && acceptable(record) && record.at("nonce") >= latest)
                 return;
     }
-    if (tx::verifyChain(c, true) != height || header(c.rpc, height).at("hash") != start.at("hash")) return;
-    sql(c.db, "UPDATE main.evm_lineage SET hold=NULL WHERE hold=? AND seq=?", {owner.at("hold"), owner.at("seq")});
-    if (sqlite3_changes(c.db) == 1) c.relay = true;
+    if (tx::verifyChain(c, true) != height || header(c.rpc, height).at("hash") != start.at("hash") ||
+        (c.reference && header(c.reference, height).at("hash") != start.at("hash")))
+        return;
+    releaseHold(c, owner);
 }
 } // namespace dcn::contracts

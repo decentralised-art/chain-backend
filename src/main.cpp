@@ -6,7 +6,9 @@
 #include "registry_projector.hpp"
 #include "rpc.hpp"
 #include <array>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <sstream>
 #include <string_view>
 
@@ -613,16 +615,91 @@ static asio::awaitable<std::expected<ChainDeployment, std::string>> _resolveChai
     co_return deployment;
 }
 
+static bool _mountContracts(dcn::server::Server & server, const dcn::config::Config & cfg)
+{
+    try
+    {
+        dcn::contracts::mount(server, cfg.events_chain_id, cfg.port);
+        return true;
+    }
+    catch(const dcn::contracts::Error & error)
+    {
+        spdlog::error("Contracts setup error [{}] {}", error.code, error.what());
+    }
+    catch(const std::exception &)
+    {
+        spdlog::error("Contracts initialization failed. Check project, local database and RPC settings.");
+    }
+    return false;
+}
+
+// Enter before reading any PT secrets, opening PT storage or starting its EVM.
+static int _runContracts(const dcn::config::Config & cfg)
+{
+    try
+    {
+        asio::io_context io_context;
+        dcn::server::Server server(io_context, {asio::ip::address_v4::loopback(), asio::ip::port_type(cfg.port)});
+        if(!_mountContracts(server, cfg)) return 1;
+        server.setIdleInterval(5000ms);
+        server.setMaxBodySize(cfg.max_request_body_size);
+
+        dcn::async::SignalWorker signal_worker(
+            io_context, _configureShutdownSignals(), [&server]() { return server.close(); }, {});
+        signal_worker.start();
+        bool failed = false;
+        asio::co_spawn(io_context, server.listen(), [&io_context, &failed](std::exception_ptr error)
+        {
+            if(error)
+            {
+                failed = true;
+                dcn::utils::logException(error, "Contracts listener failed");
+                io_context.stop();
+            }
+        });
+        io_context.run();
+        return failed ? 1 : 0;
+    }
+    catch(const std::exception &)
+    {
+        spdlog::error("Contracts server failed. Check the loopback port and service configuration.");
+        return 1;
+    }
+}
+
 int main(int argc, char* argv[])
 {
+    const auto * configured_mode = std::getenv("DCN_SERVICE_MODE");
+    const std::string_view mode = configured_mode ? configured_mode : "combined";
+    if(mode != "pt" && mode != "contracts" && mode != "combined")
+    {
+        spdlog::error("DCN_SERVICE_MODE must be pt, contracts or combined");
+        return 1;
+    }
+    const auto * configured_recovery = std::getenv("DCN_RECOVERY_READ_ONLY");
+    const std::string_view recovery = configured_recovery ? configured_recovery : "0";
+    if(recovery != "0" && recovery != "1")
+    {
+        spdlog::error("DCN_RECOVERY_READ_ONLY must be 0 or 1");
+        return 1;
+    }
+    if(mode == "pt" && recovery == "1")
+    {
+        spdlog::error("PT has no read-only recovery profile. Use the contracts service for snapshot recovery.");
+        return 1;
+    }
+    // Recovery must never open the writable PT registry, even for an older combined launcher.
+    const bool contracts_only = mode == "contracts" || recovery == "1";
     dcn::config::Config cfg;
     cfg.bin_path = std::filesystem::path(argv[0]).parent_path();
-    cfg.logs_path = cfg.bin_path.parent_path() / "logs";
+    const auto state_root = mode == "pt" ? std::filesystem::current_path() : cfg.bin_path.parent_path();
+    cfg.logs_path = state_root / "logs";
     cfg.resources_path = cfg.bin_path.parent_path() / "resources";
-    cfg.storage_path = cfg.bin_path.parent_path() / "storage";
+    cfg.storage_path = state_root / "storage";
 
     const bool terminal_configured = dcn::native::configureTerminal();
-    _configureLogger(cfg.logs_path);
+    // The standalone Contracts service logs to stdout, including for a read-only snapshot.
+    if(!contracts_only) _configureLogger(cfg.logs_path);
 
     if(!terminal_configured)
     {
@@ -701,6 +778,9 @@ int main(int argc, char* argv[])
 
     if(arg_parser.getArg<bool>("--help").value_or(false) || arg_parser.getArg<bool>("-h").value_or(false))
     {
+        std::printf("DCN_SERVICE_MODE=combined (default), pt or contracts. Separate services listen on 127.0.0.1.\n"
+                    "PT uses storage/ and logs/ under its working directory. Contracts requires absolute "
+                    "DCN_CONTRACTS_DIR and DCN_JOURNAL_DIR. Recovery only serves Contracts.\n");
         std::printf("%s", arg_parser.constructHelpMessage().c_str());
         return 0;
     }
@@ -715,6 +795,55 @@ int main(int argc, char* argv[])
     {
         spdlog::error("--max-request-body must be a positive number of bytes");
         return 1;
+    }
+
+    const auto events_chain_id = dcn::parse::parseUint64Decimal(arg_parser.getArg<std::string>("--events-chain-id").value_or("1"));
+    if(!events_chain_id || *events_chain_id == 0)
+    {
+        spdlog::error("--events-chain-id must be a positive integer");
+        return 1;
+    }
+    cfg.events_chain_id = *events_chain_id;
+
+    if((mode != "combined" || contracts_only) && (cfg.port == 0 || cfg.port > 65535))
+    {
+        spdlog::error("--port must be between 1 and 65535 for a separate service");
+        return 1;
+    }
+    if(contracts_only)
+    {
+        const auto * rpc = std::getenv("DCN_CONTRACTS_RPC");
+        if(!rpc || !*rpc)
+        {
+            spdlog::error("The contracts service requires DCN_CONTRACTS_RPC");
+            return 1;
+        }
+        if(mode == "contracts")
+        {
+            for(const auto * name : {"DCN_CONTRACTS_DIR", "DCN_JOURNAL_DIR"})
+            {
+                const auto * value = std::getenv(name);
+                if(!value || !std::filesystem::path(value).is_absolute())
+                {
+                    spdlog::error("The contracts service requires an absolute {}", name);
+                    return 1;
+                }
+            }
+        }
+        return _runContracts(cfg);
+    }
+    if(mode == "pt")
+    {
+        // A PT generation is backed up as a single storage tree under WorkingDirectory.
+        for(const auto * option : {"--registry-db", "--events-db", "--feed-db",
+                                   "--feed-archive-root", "--deployment-manifest"})
+        {
+            if(arg_parser.getArg<std::filesystem::path>(option))
+            {
+                spdlog::error("{} cannot override storage in the pt service", option);
+                return 1;
+            }
+        }
     }
 
     if(const auto auth_origin_arg = arg_parser.getArg<std::string>("--auth-origin"))
@@ -748,14 +877,6 @@ int main(int argc, char* argv[])
         spdlog::warn("No --auth-secret-env given: access tokens and sign-in nonces are signed with a per-process key, "
             "so they do not survive a restart and are not accepted by another instance");
     }
-
-    const auto events_chain_id = dcn::parse::parseUint64Decimal(arg_parser.getArg<std::string>("--events-chain-id").value_or("1"));
-    if(!events_chain_id || *events_chain_id == 0)
-    {
-        spdlog::error("--events-chain-id must be a positive integer");
-        return 1;
-    }
-    cfg.events_chain_id = *events_chain_id;
 
     cfg.chain_ingestion.poll_interval_ms = arg_parser.getArg<unsigned int>("--chain-poll-ms").value_or(60000);
     cfg.chain_ingestion.confirmations = arg_parser.getArg<unsigned int>("--chain-confirmations").value_or(12);
@@ -920,26 +1041,11 @@ int main(int argc, char* argv[])
     }
     dcn::auth::AuthManager & auth_manager = *auth_manager_storage;
 
-    const bool unified = dcn::contracts::enabled();
-    const auto bind_address = unified ? asio::ip::address_v4::loopback() : asio::ip::address_v4::any();
+    const bool unified = mode == "combined" && dcn::contracts::enabled();
+    const auto bind_address = mode == "pt" || unified ? asio::ip::address_v4::loopback() : asio::ip::address_v4::any();
     dcn::server::Server server(io_context, {bind_address, asio::ip::port_type(cfg.port)});
-    if(unified)
-    {
-        try
-        {
-            dcn::contracts::mount(server, cfg.events_chain_id, cfg.port);
-        }
-        catch(const dcn::contracts::Error & error)
-        {
-            spdlog::error("Contracts setup error [{}] {}", error.code, error.what());
-            return 1;
-        }
-        catch(const std::exception &)
-        {
-            spdlog::error("Contracts initialization failed. Check project, local database and RPC settings.");
-            return 1;
-        }
-    }
+    if(mode == "pt") server.acceptChainPrefix();
+    if(unified && !_mountContracts(server, cfg)) return 1;
 
     server.setIdleInterval(5000ms);
     server.setMaxBodySize(cfg.max_request_body_size);

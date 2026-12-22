@@ -98,6 +98,32 @@ protected:
 
     void TearDown() override { EXPECT_EQ(sqlite3_close(c.db), SQLITE_OK); }
 
+    J approval(const J& nonces)
+    {
+        auto ack = row(c.db, "SELECT uuid,hold FROM evm_lineage");
+        ack.update({{"project", c.project}, {"chain_id", c.chainId}, {"pt_reconciled", true},
+                    {"mcp_reconciled", true}, {"nonces", nonces}});
+        return ack;
+    }
+
+    void expectBlocked(const string& code)
+    {
+        EXPECT_FALSE(c.relay);
+        for (const string path : {"/prepare", "/send"})
+        {
+            try
+            {
+                transactions(c, path, J::object());
+                FAIL() << path;
+            }
+            catch (const Error& e)
+            {
+                EXPECT_EQ(e.code, code);
+                EXPECT_EQ(e.status, 503);
+            }
+        }
+    }
+
     J state(const J& proposal) { return transactions(c, "/status", {{"chain_id", 31337}, {"id", proposal.at("id")}}); }
 
     void include()
@@ -404,12 +430,17 @@ TEST_F(ContractsTransactions, DiskJournalRestoresIndependentDecisionsAndRejectsM
     EXPECT_FALSE(c.relay);
     EXPECT_EQ(deployment(c, deployed).at("tx_hash"), hash);
     EXPECT_EQ(state(proposal).at("attempts"), 1);
-    EXPECT_THROW(transactions(c, "/prepare", spec), Error);
+    expectBlocked("recovery_blocked");
+    const auto ack = approval({{sender, 1}});
     pending = 0;
-    reconcileRestore(c, {}, nullptr);
-    EXPECT_FALSE(c.relay);
+    reconcileRestore(c, {}, ack);
+    expectBlocked("recovery_blocked");
     pending = 1;
     reconcileRestore(c, {}, nullptr);
+    expectBlocked("recovery_blocked");
+    reconcileRestore(c, {}, ack);
+    expectBlocked("relay_disabled");
+    open(true);
     EXPECT_TRUE(c.relay);
     EXPECT_EQ(transactions(c, "/prepare", spec), proposal);
     EXPECT_EQ(sends, 1);
@@ -421,6 +452,202 @@ TEST_F(ContractsTransactions, DiskJournalRestoresIndependentDecisionsAndRejectsM
     ASSERT_EQ(sqlite3_close(c.db), SQLITE_OK);
     c.db = nullptr;
     ASSERT_EQ(sqlite3_open(":memory:", &c.db), SQLITE_OK);
+}
+
+class ContractsRecovery : public ContractsTransactions
+{
+protected:
+    const std::filesystem::path directory =
+        std::filesystem::path(DECENTRALISED_ART_TEST_BINARY_DIR) / ("tx-ack-" + tx::hex(crypto::randomBytes(12)));
+
+    void SetUp() override
+    {
+        ContractsTransactions::SetUp();
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        std::filesystem::permissions(directory, std::filesystem::perms::owner_all);
+        c.chainId = 1;
+        c.genesisHash = head;
+        c.startBlock = 1;
+        c.rpc = [mock = c.rpc](const string& method, const J& params) -> J
+        {
+            if (method == "eth_chainId") return "0x1";
+            if (method == "eth_getBlockByNumber" && params[0] == "0x0") return {{"number", "0x0"}, {"hash", head}};
+            return mock(method, params);
+        };
+        c.reference = c.rpc;
+    }
+
+    void TearDown() override
+    {
+        EXPECT_EQ(sends, 0);
+        ContractsTransactions::TearDown();
+        std::error_code ec;
+        std::filesystem::remove_all(directory, ec);
+    }
+
+    void reopen(bool relay = false)
+    {
+        ASSERT_EQ(sqlite3_close(c.db), SQLITE_OK);
+        c.db = nullptr;
+        ASSERT_EQ(sqlite3_open((directory / "main.sqlite").string().c_str(), &c.db), SQLITE_OK);
+        initTransactions(c);
+        initGraph(c);
+        initHistory(c);
+        c.relay = relay;
+        attachRecovery(c, (directory / "independent.sqlite").string(), true);
+    }
+
+    void restore()
+    {
+        sql(c.db, "INSERT INTO evm_restore VALUES(1)");
+        reopen();
+        expectBlocked("recovery_blocked");
+    }
+
+    void fullRestore()
+    {
+        c.profileEnabled = true;
+        c.allowlist = {sender};
+        reopen();
+        sql(c.db, "INSERT INTO evm_history_blocks VALUES(1,1,?,?,0,100)", {head, head});
+        sql(c.db, "INSERT INTO evm_graph_tip VALUES(1,1,?)", {head});
+        restore();
+    }
+
+    void unresolved()
+    {
+        const J payload = {{"transaction", {{"from", sender}, {"nonce", 0}}}};
+        sql(c.db, "INSERT INTO evm_intents VALUES('unknown',1,100,?,?)", {payload.dump(), hash});
+        sql(c.db, "INSERT INTO evm_outcomes VALUES ('unknown','unknown',NULL,0)");
+    }
+};
+
+TEST_F(ContractsRecovery, UnmarkedPreHoldPrimaryCannotBypassRecovery)
+{
+    c.receiptsOnly = true;
+    reopen();
+    const auto prior = row(c.db, "SELECT seq FROM evm_lineage").at("seq").get<int64_t>();
+    restore();
+    const auto first = row(c.db, "SELECT seq,hold FROM evm_lineage");
+    EXPECT_EQ(first.at("seq"), prior + 1);
+    EXPECT_EQ(row(c.db, "SELECT seq FROM guard.safe_state").at("seq"), prior + 1);
+    // The pre-restore snapshot had identical decision rows, no hold and an older sequence.
+    sql(c.db, "UPDATE evm_lineage SET seq=?,hold=NULL", {prior});
+    reopen(true);
+    expectBlocked("recovery_blocked");
+    const auto second = row(c.db, "SELECT seq,hold FROM evm_lineage");
+    EXPECT_NE(first.at("hold"), second.at("hold"));
+    EXPECT_EQ(second.at("seq"), prior + 2);
+    EXPECT_EQ(row(c.db, "SELECT seq FROM guard.safe_state").at("seq"), prior + 2);
+    reopen();
+    EXPECT_EQ(row(c.db, "SELECT seq,hold FROM evm_lineage"), second);
+    EXPECT_EQ(row(c.db, "SELECT seq FROM guard.safe_state").at("seq"), prior + 2);
+}
+
+TEST_F(ContractsRecovery, AckIsBoundToOneChallengeAndCannotEnableRelay)
+{
+    fullRestore();
+    const std::set<string> pt {deployed};
+    const auto ack = approval({{sender, 0}, {deployed, 0}});
+    for (const string field : {"project", "uuid", "hold", "chain_id", "pt_reconciled", "mcp_reconciled", "nonces"})
+    {
+        auto wrong = ack;
+        wrong[field] = false;
+        reconcileRestore(c, pt, wrong);
+        expectBlocked("recovery_blocked");
+    }
+    reconcileRestore(c, pt, approval({{sender, 0}}));
+    reconcileRestore(c, {sender}, approval({{sender, 0}}));
+    reconcileRestore(c, pt, approval({{sender, 0}, {deployed, 1}}));
+    expectBlocked("recovery_blocked");
+    c.relay = true;
+    reconcileRestore(c, pt, ack);
+    expectBlocked("recovery_blocked");
+    reopen(true);
+    expectBlocked("recovery_blocked");
+    EXPECT_EQ(approval(ack.at("nonces")), ack);
+    const auto before = row(c.db, "SELECT seq FROM evm_lineage").at("seq").get<int64_t>();
+    sql(c.db, "CREATE TEMP TRIGGER fail_release BEFORE UPDATE ON guard.safe_state "
+              "BEGIN SELECT RAISE(ABORT,'interrupted'); END");
+    EXPECT_THROW(reconcileRestore(c, pt, ack), std::runtime_error);
+    expectBlocked("recovery_blocked");
+    reopen();
+    reconcileRestore(c, pt, ack);
+    expectBlocked("relay_disabled");
+    EXPECT_EQ(row(c.db, "SELECT seq FROM evm_lineage").at("seq"), before + 1);
+    EXPECT_EQ(row(c.db, "SELECT seq FROM guard.safe_state").at("seq"), before + 1);
+    reopen();
+    expectBlocked("relay_disabled");
+    reopen(true);
+    EXPECT_TRUE(c.relay);
+    // Replaying the pre-ACK primary, even without an explicit restore marker, must reissue the challenge.
+    sql(c.db, "UPDATE evm_lineage SET seq=?,hold=?", {before, ack.at("hold")});
+    reopen(true);
+    EXPECT_NE(approval(ack.at("nonces")).at("hold"), ack.at("hold"));
+    reconcileRestore(c, pt, ack);
+    expectBlocked("recovery_blocked");
+}
+
+TEST_F(ContractsRecovery, AckRequiresStableCanonicalTipBothNonceViewsAndSettledDecisions)
+{
+    fullRestore();
+    const auto ack = approval({{sender, 0}});
+    branch = forkHash;
+    reconcileRestore(c, {}, ack);
+    expectBlocked("recovery_blocked");
+    branch = head;
+    c.reference = [mock = c.rpc](const string& method, const J& params) -> J
+    {
+        if (method == "eth_getTransactionCount" && params[1] == "pending") return "0x1";
+        return mock(method, params);
+    };
+    reconcileRestore(c, {}, ack);
+    expectBlocked("recovery_blocked");
+    c.reference = [this, mock = c.rpc](const string& method, const J& params) -> J
+    {
+        if (method == "eth_getTransactionCount" && params[1] == "pending") branch = forkHash;
+        return mock(method, params);
+    };
+    reconcileRestore(c, {}, ack);
+    EXPECT_EQ(branch, forkHash);
+    expectBlocked("recovery_blocked");
+    branch = head;
+    c.reference = c.rpc;
+    unresolved();
+    restore();
+    reconcileRestore(c, {}, approval({{sender, 0}}));
+    expectBlocked("recovery_blocked");
+}
+
+TEST_F(ContractsRecovery, OnDemandAcknowledgesOnlyEmptyWriterStateOffline)
+{
+    c.receiptsOnly = true;
+    c.rpc = c.reference = [](const string& method, const J&) -> J
+    {
+        ADD_FAILURE() << "Unexpected RPC " << method;
+        return nullptr;
+    };
+    reopen();
+    restore();
+    const auto ack = approval(J::object());
+    reconcileRestore(c, {sender}, ack, true);
+    reconcileRestore(c, {}, approval({{sender, 0}}), true);
+    c.allowlist = {sender};
+    reconcileRestore(c, {}, ack, true);
+    expectBlocked("recovery_blocked");
+    c.allowlist.clear();
+    reopen();
+    reconcileRestore(c, {}, ack, true);
+    expectBlocked("relay_disabled");
+    reopen();
+    expectBlocked("relay_disabled");
+    restore();
+    reconcileRestore(c, {}, ack, true);
+    expectBlocked("recovery_blocked");
+    unresolved();
+    restore();
+    reconcileRestore(c, {}, approval(J::object()), true);
+    expectBlocked("recovery_blocked");
 }
 } // namespace
 } // namespace dcn::contracts

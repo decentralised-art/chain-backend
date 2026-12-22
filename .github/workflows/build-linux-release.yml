@@ -1,43 +1,109 @@
-name: Build (linux-x64 Release)
+name: Verify Linux x86_64 release directory
 
 on:
+  workflow_call:
+    inputs:
+      retain-artifact:
+        type: boolean
+        default: false
+  workflow_dispatch:
   workflow_run:
     workflows: ["Test (linux Debug)"]
     types: [completed]
-    branches: [ main ]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  build-linux-release:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
-
+  verify-linux-release:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      CC: gcc-14
+      CXX: g++-14
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        submodules: recursive
-    
-    - name: Install dependencies
-      run: sudo apt update && sudo apt install -y cmake build-essential libssl-dev npm
+      - name: Check out the tested commit and its recorded submodules
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          submodules: recursive
+          persist-credentials: false
 
-    - name: Set up compiler cache
-      uses: hendrikmuhs/ccache-action@v1.2
-      with:
-        variant: sccache
-        key: ${{ github.job }}
-        max-size: 2G
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check the release source
+        run: |
+          python3 -B deploy/release/pack.py pins --clean
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+          python3 -m pip install --disable-pip-version-check cmake==3.31.6
+          sudo apt-get update
+          sudo apt-get install -y g++-14 libssl-dev
+          systemd-analyze verify --man=no deploy/systemd/dcn@.service deploy/systemd/dcn-backup@.{service,timer} \
+            deploy/systemd/decentralised-art-chain-backend.service
 
-    - name: Configure and build (RelWithDebInfo)
-      run: |
-        cmake -S . -B build-linux-release -DCMAKE_C_FLAGS=-m64 -DCMAKE_CXX_FLAGS=-m64 -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_INSTALL_PREFIX=install -DCMAKE_BUILD_TYPE=RelWithDebInfo 
-        cmake --build build-linux-release --config RelWithDebInfo --target install -j 4
+      - name: Build and install the pinned runtime
+        run: |
+          cmake -S . -B build-agent \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install-agent" \
+            -DCMAKE_C_FLAGS="-m64 -ffile-prefix-map=$PWD=." \
+            -DCMAKE_CXX_FLAGS="-m64 -ffile-prefix-map=$PWD=." \
+            -DDECENTRALISED_ART_USE_SUBMODULE_PT=ON \
+            -DDECENTRALISED_ART_BUILD_TESTS=ON
+          cmake --build build-agent --config RelWithDebInfo --target DecentralisedArtServerTests DecentralisedArtServer
+          ctest --test-dir build-agent/tests -C RelWithDebInfo -j 2 --output-on-failure --no-tests=error
+          cmake --build build-agent --config RelWithDebInfo --target install
 
-    - name: Pack install directory into tarball
-      run: |
-        tar -czf chain-backend-linux-x64.tar.gz -C install .
+      - name: Compare two independently packaged runtime directories
+        run: |
+          package="$RUNNER_TEMP/dcn-release"
+          other="$RUNNER_TEMP/dcn-comparison"
+          python3 -B deploy/release/pack.py create --install install-agent --out "$package"
+          python3 -B deploy/release/pack.py create --install install-agent --out "$other"
+          python3 -B deploy/release/pack.py compare "$package" "$other"
+          cmp "$package/manifest.json" "$other/manifest.json"
+          echo "DCN_RELEASE_ROOT=$package" >> "$GITHUB_ENV"
+          echo "DCN_MANIFEST_SHA256=$(sha256sum "$package/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: chain-backend-linux-x64
-        path: chain-backend-linux-x64.tar.gz
+      - name: Exercise the packaged server outside the checkout with loopback fixtures
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$GITHUB_WORKSPACE/deploy/free_rpc:$GITHUB_WORKSPACE/deploy/release"
+          unset DCN_REPLAY
+          cd "$RUNNER_TEMP"
+          python3 -B "$GITHUB_WORKSPACE/deploy/release/pack.py" verify "$DCN_RELEASE_ROOT" --sha256 "$DCN_MANIFEST_SHA256"
+          "$DCN_RELEASE_ROOT/bin/solc-static-linux" --version | grep -F '0.8.30'
+          (cd "$DCN_RELEASE_ROOT/pt" && ../bin/solc-static-linux --base-path . --include-path node_modules \
+            --abi -o "$RUNNER_TEMP/pt-sanity" contracts/*/*.sol)
+          ldd "$DCN_RELEASE_ROOT/bin/DecentralisedArtServer" | tee runtime-libraries.txt
+          if grep -F 'not found' runtime-libraries.txt; then exit 1; fi
+          grep -F 'libevmone.so' runtime-libraries.txt | grep -F "$DCN_RELEASE_ROOT/"
+          python3 -B -m unittest discover -s "$GITHUB_WORKSPACE/deploy/free_rpc" -p 'test_*.py' -v
+          python3 -B -m unittest discover -s "$GITHUB_WORKSPACE/deploy/release" -p 'test_*.py' -v
+          python3 -B "$GITHUB_WORKSPACE/deploy/release/pack.py" verify "$DCN_RELEASE_ROOT" --sha256 "$DCN_MANIFEST_SHA256"
+
+      - name: Seal the verified runtime for manual promotion
+        if: inputs.retain-artifact
+        run: |
+          set -euo pipefail
+          python3 -B deploy/release/pack.py verify "$DCN_RELEASE_ROOT" --sha256 "$DCN_MANIFEST_SHA256"
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+            -C "$DCN_RELEASE_ROOT" -cf - . | gzip -n > "$RUNNER_TEMP/dcn-linux.tar.gz"
+          echo "Manifest SHA-256 \`$DCN_MANIFEST_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "$RUNNER_TEMP/dcn-linux.tar.gz" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the package in the workflow run
+        if: inputs.retain-artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dcn-linux-x86_64
+          path: ${{ runner.temp }}/dcn-linux.tar.gz
+          if-no-files-found: error
+          retention-days: 7

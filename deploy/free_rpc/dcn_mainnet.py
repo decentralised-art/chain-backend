@@ -93,6 +93,16 @@ def rpc_api(port, token, path, body=None):
 
 
 def runtime(home):
+    package = os.environ.get("DCN_RELEASE_ROOT")
+    if package:
+        # The combined test process stores PT files next to its executable.
+        # Each replay gets a disposable runtime, separate from the verified package.
+        release = Path(package).resolve(strict=True)
+        for directory in ("bin", "lib", "pt", "resources"):
+            if directory == "lib" and not (release / directory).exists():
+                continue
+            shutil.copytree(release / directory, home / directory)
+        return home / "bin" / "DecentralisedArtServer"
     build = ROOT / "build-agent"
     binaries = home / "bin"
     binaries.mkdir()

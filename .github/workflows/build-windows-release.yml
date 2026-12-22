@@ -15,7 +15,11 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
+        ref: ${{ github.event.workflow_run.head_sha }}
         submodules: recursive
+        persist-credentials: false
+    - name: Verify PT and API gitlinks
+      run: python -B deploy/release/pack.py pins
 
     - name: Set up MSVC environment
       uses: ilammy/msvc-dev-cmd@v1

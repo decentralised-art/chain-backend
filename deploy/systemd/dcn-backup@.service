@@ -1,0 +1,12 @@
+[Unit]
+Description=Quiesce one DCN instance for a consistent private snapshot
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/dcn/probe-%i.env
+ExecStartPre=/usr/bin/systemctl --user is-active dcn@%i.service
+ExecStart=/usr/bin/python3 -E -s -B %h/.local/lib/dcn/rollout.py %i backup
+TimeoutStartSec=30min
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0

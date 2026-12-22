@@ -4,7 +4,8 @@
 Run with the MCP interpreter and installed Hardhat dependencies:
     python3 -B contracts/scripts/native-mcp.py --mcp ../mcp
 
-The test starts a new loopback Hardhat chain and one DecentralisedArtServer.
+The test starts a new loopback Hardhat chain and one DecentralisedArtServer
+or two isolated instances of the same binary with --split.
 All accounts, approvals, databases, logs and deployment records are disposable.
 """
 import argparse
@@ -64,11 +65,13 @@ def child(argv, **kwargs):
             process.stdout.close()
 
 
-def wait_for_backend(proc, env, log, private_key):
+def wait_for_backend(proc, env, log, private_key, pt=None):
     deadline = time.monotonic() + 120
     with requests.Session() as client:
         client.trust_env = False
         while proc.poll() is None and time.monotonic() < deadline:
+            if pt and pt.poll() is not None:
+                break
             try:
                 reply = client.get(env["API_BASE"] + "/version", timeout=2, allow_redirects=False)
                 if reply.status_code == 200:
@@ -133,6 +136,122 @@ def check_event_index(env, rpc):
         print(json.dumps({"logs_equal_rpc": len(actual), "indexed_through": height}), flush=True)
 
 
+async def during_outage(env, rpc_url):
+    """Make a new publication on Hardhat while the Contracts process is dead."""
+    server = StdioServerParameters(
+        command=sys.executable, args=["-B", "-m", "decentralised_art_mcp.server", "stdio"],
+        env=env, cwd=env["HOME"],
+    )
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as session:
+        await session.initialize()
+        page = await session.list_tools()
+        while page.nextCursor:
+            page = await session.list_tools(params=proto.PaginatedRequestParams(cursor=page.nextCursor))
+
+        async def call(tool, **kw):
+            result = (await session.call_tool("core." + tool, kw)).structuredContent
+            assert result and result["ok"], tool
+            return result["data"]
+
+        name = "outage_add"
+        with anyio.fail_after(55):
+            entity = await call("create_transformation", account_id="local_pt",
+                                payload={"name": name, "sol_src": "return x + args[0] + 1;"})
+            assert entity["name"] == name
+            tx = await call("publish_entity", kind="transformation", name=name,
+                            account_id="local_pt", chain_id=31337, record_path="pt/outage_add.json",
+                            max_fee_per_gas=10**11, max_total_fee=10**18)
+            assert tx["status"] == "mined"
+            receipt = request_rpc(rpc_url, "eth_getTransactionReceipt", [tx["tx_hash"]])
+            assert receipt["status"] == "0x1" and int(receipt["blockNumber"], 16) == tx["block_number"]
+            assert (await call("get_nonce", address=receipt["from"]))["nonce"]
+            replay = await call("get_feed_stream_replay", since_seq=0, limit=4, timeout=4)
+            assert replay["meta"]["requested_since_seq"] == 0
+            assert any(line.startswith("min_available_seq=") for line in replay["comments"])
+            result = await call("execute_connector", connector_name="local_line", particles_count=4)
+            assert result["execution_mode"] == "chain"
+            assert result["particles"] == [{"data": [0, 3, 6, 9], "path": "/local_line:0"}]
+            print(json.dumps({"outage_publication_block": tx["block_number"],
+                              "outage_sse_replay": True, "outage_pt_nonce": True}), flush=True)
+
+
+@contextlib.contextmanager
+def split_servers(command, contracts_port, env, server_env, log):
+    """Keep the original PT process alive across a crash of the Contracts process."""
+    root = log.parent
+    pt_dir, contracts_dir = root / "pt-generation", root / "contracts-generation"
+    pt_dir.mkdir()
+    contracts_dir.mkdir()
+    key = server_env["DCN_TEST_DEPLOY_KEY"]
+    pt_env = {name: env[name] for name in ("PATH", "HOME", "TMPDIR", "LANG")}
+    # Broken Contracts settings must not affect PT, even on a fresh install.
+    pt_env.update(DCN_SERVICE_MODE="pt", DCN_TEST_DEPLOY_KEY=key,
+                  DCN_CONTRACTS_RPC="invalid", DCN_PROJECTS="invalid")
+    contracts_env = dict(server_env, DCN_SERVICE_MODE="contracts")
+    del contracts_env["DCN_TEST_DEPLOY_KEY"]
+    contracts_command = [command[0], "--port", str(contracts_port), "--events-chain-id", "31337"]
+    pt_url = env["API_BASE"]
+    contracts_url = env["DCN_CONTRACTS_URL"]
+    pt_origin = pt_url.removesuffix("/chain")
+    contracts_origin = contracts_url.removesuffix("/chain/contracts")
+    assert pt_origin != contracts_origin
+    assert all(re.fullmatch(r"http://127\.0\.0\.1:\d+", u) for u in (pt_origin, contracts_origin))
+    with requests.Session() as session, log.open("w") as console, contextlib.ExitStack() as survivors:
+        session.trust_env = False
+        streams = dict(stdin=subprocess.DEVNULL, stdout=console, stderr=subprocess.STDOUT)
+
+        def contracts_server():
+            return child(contracts_command, cwd=contracts_dir, env=contracts_env, **streams)
+
+        def catalogue():
+            response = session.get(contracts_url + "/deployments", params={"chain_id": 31337},
+                                   headers={"X-DCN-Contracts-Key": env["DCN_CONTRACTS_API_KEY"],
+                                            "X-DCN-Project": "local"}, timeout=5, allow_redirects=False)
+            assert response.status_code == 200
+            addresses = {item["address"] for item in response.json()["items"]}
+            assert len(addresses) == 3
+            return addresses
+
+        with child(command, cwd=pt_dir, env=pt_env, **streams) as pt:
+            with contracts_server() as initial:
+                wait_for_backend(initial, env, log, key, pt)
+                for origin, path, method in (
+                    (pt_origin, "/chain/contracts/health", "GET"),
+                    (pt_origin, "/contracts/health", "GET"),
+                    (pt_origin, "/chain/contracts/demand", "POST"),
+                    (contracts_origin, "/chain/version", "GET"),
+                    (contracts_origin, "/version", "GET"),
+                    (contracts_origin, "/chain/execute", "POST"),
+                ):
+                    response = session.request(method, origin + path, json={} if method == "POST" else None,
+                                               timeout=5, allow_redirects=False)
+                    assert response.status_code == 404, (path, response.status_code)
+                yield
+                saved = catalogue()
+                assert initial.poll() is None and pt.poll() is None
+                initial.kill()
+                assert initial.wait(timeout=12) < 0
+            anyio.run(during_outage, env, server_env["DCN_CONTRACTS_RPC"])
+            response = session.post(pt_url + "/execute", timeout=10, allow_redirects=False,
+                                    json={"connector_name": "local_line", "particles_count": 4, "dynamic_ri": {}})
+            assert response.status_code == 200 and pt.poll() is None
+            assert response.json()["particles"] == [{"data": [0, 3, 6, 9], "path": "/local_line:0"}]
+            restarted = survivors.enter_context(contracts_server())
+            wait_for_backend(restarted, env, log, key, pt)
+            assert catalogue() == saved
+        assert pt.poll() is not None and restarted.poll() is None
+        assert catalogue() == saved
+    for path in ("registry.sqlite", "events/events_hot.sqlite", "feed/feed.sqlite", "deployment.json"):
+        assert (pt_dir / "storage" / path).is_file(), path
+    assert (pt_dir / "logs").is_dir()
+    for location in (root / "chain", contracts_dir):
+        assert not (location / "storage").exists() and not (location / "logs").exists()
+    assert not list(pt_dir.rglob("contracts.sqlite"))
+    print(json.dumps({"split": True, "cross_routes_404": 6, "pt_execute_during_contracts_outage": True,
+                      "contracts_after_pt_stop": True, "deployments_after_restart": len(saved),
+                      "isolated_storage": True}), flush=True)
+
+
 def run():
     if not __debug__:
         raise RuntimeError("Run the integration exercise with assertions enabled")
@@ -140,6 +259,7 @@ def run():
     parser.add_argument("--mcp", type=Path, default=ROOT.parent / "mcp")
     parser.add_argument("--build", type=Path, default=ROOT / "build-agent")
     parser.add_argument("--events", action="store_true", help="Compare the universal feed with all local RPC logs")
+    parser.add_argument("--split", action="store_true", help="Run separate PT and Contracts processes and check recovery")
     args = parser.parse_args()
     mcp = args.mcp.resolve(strict=True)
     build = args.build.resolve(strict=True)
@@ -170,11 +290,14 @@ def run():
                 url = hardhat.stdout.readline().strip()
             assert hardhat.poll() is None and request_rpc(url, "eth_chainId", []) == "0x7a69"
             assert "hardhat" in request_rpc(url, "web3_clientVersion", []).lower()
-            with socket.socket() as probe:
+            with socket.socket() as probe, socket.socket() as second:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
+                if args.split:
+                    second.bind(("127.0.0.1", 0))
+                contracts_port = second.getsockname()[1] if args.split else port
             origin = f"http://127.0.0.1:{port}"
-            env.update(API_BASE=origin + "/chain", DCN_CONTRACTS_URL=origin + "/chain/contracts")
+            env.update(API_BASE=origin + "/chain", DCN_CONTRACTS_URL=f"http://127.0.0.1:{contracts_port}/chain/contracts")
             os.environ.clear()
             os.environ.update(env)
             os.chdir(home)
@@ -202,17 +325,28 @@ def run():
                 "--events-projector-ms", "100", "--chain-poll-ms", "100", "--auth-origin", origin,
             ]
             log = folder / "native.log"
-            with log.open("w") as console, child(command, cwd=work, env=server_env, stdin=subprocess.DEVNULL,
-                                                 stdout=console, stderr=subprocess.STDOUT) as proc:
-                wait_for_backend(proc, env, log, key)
+            journal_root = folder / "contracts" / "journal"
+
+            def exercise():
                 anyio.run(test, env, mcp, url, approver)
                 if args.events:
                     check_event_index(env, url)
-                assert proc.poll() is None
+
+            if args.split:
+                journal_root = folder / "contracts-journal"
+                server_env["DCN_JOURNAL_DIR"] = str(journal_root)
+                with split_servers(command, contracts_port, env, server_env, log):
+                    exercise()
+            else:
+                with log.open("w") as console, child(command, cwd=work, env=server_env, stdin=subprocess.DEVNULL,
+                                                     stdout=console, stderr=subprocess.STDOUT) as proc:
+                    wait_for_backend(proc, env, log, key)
+                    exercise()
+                    assert proc.poll() is None
             # Opening the disposable WAL database may recreate its sidecars.
             # Restrict queries to reads before checking it against the journal.
             db_path = (folder / "contracts" / "contracts.sqlite").resolve(strict=True)
-            journal = (db_path.parent / "journal" / ".dcn-local-31337.sqlite").resolve(strict=True)
+            journal = (journal_root / ".dcn-local-31337.sqlite").resolve(strict=True)
             with contextlib.closing(sqlite3.connect(db_path)) as db:
                 db.execute("ATTACH DATABASE ? AS guard", (str(journal),))
                 db.execute("PRAGMA query_only=ON")

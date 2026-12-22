@@ -138,6 +138,8 @@ Settings::Settings(uint64_t chain, unsigned port)
     maxLag = configInt("DCN_MAX_LAG", 16);
     c.relay = env("DCN_RELAY", chain == 31337 ? "enabled" : "off") == "enabled";
     check(!readOnly || !c.relay, "Disable relay for recovery");
+    check(!std::getenv("DCN_RESTORE_ACK") || (!c.relay && !readOnly),
+          "Restore acknowledgement requires a writable primary and disabled relay");
     stopFile = env("DCN_RELAY_FILE");
     const auto rpc = env("DCN_CONTRACTS_RPC"), ref = env("DCN_REFERENCE_RPC");
     const bool inventory = !env("DCN_PROJECTS").empty();
@@ -354,12 +356,16 @@ Connection::Connection(const Settings& s, bool startup) : ctx(s.base), db(openDB
     else
     {
         attachRecovery(ctx, s.journalPath, startup);
-        if (startup && !s.onDemand && (!s.interval || (!ctx.relay && s.base.relay)))
+        if (!startup) return;
+        const auto* approval = std::getenv("DCN_RESTORE_ACK");
+        const bool held = !row(ctx.db, "SELECT 1 FROM evm_lineage WHERE hold IS NOT NULL").is_null();
+        if (!s.onDemand && (!s.interval || (held && (s.base.relay || approval))))
         {
             const auto head = syncLedger(ctx);
             syncGraph(ctx, head);
-            if (!ctx.relay && s.base.relay) reconcileRestore(ctx, s.pt, J::parse(env("DCN_RESTORE_ACK", "null")));
         }
+        if (held && approval && !s.base.relay)
+            reconcileRestore(ctx, s.pt, J::parse(approval, nullptr, false), s.onDemand);
     }
 }
 } // namespace dcn::contracts
