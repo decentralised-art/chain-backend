@@ -47,7 +47,7 @@ namespace dcn::events
         std::string event_type;
         std::string state;
         std::string name;
-        std::string owner;
+        std::string author;
         std::string tx_hash;
         std::optional<std::int64_t> block_time;
         std::string data_hex;
@@ -55,10 +55,7 @@ namespace dcn::events
         std::int64_t block_number = 0;
         std::int64_t tx_index = 0;
         std::optional<std::string> content_hash;
-        std::optional<std::string> metadata_hash;
-        std::optional<std::string> runtime_code_hash;
         std::optional<pt::EntityKind> entity_kind;
-        std::optional<std::string> old_owner;
         std::string entity_address;
     };
 

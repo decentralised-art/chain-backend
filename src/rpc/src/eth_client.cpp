@@ -177,6 +177,18 @@ namespace dcn::rpc
         if(_client) _client->cancel();
     }
 
+    void EthClient::raiseLatestFloor(const std::int64_t block_number) const
+    {
+        std::int64_t current = _latest_floor->load();
+        while(block_number > current && !_latest_floor->compare_exchange_weak(current, block_number)) {}
+    }
+
+    std::string EthClient::_readTag(const std::string_view tag) const
+    {
+        const std::int64_t floor = _latest_floor->load();
+        return tag == BLOCK_TAG_LATEST && floor > 0 ? chain::toHexQuantity(floor) : std::string(tag);
+    }
+
     asio::awaitable<std::expected<std::uint64_t, RpcError>> EthClient::chainId() const
     {
         auto result = co_await _client->call("eth_chainId", json::array());
@@ -217,7 +229,7 @@ namespace dcn::rpc
         const std::string_view address,
         const std::string_view tag) const
     {
-        json params = json::array({std::string(address), std::string(tag)});
+        json params = json::array({std::string(address), _readTag(tag)});
         auto result = co_await _client->call("eth_getCode", std::move(params));
         if(!result) co_return std::unexpected(result.error());
 
@@ -325,7 +337,7 @@ namespace dcn::rpc
             call_object["gas"] = chain::toHexQuantity(*gas);
         }
 
-        json params = json::array({std::move(call_object), std::string(tag)});
+        json params = json::array({std::move(call_object), _readTag(tag)});
         auto result = co_await _client->call("eth_call", std::move(params));
         if(!result) co_return std::unexpected(result.error());
 
@@ -361,7 +373,7 @@ namespace dcn::rpc
         const std::string_view slot_hex,
         const std::string_view tag) const
     {
-        json params = json::array({std::string(address), std::string(slot_hex), std::string(tag)});
+        json params = json::array({std::string(address), std::string(slot_hex), _readTag(tag)});
         auto result = co_await _client->call("eth_getStorageAt", std::move(params));
         if(!result) co_return std::unexpected(result.error());
 
@@ -394,6 +406,8 @@ namespace dcn::rpc
         if(to) call_object["to"] = std::string(*to);
 
         json params = json::array({std::move(call_object)});
+        // Without a floor the provider's default block applies.
+        if(const std::string tag = _readTag(BLOCK_TAG_LATEST); tag != BLOCK_TAG_LATEST) params.push_back(tag);
         auto result = co_await _client->call("eth_estimateGas", std::move(params));
         if(!result) co_return std::unexpected(result.error());
 

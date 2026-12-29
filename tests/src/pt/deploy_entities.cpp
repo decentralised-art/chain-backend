@@ -1,4 +1,5 @@
 #include "unit-tests.hpp"
+#include "runner_calls.hpp"
 #include "storage_admission.hpp"
 
 #include <array>
@@ -104,39 +105,39 @@ namespace
         return true;
     }
 
-    // Published entities carry no owner of their own: the registry is the authority,
-    // so ownership is read back through getEntityOwner(kind, name).
-    std::expected<chain::Address, std::string> fetchEntityOwner(
+    // Published entities carry no author of their own: the registry is the authority,
+    // so authorship is read back through getEntityAuthor(kind, name).
+    std::expected<chain::Address, std::string> fetchEntityAuthor(
         asio::io_context & io_context,
         evm::EVM & evm_instance,
         const pt::EntityKind kind,
         const std::string & name)
     {
-        std::vector<std::uint8_t> call = chain::constructSelector("ownerOf(uint8,string)");
+        std::vector<std::uint8_t> call = chain::constructSelector("authorOf(uint8,string)");
         const std::vector<pt::abi::Component> args{
             pt::abi::uintComponent(static_cast<std::uint64_t>(kind)),
             pt::abi::stringComponent(name)};
         const std::vector<std::uint8_t> body = pt::abi::encodeTuple(args);
         call.insert(call.end(), body.begin(), body.end());
 
-        const auto owner_result = runAwaitable(io_context, evm_instance.execute(
+        const auto author_result = runAwaitable(io_context, evm_instance.execute(
             evm_instance.getRegistryAddress(),
             evm_instance.getRegistryAddress(),
             std::move(call),
             evm::DEFAULT_GAS_LIMIT,
             0));
-        if(!owner_result)
+        if(!author_result)
         {
-            return std::unexpected(std::format("getEntityOwner failed: {}", owner_result.error().kind));
+            return std::unexpected(std::format("getEntityAuthor failed: {}", author_result.error().kind));
         }
 
-        const auto owner_address_res = chain::readAddressWord(owner_result.value());
-        if(!owner_address_res)
+        const auto author_address_res = chain::readAddressWord(author_result.value());
+        if(!author_address_res)
         {
-            return std::unexpected("readAddressWord failed for owner result");
+            return std::unexpected("readAddressWord failed for author result");
         }
 
-        return owner_address_res.value();
+        return author_address_res.value();
     }
 
     struct PTDeployEntitiesSnapshot
@@ -144,15 +145,15 @@ namespace
         bool success = false;
         std::string error_message;
 
-        chain::Address owner{};
+        chain::Address author{};
 
         chain::Address transformation_address{};
         chain::Address condition_address{};
         chain::Address connector_address{};
 
-        chain::Address transformation_owner{};
-        chain::Address condition_owner{};
-        chain::Address connector_owner{};
+        chain::Address transformation_author{};
+        chain::Address condition_author{};
+        chain::Address connector_author{};
 
         events::DecodedEvent transformation_event{}, condition_event{}, connector_event{};
         TransformationRecord transformation_record;
@@ -193,22 +194,22 @@ namespace
 
             registry::Registry registry(io_context);
 
-            snapshot.owner = makeAddressFromSuffix("pt_deploy_owner");
-            runAwaitable(io_context, evm_instance.addAccount(snapshot.owner, evm::DEFAULT_GAS_LIMIT));
-            runAwaitable(io_context, evm_instance.setGas(snapshot.owner, evm::DEFAULT_GAS_LIMIT));
+            snapshot.author = makeAddressFromSuffix("pt_deploy_author");
+            runAwaitable(io_context, evm_instance.addAccount(snapshot.author, evm::DEFAULT_GAS_LIMIT));
+            runAwaitable(io_context, evm_instance.setGas(snapshot.author, evm::DEFAULT_GAS_LIMIT));
 
-            const std::string owner_hex = evmc::hex(snapshot.owner);
+            const std::string author_hex = evmc::hex(snapshot.author);
 
             TransformationRecord transformation_record;
             transformation_record.mutable_transformation()->set_name("DeployTransformation");
             transformation_record.mutable_transformation()->set_sol_src("return x + uint32(args[0]);");
             transformation_record.mutable_transformation()->set_args_count(1);
-            transformation_record.set_owner(owner_hex);
+            transformation_record.set_author(author_hex);
 
             ConditionRecord condition_record;
             condition_record.mutable_condition()->set_name("DeployCondition");
             condition_record.mutable_condition()->set_sol_src("return true;");
-            condition_record.set_owner(owner_hex);
+            condition_record.set_author(author_hex);
 
             ConnectorRecord connector_record;
             connector_record.mutable_connector()->set_name("DeployConnector");
@@ -217,7 +218,7 @@ namespace
             connector_transformation->set_name("DeployTransformation");
             connector_transformation->add_args(7);
             connector_record.mutable_connector()->set_condition_name("DeployCondition");
-            connector_record.set_owner(owner_hex);
+            connector_record.set_author(author_hex);
 
             const auto transformation_deploy_result = runAwaitable(
                 io_context,
@@ -296,29 +297,29 @@ namespace
                 return snapshot;
             }
 
-            const auto transformation_owner_res = fetchEntityOwner(io_context, evm_instance, pt::EntityKind::TRANSFORMATION, "DeployTransformation");
-            if(!transformation_owner_res)
+            const auto transformation_author_res = fetchEntityAuthor(io_context, evm_instance, pt::EntityKind::TRANSFORMATION, "DeployTransformation");
+            if(!transformation_author_res)
             {
-                snapshot.error_message = std::format("Transformation owner lookup failed: {}", transformation_owner_res.error());
+                snapshot.error_message = std::format("Transformation author lookup failed: {}", transformation_author_res.error());
                 return snapshot;
             }
-            snapshot.transformation_owner = transformation_owner_res.value();
+            snapshot.transformation_author = transformation_author_res.value();
 
-            const auto condition_owner_res = fetchEntityOwner(io_context, evm_instance, pt::EntityKind::CONDITION, "DeployCondition");
-            if(!condition_owner_res)
+            const auto condition_author_res = fetchEntityAuthor(io_context, evm_instance, pt::EntityKind::CONDITION, "DeployCondition");
+            if(!condition_author_res)
             {
-                snapshot.error_message = std::format("Condition owner lookup failed: {}", condition_owner_res.error());
+                snapshot.error_message = std::format("Condition author lookup failed: {}", condition_author_res.error());
                 return snapshot;
             }
-            snapshot.condition_owner = condition_owner_res.value();
+            snapshot.condition_author = condition_author_res.value();
 
-            const auto connector_owner_res = fetchEntityOwner(io_context, evm_instance, pt::EntityKind::CONNECTOR, "DeployConnector");
-            if(!connector_owner_res)
+            const auto connector_author_res = fetchEntityAuthor(io_context, evm_instance, pt::EntityKind::CONNECTOR, "DeployConnector");
+            if(!connector_author_res)
             {
-                snapshot.error_message = std::format("Connector owner lookup failed: {}", connector_owner_res.error());
+                snapshot.error_message = std::format("Connector author lookup failed: {}", connector_author_res.error());
                 return snapshot;
             }
-            snapshot.connector_owner = connector_owner_res.value();
+            snapshot.connector_author = connector_author_res.value();
 
             snapshot.success = true;
         }
@@ -349,7 +350,7 @@ TEST_F(UnitTest, PT_Deploy_Transformation_DeploysAndRegisters)
     ASSERT_TRUE(snapshot.success) << snapshot.error_message;
 
     EXPECT_FALSE(isZeroAddress(snapshot.transformation_address));
-    EXPECT_EQ(snapshot.transformation_owner, snapshot.owner);
+    EXPECT_EQ(snapshot.transformation_author, snapshot.author);
 
     // EVM-presence check: verify the TransformationAdded event was emitted on chain
     EXPECT_EQ(snapshot.transformation_event.name, "DeployTransformation");
@@ -362,7 +363,7 @@ TEST_F(UnitTest, PT_Deploy_Condition_DeploysAndRegisters)
     ASSERT_TRUE(snapshot.success) << snapshot.error_message;
 
     EXPECT_FALSE(isZeroAddress(snapshot.condition_address));
-    EXPECT_EQ(snapshot.condition_owner, snapshot.owner);
+    EXPECT_EQ(snapshot.condition_author, snapshot.author);
 
     // EVM-presence check: verify the ConditionAdded event was emitted on chain
     EXPECT_EQ(snapshot.condition_event.name, "DeployCondition");
@@ -375,7 +376,7 @@ TEST_F(UnitTest, PT_Deploy_Connector_DeploysAndRegisters)
     ASSERT_TRUE(snapshot.success) << snapshot.error_message;
 
     EXPECT_FALSE(isZeroAddress(snapshot.connector_address));
-    EXPECT_EQ(snapshot.connector_owner, snapshot.owner);
+    EXPECT_EQ(snapshot.connector_author, snapshot.author);
 
     // EVM-presence check: verify the ConnectorAdded event was emitted on chain
     EXPECT_EQ(snapshot.connector_event.name, "DeployConnector");
@@ -403,20 +404,20 @@ TEST_F(UnitTest, PT_Deploy_Connector_DuplicateName_ReturnsConnectorAlreadyRegist
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_dup_owner");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("pt_dup_author");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name("DupDeployTransformation");
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.set_author(author_hex);
 
     ConditionRecord condition_record;
     condition_record.mutable_condition()->set_name("DupDeployCondition");
     condition_record.mutable_condition()->set_sol_src("return true;");
-    condition_record.set_owner(owner_hex);
+    condition_record.set_author(author_hex);
 
     ConnectorRecord connector_record;
     connector_record.mutable_connector()->set_name("DupDeployConnector");
@@ -424,7 +425,7 @@ TEST_F(UnitTest, PT_Deploy_Connector_DuplicateName_ReturnsConnectorAlreadyRegist
     auto * connector_transformation = connector_dimension->add_transformations();
     connector_transformation->set_name("DupDeployTransformation");
     connector_record.mutable_connector()->set_condition_name("DupDeployCondition");
-    connector_record.set_owner(owner_hex);
+    connector_record.set_author(author_hex);
 
     const auto transformation_deploy_result = runAwaitable(
         io_context,
@@ -463,14 +464,14 @@ TEST_F(UnitTest, PT_Deploy_Transformation_RefusedPublicationKeepsDefinitionsCons
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_save_order_owner");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const chain::Address author = makeAddressFromSuffix("pt_save_order_author");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     TransformationRecord unsaved;
     unsaved.mutable_transformation()->set_name("UnsavedTransformation");
     unsaved.mutable_transformation()->set_sol_src("return x;");
-    unsaved.set_owner(evmc::hex(owner));
+    unsaved.set_author(evmc::hex(author));
     ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, unsaved, storage_path, std::nullopt)));
 
     const auto unsaved_path = storage_path / "transformations" / "UnsavedTransformation.json";
@@ -498,7 +499,7 @@ TEST_F(UnitTest, PT_Deploy_Transformation_RefusedPublicationKeepsDefinitionsCons
 }
 
 // Admission runs before anything is compiled or staged. A saved definition counts toward
-// its owner at once, without waiting for the storage root to be walked again.
+// its author at once, without waiting for the storage root to be walked again.
 TEST_F(UnitTest, PT_Deploy_Transformation_StorageAdmissionGatesPersistedCreation)
 {
     ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
@@ -520,16 +521,16 @@ TEST_F(UnitTest, PT_Deploy_Transformation_StorageAdmissionGatesPersistedCreation
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_quota_owner");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const chain::Address author = makeAddressFromSuffix("pt_quota_author");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     const auto record = [&](const std::string & name)
     {
         TransformationRecord transformation;
         transformation.mutable_transformation()->set_name(name);
         transformation.mutable_transformation()->set_sol_src("return x;");
-        transformation.set_owner(evmc::hex(owner));
+        transformation.set_author(evmc::hex(author));
         return transformation;
     };
     const auto deploy = [&](const std::string & name)
@@ -537,14 +538,14 @@ TEST_F(UnitTest, PT_Deploy_Transformation_StorageAdmissionGatesPersistedCreation
         return runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, record(name), storage_path));
     };
 
-    limits.owner_entities = 1;
+    limits.author_entities = 1;
     ASSERT_TRUE(deploy("QuotaFirst"));
 
     const auto over_quota = deploy("QuotaSecond");
     ASSERT_FALSE(over_quota);
-    EXPECT_EQ(over_quota.error().kind, pt::PTDeployError::Kind::STORAGE_OWNER_QUOTA);
+    EXPECT_EQ(over_quota.error().kind, pt::PTDeployError::Kind::STORAGE_AUTHOR_QUOTA);
 
-    limits.owner_entities = 2;
+    limits.author_entities = 2;
     limits.interval = std::chrono::hours(1);
     const auto too_soon = deploy("QuotaSecond");
     ASSERT_FALSE(too_soon);
@@ -560,7 +561,9 @@ TEST_F(UnitTest, PT_Deploy_Transformation_StorageAdmissionGatesPersistedCreation
     EXPECT_FALSE(std::filesystem::exists(storage_path / "transformations" / "QuotaReplay.json"));
 }
 
-TEST_F(UnitTest, PT_Connector_ConnectorAddedEvent_ExposesStaticRunningInstances)
+// A static running instance at the root sets where generation starts, and the connector's
+// artifact keeps it.
+TEST_F(UnitTest, PT_Connector_StaticRunningInstances_SetWhereGenerationStarts)
 {
     ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
     ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts")) << std::format("Missing PT contracts directory at '{}'", (ptPath() / "contracts").string());
@@ -573,15 +576,15 @@ TEST_F(UnitTest, PT_Connector_ConnectorAddedEvent_ExposesStaticRunningInstances)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("static_ri_owner");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("static_ri_author");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name("StaticRiTransform");
-    transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.mutable_transformation()->set_sol_src("return x + 1;");
+    transformation_record.set_author(author_hex);
 
     ConnectorRecord connector_record;
     auto * connector = connector_record.mutable_connector();
@@ -589,7 +592,7 @@ TEST_F(UnitTest, PT_Connector_ConnectorAddedEvent_ExposesStaticRunningInstances)
     connector->add_dimensions()->add_transformations()->set_name("StaticRiTransform");
     (*connector->mutable_static_ri())[0].set_start_point(11);
     (*connector->mutable_static_ri())[0].set_transformation_shift(22);
-    connector_record.set_owner(owner_hex);
+    connector_record.set_author(author_hex);
 
     const auto transformation_deploy_result = runAwaitable(
         io_context,
@@ -601,27 +604,17 @@ TEST_F(UnitTest, PT_Connector_ConnectorAddedEvent_ExposesStaticRunningInstances)
         loader::deployConnector(evm_instance, registry, connector_record, storage_path));
     ASSERT_TRUE(connector_deploy_result) << std::format("deployConnector failed: {}", connector_deploy_result.error().kind);
 
-    // A stored position answers its instance; any other position answers "absent" with zeros.
-    const auto static_running_instance = [&](std::uint32_t position)
-    {
-        auto input = chain::constructSelector("getStaticRunningInstance(uint32)");
-        const auto argument = pt::abi::encodeTuple({pt::abi::uintComponent(position)});
-        input.insert(input.end(), argument.begin(), argument.end());
-        const auto output = runAwaitable(io_context, evm_instance.execute(
-            owner, *connector_deploy_result, std::move(input), evm::DEFAULT_GAS_LIMIT, 0));
-        EXPECT_TRUE(output.has_value());
-        const auto word = [&](std::size_t index)
-        {
-            return output ? chain::readUint32Word(output->data(), output->size(), index * 32) : std::nullopt;
-        };
-        return std::array{word(0), word(1), word(2)};
-    };
-    using Instance = std::array<std::optional<std::uint32_t>, 3>;
-    EXPECT_EQ(static_running_instance(0), (Instance{1u, 11u, 22u}));
-    EXPECT_EQ(static_running_instance(1), (Instance{0u, 0u, 0u}));
+    // The root's instance starts its particles at index 11: the dimension, which adds one per
+    // step from 0, is read at steps 11 and 12.
+    const auto particles = generateParticles(io_context, evm_instance, author, evm_instance.getRunnerAddress(),
+        evm_instance.getRegistryAddress(), "StaticRiConnector", 2);
+    ASSERT_TRUE(particles) << particles.error();
+    ASSERT_EQ(particles->size(), 1u);
+    EXPECT_EQ(std::vector<std::uint32_t>(particles->front().data().begin(), particles->front().data().end()),
+        (std::vector<std::uint32_t>{11, 12}));
 
     const auto prepared = runAwaitable(io_context,loader::prepareConnectorPublication(
-        evm_instance,connector_record,storage_path,evm_instance.getRegistryAddress()));
+        evm_instance,connector_record,storage_path));
     ASSERT_TRUE(prepared);
     const auto retained = runAwaitable(io_context,registry.getArtifact(prepared->content_hash));
     ASSERT_TRUE(retained);
@@ -652,7 +645,7 @@ TEST_F(UnitTest, PT_Deploy_Connector_InvalidInput_CleansTemporarySoliditySourceF
 
     ConnectorRecord connector_record;
     connector_record.mutable_connector()->set_name("CleanupInvalidConnector");
-    connector_record.set_owner(evmc::hex(makeAddressFromSuffix("pt_cleanup_owner")));
+    connector_record.set_author(evmc::hex(makeAddressFromSuffix("pt_cleanup_author")));
 
     const auto deploy_result = runAwaitable(
         io_context,
@@ -681,7 +674,7 @@ TEST_F(UnitTest, PT_Deploy_Transformation_InvalidInput_CleansTemporarySoliditySo
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name("bad-name");
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(evmc::hex(makeAddressFromSuffix("pt_cleanup_owner")));
+    transformation_record.set_author(evmc::hex(makeAddressFromSuffix("pt_cleanup_author")));
 
     const auto deploy_result = runAwaitable(
         io_context,
@@ -705,41 +698,42 @@ TEST_F(UnitTest, PT_Deploy_TransformationAndCondition_StoreTheirRuntimeCodeInThe
     evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     io_context.run();
     registry::Registry registry(io_context);
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("pt_code_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("pt_code_author"));
 
     TransformationRecord transformation;
     transformation.mutable_transformation()->set_name("StoredCodeAdd");
     transformation.mutable_transformation()->set_sol_src("return x + args[0];");
     transformation.mutable_transformation()->set_args_count(1);
-    transformation.set_owner(owner_hex);
+    transformation.set_author(author_hex);
 
     ConditionRecord condition;
     condition.mutable_condition()->set_name("StoredCodeCheck");
     condition.mutable_condition()->set_sol_src("return args[0] > 0;");
     condition.mutable_condition()->set_args_count(1);
-    condition.set_owner(owner_hex);
+    condition.set_author(author_hex);
 
-    const auto transformation_prepared = runAwaitable(
-        io_context, loader::prepareTransformationPublication(evm_instance, transformation, storage_path));
-    const auto condition_prepared = runAwaitable(
-        io_context, loader::prepareConditionPublication(evm_instance, condition, storage_path));
-    ASSERT_TRUE(transformation_prepared);
-    ASSERT_TRUE(condition_prepared);
-    const std::string transformation_hash = chain::bytes32ToHex(chain::keccakBytes(transformation_prepared->runtime_code));
-    const std::string condition_hash = chain::bytes32ToHex(chain::keccakBytes(condition_prepared->runtime_code));
-    EXPECT_FALSE(runAwaitable(io_context, registry.getRuntimeCode(transformation_hash)).has_value());
+    const auto transformation_address = runAwaitable(
+        io_context, loader::deployTransformation(evm_instance, registry, transformation, storage_path));
+    const auto condition_address = runAwaitable(
+        io_context, loader::deployCondition(evm_instance, registry, condition, storage_path));
+    ASSERT_TRUE(transformation_address);
+    ASSERT_TRUE(condition_address);
 
-    ASSERT_TRUE(runAwaitable(
-        io_context, loader::deployTransformation(evm_instance, registry, transformation, storage_path)));
-    ASSERT_TRUE(runAwaitable(
-        io_context, loader::deployCondition(evm_instance, registry, condition, storage_path)));
-
-    const auto transformation_code = runAwaitable(io_context, registry.getRuntimeCode(transformation_hash));
-    const auto condition_code = runAwaitable(io_context, registry.getRuntimeCode(condition_hash));
-    ASSERT_TRUE(transformation_code.has_value());
-    ASSERT_TRUE(condition_code.has_value());
-    EXPECT_EQ(*transformation_code, transformation_prepared->runtime_code);
-    EXPECT_EQ(*condition_code, condition_prepared->runtime_code);
+    // The registry keeps the runtime each entity was deployed with, by its content hash.
+    const std::tuple<chain::Address, pt::EntityKind, std::string> entities[] = {
+        {*transformation_address, pt::EntityKind::TRANSFORMATION, "StoredCodeAdd"},
+        {*condition_address, pt::EntityKind::CONDITION, "StoredCodeCheck"}};
+    for(const auto & [address, kind, name] : entities)
+    {
+        const auto deployed = runAwaitable(io_context, evm_instance.getCode(address));
+        ASSERT_FALSE(deployed.empty());
+        const auto identity = runAwaitable(io_context, evm_instance.execute(
+            evm_instance.getGenesisAddress(), address, chain::constructSelector("identity()"), evm::DEFAULT_GAS_LIMIT, 0));
+        ASSERT_TRUE(identity);
+        const auto content_hash = pt::decodeIdentityContentHash(*identity, kind, name);
+        ASSERT_TRUE(content_hash);
+        EXPECT_EQ(runAwaitable(io_context, registry.getRuntimeCode(chain::bytes32ToHex(*content_hash))), std::optional(deployed));
+    }
 }
 
 // A transformation or condition is only the body of its view function. Each escape below
@@ -755,7 +749,7 @@ TEST_F(UnitTest, PT_Deploy_EntityCode_IsConfinedToTheFunctionBody)
     asio::io_context io_context;
     evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     io_context.run();
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("pt_body_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("pt_body_author"));
 
     const auto prepare = [&](const pt::EntityKind kind, const std::string & name, const std::string & body)
     {
@@ -765,14 +759,14 @@ TEST_F(UnitTest, PT_Deploy_EntityCode_IsConfinedToTheFunctionBody)
             record.mutable_transformation()->set_name(name);
             record.mutable_transformation()->set_sol_src(body);
             record.mutable_transformation()->set_args_count(1);
-            record.set_owner(owner_hex);
+            record.set_author(author_hex);
             return runAwaitable(io_context, loader::prepareTransformationPublication(evm_instance, record, storage_path));
         }
         ConditionRecord record;
         record.mutable_condition()->set_name(name);
         record.mutable_condition()->set_sol_src(body);
         record.mutable_condition()->set_args_count(1);
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         return runAwaitable(io_context, loader::prepareConditionPublication(evm_instance, record, storage_path));
     };
 
@@ -782,7 +776,7 @@ TEST_F(UnitTest, PT_Deploy_EntityCode_IsConfinedToTheFunctionBody)
         std::string name;
         std::string body;
     };
-    const std::array<Case, 8> escapes{{
+    const std::array<Case, 9> escapes{{
         // A state variable whose initializer runs in the constructor.
         {pt::EntityKind::TRANSFORMATION, "EscapeInitializer",
             "return x; } uint256 private _a = _f(); function _f() internal pure returns (uint256) { return 1;"},
@@ -793,8 +787,11 @@ TEST_F(UnitTest, PT_Deploy_EntityCode_IsConfinedToTheFunctionBody)
         {pt::EntityKind::TRANSFORMATION, "EscapeMutator",
             "return x; } uint256 private _s; function poke() external { _s = 1; } function _g() internal pure returns (uint32) { return 0;"},
         {pt::EntityKind::TRANSFORMATION, "EscapeOverride",
-            "return x; } function runRange(uint32, uint32, uint32, uint32[] calldata) external pure override "
+            "return x; } function runAt(uint32, uint32, uint32[] calldata, uint32[] calldata) external pure override "
             "returns (uint32[] memory out) { out = new uint32[](0);"},
+        // An overload of a generated constant sits next to it, as one more member.
+        {pt::EntityKind::TRANSFORMATION, "EscapeArgsCountOverload",
+            "return x; } function getArgsCount(uint256) public pure returns (uint32) { return 0;"},
         {pt::EntityKind::TRANSFORMATION, "EscapeContract",
             "return x; } } contract Extra { function f() external {} } contract Extra2 { function g() internal pure returns (uint32) { return 0;"},
         {pt::EntityKind::TRANSFORMATION, "EscapeFreeFunction",
@@ -891,7 +888,7 @@ TEST_F(UnitTest, PT_EntityContract_RefusesAnyTreeThatDiffersFromTheTemplate)
 
     // The body block ends one byte early, as at a user's closing brace.
     json early = ast;
-    json & block = early["nodes"][2]["nodes"][1]["body"];
+    json & block = early["nodes"][2]["nodes"][3]["body"];
     const std::string src = block["src"].get<std::string>();
     const auto first = src.find(':');
     const auto second = src.find(':', first + 1);
@@ -903,15 +900,31 @@ TEST_F(UnitTest, PT_EntityContract_RefusesAnyTreeThatDiffersFromTheTemplate)
     EXPECT_NE(ended.error().message.find("code outside the function body"), std::string::npos);
 
     json extra_member = ast;
-    extra_member["nodes"][2]["nodes"].push_back(extra_member["nodes"][2]["nodes"][1]);
+    extra_member["nodes"][2]["nodes"].push_back(extra_member["nodes"][2]["nodes"][3]);
     EXPECT_FALSE(check(extra_member).has_value());
+
+    json missing_constant = ast;
+    missing_constant["nodes"][2]["nodes"].erase(std::size_t{2});
+    EXPECT_FALSE(check(missing_constant).has_value());
+
+    json renamed_constant = ast;
+    renamed_constant["nodes"][2]["nodes"][2]["name"] = "_otherCount";
+    EXPECT_FALSE(check(renamed_constant).has_value());
+
+    // Each template member keeps the state mutability the template gives it.
+    json view_constant = ast;
+    view_constant["nodes"][2]["nodes"][2]["stateMutability"] = "view";
+    EXPECT_FALSE(check(view_constant).has_value());
+    json pure_identity = ast;
+    pure_identity["nodes"][2]["nodes"][1]["stateMutability"] = "pure";
+    EXPECT_FALSE(check(pure_identity).has_value());
 
     json extra_unit = ast;
     extra_unit["nodes"].push_back(extra_unit["nodes"][2]);
     EXPECT_FALSE(check(extra_unit).has_value());
 
     json nonpayable = ast;
-    nonpayable["nodes"][2]["nodes"][1]["stateMutability"] = "nonpayable";
+    nonpayable["nodes"][2]["nodes"][3]["stateMutability"] = "nonpayable";
     EXPECT_FALSE(check(nonpayable).has_value());
 
     json second_base = ast;

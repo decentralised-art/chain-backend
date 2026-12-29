@@ -30,9 +30,10 @@ namespace dcn
             return response;
         }
 
-        // Calldata for Runner.gen(address,string,uint32,(uint32,uint32,uint32)[]), which looks
-        // the connector up in `registry`, with the dynamic running instances sorted by
-        // position as the runner requires.
+        // Calldata for Runner.genWithPaths(address,string,uint32,(uint32,uint32,uint32)[]), which
+        // looks the connector up in `registry`, with the dynamic running instances sorted by
+        // position as the runner requires. It returns the particles and the path of each scalar
+        // from one walk, so both describe the same connector.
         std::vector<std::uint8_t> encodeGenCall(const chain::Address & registry, const ExecuteRequest & request)
         {
             std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> dynamic_ri;
@@ -43,7 +44,7 @@ namespace dcn
             }
             std::ranges::sort(dynamic_ri, {}, [](const auto & entry) { return std::get<0>(entry); });
 
-            std::vector<std::uint8_t> calldata = chain::constructSelector("gen(address,string,uint32,(uint32,uint32,uint32)[])");
+            std::vector<std::uint8_t> calldata = chain::constructSelector("genWithPaths(address,string,uint32,(uint32,uint32,uint32)[])");
             const std::vector<std::uint8_t> arguments = pt::abi::encodeTuple({
                 pt::abi::addressComponent(registry),
                 pt::abi::stringComponent(request.connector_name()),
@@ -73,7 +74,7 @@ namespace dcn
 
         std::expected<json, http::Response> decodeParticles(const std::vector<std::uint8_t> & output)
         {
-            const auto particles = parse::decodeBytes<std::vector<Particles>>(output);
+            const auto particles = pt::decodeParticles(output);
             if(!particles)
             {
                 return std::unexpected(failure(http::Code::InternalServerError, "Failed to decode particles"));
@@ -94,7 +95,7 @@ namespace dcn
         }
 
         /// Request validation shared by /execute and /simulate. Both only read state through
-        /// the view Runner.gen, so neither asks for a login.
+        /// the view Runner.genWithPaths, so neither asks for a login.
         std::expected<ExecuteRequest, http::Response> beginExecution(
             const http::Request & request,
             const std::vector<server::RouteArg> & args)
@@ -217,6 +218,13 @@ namespace dcn
         evm::EVM & evm,
         const config::Config & config)
     {
+        // Entities created here reach the registry only through the in-process EVM's event
+        // source, so without it a simulation would run against a registry missing them.
+        if(!config.chain_ingestion.use_local_evm_source)
+        {
+            co_return failure(http::Code::Forbidden, "Simulation is disabled on this server");
+        }
+
         auto begun = beginExecution(request, args);
         if(!begun) co_return std::move(begun.error());
         const ExecuteRequest & execute_request = *begun;
@@ -228,28 +236,69 @@ namespace dcn
         }
 
         // A connector known only from a chain is materialized in the local EVM, together
-        // with its dependencies, from its projected registry state.
+        // with its dependencies, from its projected registry state. Another request can select
+        // the other registration of the name (local or chain) in between, so the runner only
+        // runs when, in the same EVM step, the name still resolves to what was deployed here.
         const bool chain_only = !co_await registry.hasLocalEntity(pt::EntityKind::CONNECTOR, connector_name);
-        std::string reason;
-        if(!co_await loader::ensureConnectorDeployed(evm, registry, connector_name, config.storage_path, &reason))
-        {
-            if(chain_only)
-            {
-                co_return failure(http::Code::ServiceUnavailable, reason.empty()
-                    ? std::string("Chain connector cannot be simulated: it or a dependency could not be deployed on the local EVM")
-                    : std::format("Chain connector cannot be simulated: {}", reason));
-            }
-            co_return failure(http::Code::InternalServerError, "Connector deployment invariant failed");
-        }
+        std::vector<std::uint8_t> resolve_call = chain::constructSelector("resolve(uint8,string)");
+        const auto resolve_args = pt::abi::encodeTuple({
+            pt::abi::uintComponent(static_cast<unsigned>(pt::EntityKind::CONNECTOR)),
+            pt::abi::stringComponent(connector_name)});
+        resolve_call.insert(resolve_call.end(), resolve_args.begin(), resolve_args.end());
 
-        // Runner.gen is a view that never reads msg.sender, so the runner calls itself.
-        co_await evm.setGas(evm.getRunnerAddress(), evm::DEFAULT_GAS_LIMIT);
-        const auto exec_result = co_await evm.execute(
-            evm.getRunnerAddress(), evm.getRunnerAddress(), encodeGenCall(evm.getRegistryAddress(), execute_request), evm::DEFAULT_GAS_LIMIT, 0);
+        // Runner.genWithPaths is a view that never reads msg.sender, so the runner calls itself.
+        // It runs under the gas cap of POST /execute.
+        const std::uint64_t max_gas = config.execute.max_gas;
+        co_await evm.setGas(evm.getRunnerAddress(), max_gas);
+
+        constexpr int MAX_ATTEMPTS = 3;
+        std::expected<std::vector<std::uint8_t>, chain::ExecuteError> exec_result;
+        for(int attempt = 1; ; ++attempt)
+        {
+            std::string reason;
+            const auto deployed = co_await loader::ensureConnectorDeployed(evm, registry, connector_name, config.storage_path, &reason);
+            if(!deployed)
+            {
+                if(chain_only)
+                {
+                    co_return failure(http::Code::ServiceUnavailable, reason.empty()
+                        ? std::string("Chain connector cannot be simulated: it or a dependency could not be deployed on the local EVM")
+                        : std::format("Chain connector cannot be simulated: {}", reason));
+                }
+                co_return failure(http::Code::InternalServerError, "Connector deployment invariant failed");
+            }
+
+            auto results = co_await evm.executeAll({
+                {.sender = evm.getRunnerAddress(), .recipient = evm.getRegistryAddress(),
+                    .input = resolve_call, .gas_limit = evm::DEFAULT_GAS_LIMIT},
+                {.sender = evm.getRunnerAddress(), .recipient = evm.getRunnerAddress(),
+                    .input = encodeGenCall(evm.getRegistryAddress(), execute_request), .gas_limit = max_gas}});
+            const auto resolved = results[0] ? chain::readAddressWord(*results[0]) : std::nullopt;
+            if(!resolved)
+            {
+                co_return failure(http::Code::InternalServerError, "Failed to resolve the connector in the local registry");
+            }
+            if(*resolved == *deployed)
+            {
+                exec_result = std::move(results[1]);
+                break;
+            }
+            if(attempt == MAX_ATTEMPTS)
+            {
+                co_return failure(http::Code::ServiceUnavailable,
+                    "Connector registration changed during the simulation; retry");
+            }
+        }
         if(!exec_result)
         {
             if(exec_result.error().kind == chain::ExecuteError::Kind::TRANSACTION_REVERTED)
             {
+                if(exec_result.error().result_bytes.empty())
+                {
+                    // Out of gas under the cap, or another failure without revert data.
+                    co_return failure(http::Code::BadRequest, std::format(
+                        "Execution rejected: {} within the gas cap of {}", exec_result.error().message, max_gas));
+                }
                 co_return rejected(exec_result.error().result_bytes);
             }
             co_return failure(http::Code::InternalServerError, std::format(

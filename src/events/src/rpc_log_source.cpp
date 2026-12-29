@@ -34,15 +34,6 @@ namespace dcn::events
     {
         static const std::vector<std::string> topics{
             pt::eventTopic(pt::ENTITY_PUBLISHED_SIGNATURE),
-            pt::eventTopic(pt::ENTITY_IMPORTED_SIGNATURE),
-            pt::eventTopic(pt::ENTITY_CLEARED_SIGNATURE),
-            pt::eventTopic(pt::CONNECTOR_ADDED_SIGNATURE),
-            pt::eventTopic(pt::TRANSFORMATION_ADDED_SIGNATURE),
-            pt::eventTopic(pt::CONDITION_ADDED_SIGNATURE),
-            pt::eventTopic(pt::CONNECTOR_REMOVED_SIGNATURE),
-            pt::eventTopic(pt::TRANSFORMATION_REMOVED_SIGNATURE),
-            pt::eventTopic(pt::CONDITION_REMOVED_SIGNATURE),
-            pt::eventTopic(pt::ENTITY_OWNER_CHANGED_SIGNATURE),
             pt::eventTopic(pt::PROXY_UPGRADED_SIGNATURE)
         };
         return topics;

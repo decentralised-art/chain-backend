@@ -388,8 +388,8 @@ TEST_F(UnitTest, API_Authenticate_ReadsOneCaseInsensitiveBearerToken)
 {
     asio::io_context io_context;
     auth::AuthManager auth_manager(io_context);
-    const chain::Address owner = makeAddressFromByte(0x42);
-    const std::string token = auth_manager.generateAccessToken(owner);
+    const chain::Address author = makeAddressFromByte(0x42);
+    const std::string token = auth_manager.generateAccessToken(author);
 
     for(const std::string & header : {
             std::format("Bearer {}", token),
@@ -399,7 +399,7 @@ TEST_F(UnitTest, API_Authenticate_ReadsOneCaseInsensitiveBearerToken)
     {
         const auto result = runAwaitable(io_context, authenticate(withAuthorization(header), auth_manager));
         ASSERT_TRUE(result.has_value()) << header;
-        EXPECT_EQ(*result, owner);
+        EXPECT_EQ(*result, author);
     }
 
     for(const std::string & header : {
@@ -437,9 +437,9 @@ TEST_F(UnitTest, Auth_AccessToken_ExpiresAfterItsTtl)
     const auto start = std::chrono::system_clock::now();
     auto now = start;
     auth::AuthManager auth_manager(io_context, {}, [&now] { return now; });
-    const chain::Address owner = makeAddressFromByte(0x42);
+    const chain::Address author = makeAddressFromByte(0x42);
 
-    const std::string token = auth_manager.generateAccessToken(owner);
+    const std::string token = auth_manager.generateAccessToken(author);
     now = start + auth::ACCESS_TOKEN_TTL - std::chrono::minutes{1};
     EXPECT_TRUE(auth_manager.verifyAccessToken(token).has_value());
     now = start + auth::ACCESS_TOKEN_TTL + std::chrono::seconds{1};

@@ -53,13 +53,16 @@ namespace dcn::evm
         bool optimizer = true;
         std::uint32_t optimizer_runs = 200;
         bool via_ir = true;
+        /// Whether solc appends the CBOR metadata trailer to the bytecode.
+        bool cbor_metadata = false;
     };
 
     inline constexpr CompilerSettings SOLC_SETTINGS{
         .evm_version = "shanghai",
         .optimizer = true,
         .optimizer_runs = 200,
-        .via_ir = true};
+        .via_ir = true,
+        .cbor_metadata = false};
 
     /// Upper bound on one solc run; a compilation still running then is killed.
     inline constexpr std::chrono::seconds SOLC_TIMEOUT{120};
@@ -139,7 +142,7 @@ namespace dcn::evm
         // Exact compiler version, e.g. "0.8.30+commit.73712a01"; empty when it could not be read.
         const std::string & solcVersion() const;
 
-        // Canonical connector code emitted by the compilation of this EVM's Registry.
+        // The connector implementation every connector clones, from the compilation of this EVM's Registry.
         std::expected<CompiledContract, CompileError> connectorContract() const;
 
         asio::awaitable<std::expected<chain::Address, chain::DeployError>> deploy(  
@@ -163,20 +166,38 @@ namespace dcn::evm
                     std::uint64_t gas_limit,
                     std::uint64_t value) noexcept;
 
+        struct Call
+        {
+            chain::Address sender;
+            chain::Address recipient;
+            std::vector<std::uint8_t> input;
+            std::uint64_t gas_limit = 0;
+            std::uint64_t value = 0;
+        };
+
+        // Runs `calls` in order in one step of the EVM strand: no other call or deployment
+        // changes state between them. A failed call does not stop the ones after it.
+        asio::awaitable<std::vector<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>>> executeAll(
+                    std::vector<Call> calls) noexcept;
+
         asio::awaitable<std::vector<EmittedLogRecord>> getLogsSince(std::uint64_t after_seq, std::size_t limit) noexcept;
         asio::awaitable<std::int64_t> getHeadBlockNumber() noexcept;
 
         // keccak256 of the code at `address`; zero when it has none.
         asio::awaitable<evmc::bytes32> getCodeHash(chain::Address address) noexcept;
 
+        // The code at `address`; empty when it has none.
+        asio::awaitable<std::vector<std::uint8_t>> getCode(chain::Address address) noexcept;
+
+        // Deploys verified, stateless PT creation code once per code hash.
+        asio::awaitable<std::optional<chain::Address>> deployReplica(std::vector<std::uint8_t> creation_code);
+        // Registers a verified replica in the in-process registry, without publishing an event.
+        asio::awaitable<bool> registerReplica(std::uint8_t kind, std::string name, chain::Address entity, chain::Address author);
+
         chain::Address getRegistryAddress() const;
         chain::Address getRunnerAddress() const;
         // The account that deployed the PT contracts: the local registry's owner.
         chain::Address getGenesisAddress() const;
-        // The OriginRegistryView: the registry a connector deployed by a registry of another
-        // protocol resolves its dependencies through when it is replayed (see
-        // ORIGIN_REGISTRY_VIEW_SOURCE).
-        chain::Address getOriginRegistryViewAddress() const;
 
         const std::filesystem::path & getSolcPath() const;
         const std::filesystem::path & getPTPath() const;
@@ -189,6 +210,9 @@ namespace dcn::evm
         asio::awaitable<bool> loadPT();
 
     private:
+        // Runs one call; the caller is on `_strand`.
+        std::expected<std::vector<std::uint8_t>, chain::ExecuteError> _call(const Call & call) noexcept;
+
         asio::strand<asio::io_context::executor_type> _strand;
         
         evmc::VM _vm;
@@ -209,15 +233,8 @@ namespace dcn::evm
 
         chain::Address _registry_address;
         chain::Address _runner_address;
-        chain::Address _origin_registry_view_address;
+        std::map<evmc::bytes32, chain::Address> _replicas;
     };
-
-    // Solidity of the OriginRegistryView, deployed by the genesis account next to the local
-    // registry. It stands in for the registry of another protocol while a connector that registry
-    // deployed is replayed: it answers each exact call the owner bound (the lookups the
-    // connector's constructor makes, whatever their ABI) with the bound word, and remembers the
-    // replica of every chain entity replayed.
-    extern const std::string_view ORIGIN_REGISTRY_VIEW_SOURCE;
 
     asio::awaitable<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>> fetchOwner(EVM & evm, const chain::Address & address);
 

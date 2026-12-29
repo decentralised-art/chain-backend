@@ -544,6 +544,10 @@ set(PT_INSTALL_DIR "${CMAKE_BINARY_DIR}/_install/pt")
 set(PT_NPM_MARKER "${PT_INSTALL_DIR}/pt_npm_success.txt")
 set(PT_CONFIG_MARKER "${PT_INSTALL_DIR}/pt_config_success.txt")
 file(GLOB_RECURSE PT_SOLIDITY_CONTRACT_FILES CONFIGURE_DEPENDS "${PT_SOLIDITY_DIR}/contracts/*.sol")
+# Server-only contracts built on PT (the local EVM's registry), installed next to the PT contracts
+# rather than among them, so they stay out of the PT source revision.
+set(PT_SERVER_SOLIDITY_DIR "${CMAKE_SOURCE_DIR}/src/evm/solidity")
+file(GLOB_RECURSE PT_SERVER_CONTRACT_FILES CONFIGURE_DEPENDS "${PT_SERVER_SOLIDITY_DIR}/*.sol")
 
 message(STATUS "PT repository location : ${PT_REPO_PREFIX}")
 message (STATUS "PT solidity location : ${PT_SOLIDITY_DIR}")
@@ -573,11 +577,12 @@ add_custom_target(pt_npm_configure DEPENDS ${PT_NPM_MARKER})
 
 add_custom_command(
     OUTPUT ${PT_CONFIG_MARKER}
-    DEPENDS ${PT_NPM_MARKER} ${PT_SOLIDITY_CONTRACT_FILES}
+    DEPENDS ${PT_NPM_MARKER} ${PT_SOLIDITY_CONTRACT_FILES} ${PT_SERVER_CONTRACT_FILES}
     COMMAND ${CMAKE_COMMAND} -E echo "Configuring PT"
     ${_pt_npm_commands}
     COMMAND  ${CMAKE_COMMAND} -E copy_directory "${PT_SOLIDITY_DIR}/contracts" "${PT_INSTALL_DIR}/contracts"
     COMMAND  ${CMAKE_COMMAND} -E copy_directory "${PT_SOLIDITY_DIR}/node_modules" "${PT_INSTALL_DIR}/node_modules"
+    COMMAND  ${CMAKE_COMMAND} -E copy_directory "${PT_SERVER_SOLIDITY_DIR}" "${PT_INSTALL_DIR}/server"
     COMMAND  ${CMAKE_COMMAND} -E touch "${PT_CONFIG_MARKER}"
     WORKING_DIRECTORY "${PT_SOLIDITY_DIR}"
     COMMENT "Configuring PT repo"

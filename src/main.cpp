@@ -217,7 +217,8 @@ static asio::awaitable<void> _runStartupAndListen(
     dcn::registry::Registry & registry,
     dcn::evm::EVM & evm,
     dcn::server::Server & server,
-    const dcn::config::Config & cfg)
+    const dcn::config::Config & cfg,
+    dcn::registry::RegistryProjector & registry_projector)
 {
     spdlog::info("Starting JSON storage import...");
 
@@ -225,6 +226,7 @@ static asio::awaitable<void> _runStartupAndListen(
         evm,
         registry,
         cfg.storage_path);
+    registry_projector.deferDeadLetters(false);
 
     if(!import_success)
     {
@@ -519,31 +521,6 @@ static asio::awaitable<std::expected<void, std::string>> _runDeploymentActions(
             publish.manifest_path.string(), action.upgrade ? "upgrading" : "deploying", label);
         manifest = std::move(*updated);
     }
-
-    const bool importing = !publish.import_registry.empty();
-    if(importing)
-    {
-        const auto origin = evmc::from_hex<dcn::chain::Address>(publish.import_registry);
-        if(!origin) co_return std::unexpected(std::format("'{}' is not a registry address", publish.import_registry));
-        const auto report = co_await dcn::publish::importRegistry(client, **signer, manifest, dcn::publish::RegistryImportConfig{
-            .origin = *origin,
-            .from_block = publish.import_from_block,
-            .snapshot_block = publish.import_snapshot_block,
-            .log_batch_blocks = static_cast<std::int64_t>(cfg.chain_ingestion.block_batch_size)}, limits);
-        if(!report) co_return std::unexpected(std::format("importing {} failed: {}", publish.import_registry, report.error()));
-        for(const std::string & excluded : report->excluded) spdlog::warn("Not imported: {}", excluded);
-        spdlog::info("Imported {} entities of {} at block {} ({} already registered, {} left out); "
-            "publishing opens with --publish-open-publishing",
-            report->imported, publish.import_registry, report->snapshot_block, report->already_registered, report->excluded.size());
-    }
-
-    // A registry deployed without an import publishes at once; with one, publishing opens
-    // only when the operator asks for it after the last import pass.
-    if(publish.open_publishing || (publish.deploy_registry && !importing))
-    {
-        const auto opened = co_await dcn::publish::openPublishing(client, **signer, manifest, limits);
-        if(!opened) co_return std::unexpected(opened.error());
-    }
     co_return std::expected<void, std::string>{};
 }
 
@@ -603,6 +580,15 @@ static asio::awaitable<std::expected<ChainDeployment, std::string>> _resolveChai
 
         const auto verified = co_await dcn::publish::verifyDeployment(client, *manifest);
         if(!verified) co_return std::unexpected(verified.error());
+
+        // A connector is proven against the publications of its dependencies, which precede it.
+        if(ingestion.start_block && *ingestion.start_block > static_cast<std::uint64_t>(manifest->deployment_block))
+        {
+            co_return std::unexpected(std::format(
+                "--chain-start-block {} is later than the registry deployment block {}: connectors could not be "
+                "verified against dependencies published before it",
+                *ingestion.start_block, manifest->deployment_block));
+        }
 
         deployment.registry = manifest->registry;
         deployment.runner = manifest->runner;
@@ -676,9 +662,9 @@ int main(int argc, char* argv[])
     arg_parser.addArg<unsigned int>("--sse-max-streams-per-peer", "Maximum SSE streams per client address; IPv6 clients are grouped by /64 (default 16)");
     arg_parser.addArg<std::string>("--trusted-proxies", "Comma-separated IP addresses of the reverse proxies in front of the server, whose X-Real-IP header names the client for per-client SSE and entity creation limits; the header is ignored from any other peer. Without it, every client behind a proxy shares one limit");
     arg_parser.addArg<unsigned int>("--storage-max-entities", "Maximum retained local entity definitions (default 10000)");
-    arg_parser.addArg<unsigned int>("--storage-max-owner-entities", "Maximum local definitions per owner (default 256)");
+    arg_parser.addArg<unsigned int>("--storage-max-author-entities", "Maximum local definitions per author (default 256)");
     arg_parser.addArg<unsigned int>("--storage-max-mib", "Budget in MiB for local entity definitions, counted in the entity directories of the storage root (default 10240)");
-    arg_parser.addArg<unsigned int>("--storage-max-owner-mib", "Retained definition bytes per owner in MiB (default 64)");
+    arg_parser.addArg<unsigned int>("--storage-max-author-mib", "Retained definition bytes per author in MiB (default 64)");
     arg_parser.addArg<unsigned int>("--storage-min-free-mib", "Free-space reserve for local creation in MiB (default 512)");
     arg_parser.addArg<std::string>("--auth-origin", "Comma-separated origins of the sites users sign in through, e.g. https://decentralised.art; sign-in messages name only these (default http://localhost:<port>)");
     arg_parser.addArg<std::string>("--auth-secret-env", "Environment variable holding the key (at least 32 bytes) that signs sign-in nonces and access tokens; instances sharing it accept each other's (default: a random key per process)");
@@ -686,12 +672,12 @@ int main(int argc, char* argv[])
     arg_parser.addArg<std::string>("--chain-rpc-env", "Environment variable holding the JSON-RPC endpoint URL; keeps a provider API key out of the process table");
     arg_parser.addArg<std::string>("--chain-registry", "PT registry proxy address, when no deployment manifest is used");
     arg_parser.addArg<std::string>("--chain-runner", "PT runner proxy address, when no deployment manifest is used");
-    arg_parser.addArg<unsigned int>("--chain-start-block", "First block for event sync when no local cursor exists; defaults to the manifest deployment block");
+    arg_parser.addArg<unsigned int>("--chain-start-block", "First block for event sync when no local cursor exists; defaults to the manifest deployment block. It must not be later than the registry deployment block: connectors are verified against the publications of their dependencies");
     arg_parser.addArg<unsigned int>("--chain-poll-ms", "Chain poll interval in milliseconds (default 60000)");
     arg_parser.addArg<unsigned int>("--chain-confirmations", "Finality depth used while the endpoint serves no safe/finalized block tags");
     arg_parser.addArg<unsigned int>("--chain-batch-size", "Max number of blocks fetched per eth_getLogs request");
-    arg_parser.addArg<bool>("--chain-local-source", "Use in-process EVM as chain event source (no RPC)");
-    arg_parser.addArg<unsigned int>("--execute-max-gas", "Gas cap of the runner eth_call POST /execute makes for chain connectors");
+    arg_parser.addArg<bool>("--chain-local-source", "Use in-process EVM as chain event source (no RPC); entity creation and POST /simulate are disabled without it");
+    arg_parser.addArg<unsigned int>("--execute-max-gas", "Gas cap of the runner call POST /execute makes on chain and POST /simulate makes in the local EVM");
     arg_parser.addArg<std::string>("--execute-block-tag", "Block POST /execute reads chain state at: safe (default), finalized or latest");
     arg_parser.addArg<std::string>("--artifact-source", "Base URL of an independent PT artifact replica");
     arg_parser.addArg<std::filesystem::path>("--registry-db", "SQLite path for registry storage");
@@ -707,7 +693,7 @@ int main(int argc, char* argv[])
     arg_parser.addArg<unsigned int>("--events-outbox-retention-days", "Retention window in days for replay outbox rows");
     arg_parser.addArg<unsigned int>("--events-projector-retry-attempts", "Consecutive failing projector passes on a row before it is dead-lettered");
     arg_parser.addArg<unsigned int>("--events-dead-letter-sweep-ms", "Interval in milliseconds between idle-time dead-letter retry sweeps");
-    arg_parser.addArg<bool>("--publish", "Enable the /publish/* routes that prepare and confirm owner-paid publications");
+    arg_parser.addArg<bool>("--publish", "Enable the /publish/* routes that prepare and confirm author-paid publications");
     arg_parser.addArg<std::filesystem::path>("--deployment-manifest", "Path to the PT deployment manifest");
     arg_parser.addArg<bool>("--publish-deploy", "Deploy a new registry and runner with the deployer key and rewrite the manifest before starting");
     arg_parser.addArg<bool>("--publish-deploy-registry", "Deploy a new registry with the deployer key and rewrite the manifest before starting");
@@ -715,10 +701,6 @@ int main(int argc, char* argv[])
     arg_parser.addArg<bool>("--publish-upgrade", "Upgrade the manifest registry and runner proxies to new implementations with the deployer key and rewrite the manifest before starting");
     arg_parser.addArg<bool>("--publish-upgrade-registry", "Upgrade the manifest registry proxy to a new implementation with the deployer key and rewrite the manifest before starting");
     arg_parser.addArg<bool>("--publish-upgrade-runner", "Upgrade the manifest runner proxy to a new implementation with the deployer key and rewrite the manifest before starting");
-    arg_parser.addArg<std::string>("--publish-import-registry", "Address of a registry of another PT protocol whose entries are copied into the manifest registry with the deployer key before starting; a registry deployed in the same run keeps publishing closed");
-    arg_parser.addArg<unsigned int>("--publish-import-from-block", "First block scanned for the imported registry's publication announcements (default 0)");
-    arg_parser.addArg<unsigned int>("--publish-import-snapshot-block", "Block whose imported registry state is copied (default: the finalized head)");
-    arg_parser.addArg<bool>("--publish-open-publishing", "Open publishing on the manifest registry with the deployer key before starting");
     arg_parser.addArg<std::filesystem::path>("--deployer-key-file", "File holding the deployer private key in hex");
     arg_parser.addArg<std::string>("--deployer-key-env", "Environment variable holding the deployer private key (unset by default)");
     arg_parser.addArg<unsigned int>("--deployer-max-gas", "Maximum gas the deployer signs for one transaction");
@@ -752,12 +734,12 @@ int main(int argc, char* argv[])
     const auto sse_per_peer = arg_parser.getArg<unsigned int>("--sse-max-streams-per-peer").value_or(16);
     auto & storage_limits = dcn::loader::localStorageAdmission().limits;
     storage_limits.entities = arg_parser.getArg<unsigned int>("--storage-max-entities").value_or(10000);
-    storage_limits.owner_entities = arg_parser.getArg<unsigned int>("--storage-max-owner-entities").value_or(256);
+    storage_limits.author_entities = arg_parser.getArg<unsigned int>("--storage-max-author-entities").value_or(256);
     storage_limits.bytes = 1024ULL * 1024 * arg_parser.getArg<unsigned int>("--storage-max-mib").value_or(10240);
-    storage_limits.owner_definition_bytes = 1024ULL * 1024 * arg_parser.getArg<unsigned int>("--storage-max-owner-mib").value_or(64);
+    storage_limits.author_definition_bytes = 1024ULL * 1024 * arg_parser.getArg<unsigned int>("--storage-max-author-mib").value_or(64);
     storage_limits.free_bytes = 1024ULL * 1024 * arg_parser.getArg<unsigned int>("--storage-min-free-mib").value_or(512);
-    if(sse_max == 0 || sse_per_peer == 0 || storage_limits.entities == 0 || storage_limits.owner_entities == 0
-        || storage_limits.bytes <= dcn::loader::LOCAL_WRITE_HEADROOM || storage_limits.owner_definition_bytes == 0)
+    if(sse_max == 0 || sse_per_peer == 0 || storage_limits.entities == 0 || storage_limits.author_entities == 0
+        || storage_limits.bytes <= dcn::loader::LOCAL_WRITE_HEADROOM || storage_limits.author_definition_bytes == 0)
     {
         spdlog::error("Resource limits must be positive; storage must allow more than 16 MiB");
         return 1;
@@ -907,16 +889,9 @@ int main(int argc, char* argv[])
         spdlog::error("A contract cannot be both deployed and upgraded in one run");
         return 1;
     }
-    cfg.publish.import_registry = arg_parser.getArg<std::string>("--publish-import-registry").value_or("");
-    cfg.publish.import_from_block = arg_parser.getArg<unsigned int>("--publish-import-from-block").value_or(0);
-    if(const auto snapshot = arg_parser.getArg<unsigned int>("--publish-import-snapshot-block"))
-    {
-        cfg.publish.import_snapshot_block = *snapshot;
-    }
-    cfg.publish.open_publishing = arg_parser.getArg<bool>("--publish-open-publishing").value_or(false);
     cfg.publish.deployer_key_file = arg_parser.getArg<std::filesystem::path>("--deployer-key-file").value_or("");
     cfg.publish.deployer_key_env = arg_parser.getArg<std::string>("--deployer-key-env").value_or(cfg.publish.deployer_key_env);
-    cfg.publish.deployer_max_gas = arg_parser.getArg<unsigned int>("--deployer-max-gas").value_or(12'000'000);
+    cfg.publish.deployer_max_gas = arg_parser.getArg<unsigned int>("--deployer-max-gas").value_or(30'000'000);
     cfg.publish.deployer_max_fee_per_gas_wei =
         static_cast<std::uint64_t>(arg_parser.getArg<unsigned int>("--deployer-max-fee-gwei").value_or(200))
         * 1'000'000'000ULL;
@@ -1030,7 +1005,11 @@ int main(int argc, char* argv[])
             return 1;
         }
         auto eth_client = std::make_shared<dcn::rpc::EthClient>(
-            std::make_shared<dcn::rpc::JsonRpcClient>(std::move(transport)));
+            std::make_shared<dcn::rpc::JsonRpcClient>(transport));
+        // Deployment reads are pinned to the deployer's last mined block, and wait longer for a
+        // load-balanced provider's node that has not reached it.
+        const dcn::rpc::EthClient deployment_client(
+            std::make_shared<dcn::rpc::JsonRpcClient>(transport, dcn::rpc::JsonRpcConfig{.max_attempts = 12}));
 
         // Requested deployment actions run first, then the server resolves and verifies
         // the deployment the manifest now describes and starts as usual.
@@ -1041,7 +1020,7 @@ int main(int argc, char* argv[])
             {
                 if(cfg.publish.hasDeploymentAction())
                 {
-                    const auto applied = co_await _runDeploymentActions(*eth_client, evm, cfg, pt_path);
+                    const auto applied = co_await _runDeploymentActions(deployment_client, evm, cfg, pt_path);
                     if(!applied)
                     {
                         resolved = std::unexpected(std::format(
@@ -1050,7 +1029,7 @@ int main(int argc, char* argv[])
                         co_return;
                     }
                 }
-                resolved = co_await _resolveChainDeployment(*eth_client, cfg);
+                resolved = co_await _resolveChainDeployment(deployment_client, cfg);
                 if(*resolved && !co_await registry.selectRemoteSource(
                     chainSourceId(cfg.events_chain_id, (**resolved).registry)))
                 {
@@ -1076,6 +1055,37 @@ int main(int argc, char* argv[])
             return 1;
         }
         ChainDeployment & deployment = **resolved;
+
+        // Chain connectors are verified, and new ones published, against the ConnectorBase this server
+        // compiled, so the registry's connector implementation must run exactly that code.
+        std::optional<std::expected<void, std::string>> implementation_checked;
+        asio::co_spawn(
+            io_context,
+            [&]() -> asio::awaitable<void>
+            {
+                const auto local = evm.connectorContract();
+                if(!local)
+                {
+                    implementation_checked = std::unexpected(std::format(
+                        "the local ConnectorBase is unavailable: {}", local.error().message));
+                    co_return;
+                }
+                implementation_checked = co_await dcn::rpc::verifyConnectorImplementation(
+                    *eth_client, deployment.registry, local->runtime_code);
+            },
+            asio::detached);
+        io_context.run();
+        io_context.restart();
+        if(!implementation_checked || !*implementation_checked)
+        {
+            spdlog::error("Cannot use the configured chain deployment: {}; this server runs solc {}{}",
+                implementation_checked ? implementation_checked->error() : std::string("the connector implementation check did not complete"),
+                evm.solcVersion(),
+                deployment.manifest
+                    ? std::format(" and the deployment manifest records solc {}", deployment.manifest->solc_version)
+                    : std::string{});
+            return 1;
+        }
 
         spdlog::info(
             "PT registry {} verified on chain {} from block {}",
@@ -1146,6 +1156,39 @@ int main(int argc, char* argv[])
             spdlog::error("Cannot select local entities in the registry database");
             return 1;
         }
+    }
+
+    // The PT contracts this server compiled must declare the protocol version it implements; a PT
+    // tree fetched at another revision would not.
+    std::optional<std::string> pt_version_mismatch = "the PT protocol version check did not complete";
+    asio::co_spawn(
+        io_context,
+        [&]() -> asio::awaitable<void>
+        {
+            const std::array<std::pair<std::string_view, dcn::chain::Address>, 2> contracts{{
+                {"registry", evm.getRegistryAddress()}, {"runner", evm.getRunnerAddress()}}};
+            for(const auto & [label, address] : contracts)
+            {
+                const auto output = co_await evm.execute(evm.getGenesisAddress(), address,
+                    dcn::chain::constructSelector("protocolVersion()"), dcn::evm::DEFAULT_GAS_LIMIT, 0);
+                const auto version = output ? dcn::chain::readUint64Word(*output) : std::nullopt;
+                if(version != dcn::rpc::PT_PROTOCOL_VERSION)
+                {
+                    pt_version_mismatch = std::format(
+                        "the local PT {} declares protocol version {}, but this server implements version {}",
+                        label, version ? std::to_string(*version) : std::string("(unreadable)"), dcn::rpc::PT_PROTOCOL_VERSION);
+                    co_return;
+                }
+            }
+            pt_version_mismatch.reset();
+        },
+        asio::detached);
+    io_context.run();
+    io_context.restart();
+    if(pt_version_mismatch)
+    {
+        spdlog::error("Cannot start: {}", *pt_version_mismatch);
+        return 1;
     }
 
     dcn::events::EventRuntime events_runtime(
@@ -1291,7 +1334,7 @@ int main(int argc, char* argv[])
     server.addRoute({dcn::http::Method::GET, "/artifact/<string>"}, dcn::GET_artifact, std::ref(registry));
     server.addRoute({dcn::http::Method::OPTIONS, "/publish/<string>/send"}, dcn::OPTIONS_publish);
     server.addRoute({dcn::http::Method::POST, "/publish/<string>/send"},
-        dcn::POST_publishSend, std::ref(auth_manager), publisher_ptr);
+        dcn::POST_publishSend, std::ref(auth_manager), std::ref(evm), publisher_ptr, std::cref(cfg));
     server.addRoute({dcn::http::Method::OPTIONS, "/publish/<string>"}, dcn::OPTIONS_publish);
     server.addRoute({dcn::http::Method::POST, "/publish/<string>"},
         dcn::POST_publishConfirm, std::ref(auth_manager), publisher_ptr);
@@ -1324,12 +1367,17 @@ int main(int argc, char* argv[])
         artifact_client = dcn::rpc::makeHttpClient(io_context, *endpoint,
             {.max_response_bytes = dcn::pt::MAX_ARTIFACT_BYTES});
     }
-    events_runtime.addProjector(std::make_unique<dcn::registry::RegistryProjector>(
+    auto registry_projector = std::make_unique<dcn::registry::RegistryProjector>(
         events_runtime.projectionStore(),
         registry,
         events_runtime.writeStrand(),
         projector_retry,
-        chain_access ? chain_access->client : nullptr, artifact_client, &evm));
+        chain_access ? chain_access->client : nullptr, artifact_client, &evm);
+    // On empty databases the storage import supplies the artifacts of chain rows, so none is
+    // dead-lettered before it ends.
+    registry_projector->deferDeadLetters(true);
+    dcn::registry::RegistryProjector & registry_projection = *registry_projector;
+    events_runtime.addProjector(std::move(registry_projector));
 
     events_runtime.start();
     feed_runtime.start();
@@ -1343,14 +1391,11 @@ int main(int argc, char* argv[])
         "Feed runtime started (feed_db='{}')",
         cfg.feed_db.string());
 
-    if(!cfg.chain_ingestion.enabled)
+    if(!cfg.chain_ingestion.use_local_evm_source)
     {
         spdlog::warn(
-            "Event ingestion pipeline is DISABLED (no --chain-local-source configured). "
-            "POST /connector, POST /transformation, and POST /condition still deploy to the EVM "
-            "and return 201 with locally-computed fields, but registry materialization will NOT "
-            "occur — the GET read endpoints will not reflect the deployed entities. "
-            "Pass --chain-local-source to enable the local EVM source and close the deploy loop.");
+            "No --chain-local-source: POST /connector, POST /transformation, POST /condition and "
+            "POST /simulate answer 403, since entities created here would never reach the registry.");
     }
 
     const bool wal_enabled = !registry_db_in_memory;
@@ -1417,7 +1462,8 @@ int main(int argc, char* argv[])
             registry,
             evm,
             server,
-            cfg),
+            cfg,
+            registry_projection),
         [&io_context](std::exception_ptr exception_ptr)
         {
             if(!exception_ptr)

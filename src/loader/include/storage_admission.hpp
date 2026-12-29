@@ -20,13 +20,13 @@ namespace dcn::loader
     struct StorageLimits
     {
         std::uintmax_t entities = 10000;
-        std::uintmax_t owner_entities = 256;
+        std::uintmax_t author_entities = 256;
         std::uintmax_t bytes = 10ULL * 1024 * 1024 * 1024;
-        std::uintmax_t owner_definition_bytes = 64 * 1024 * 1024;
+        std::uintmax_t author_definition_bytes = 64 * 1024 * 1024;
         std::uintmax_t free_bytes = 512 * 1024 * 1024;
-        // Minimum time an owner, and the client that asked, wait after their creation finishes
+        // Minimum time an author, and the client that asked, wait after their creation finishes
         // before the next one is admitted, and at least as long as that creation held the slot,
-        // so no single owner or client can keep everyone else out. Refused requests do not
+        // so no single author or client can keep everyone else out. Refused requests do not
         // count; zero disables pacing.
         std::chrono::steady_clock::duration interval = std::chrono::seconds(1);
         // How long the inventory of the entity directories is trusted before it is walked
@@ -54,7 +54,7 @@ namespace dcn::loader
             friend class StorageAdmission;
             Lease() = default;
             StorageAdmission * _admission = nullptr;
-            std::string _owner;
+            std::string _author;
             std::string _client;
             // Set once admitted: the caller's clock at admission and the real one, which
             // measures how long the slot was held.
@@ -62,12 +62,12 @@ namespace dcn::loader
             std::chrono::steady_clock::time_point _held_since;
         };
         StorageLimits limits;
-        // `client` is the key of whoever asked (see server::clientKey), paced like the owner;
+        // `client` is the key of whoever asked (see server::clientKey), paced like the author;
         // empty when no client asked. Refusals are STORAGE_BUSY, STORAGE_RATE_LIMITED (both
-        // with `retry_after`), INVALID_INPUT, DEFINITION_TOO_LARGE, STORAGE_OWNER_QUOTA and
+        // with `retry_after`), INVALID_INPUT, DEFINITION_TOO_LARGE, STORAGE_AUTHOR_QUOTA and
         // STORAGE_LIMIT; UNKNOWN when `root` cannot be inspected.
         std::expected<std::unique_ptr<Lease>, pt::PTDeployError> acquire(
-            const std::filesystem::path & root, const std::string & owner, const std::string & client,
+            const std::filesystem::path & root, const std::string & author, const std::string & client,
             std::uintmax_t definition_bytes,
             std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
         // Walks `root` ahead of the first admission, so no request pays for reading every definition.
@@ -84,22 +84,22 @@ namespace dcn::loader
         {
             std::uintmax_t size = 0;
             std::filesystem::file_time_type time{};
-            // Empty when the stored definition names no readable owner.
-            std::string owner;
+            // Empty when the stored definition names no readable author.
+            std::string author;
         };
         std::expected<void, std::string> _scan(const std::filesystem::path & root);
 
         // The lease holder alone touches the state below.
         std::atomic_flag _active = ATOMIC_FLAG_INIT;
-        // The last finished creation per owner and per client while it still paces them. An
-        // owner key is a 0x-prefixed address and a client key an IP address, so they never meet.
+        // The last finished creation per author and per client while it still paces them. An
+        // author key is a 0x-prefixed address and a client key an IP address, so they never meet.
         std::map<std::string, Pacing> _pacing;
         std::optional<std::chrono::steady_clock::time_point> _scanned_at;
         std::filesystem::path _root;
         // Keyed by `<kind>/<name>.json`.
         std::map<std::filesystem::path, StoredDefinition> _definitions;
         std::uintmax_t _other_bytes = 0;
-        // The refusal that currently blocks every owner; logged when it starts and ends.
+        // The refusal that currently blocks every author; logged when it starts and ends.
         std::string _global_refusal;
     };
 

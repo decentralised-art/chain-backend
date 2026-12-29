@@ -115,9 +115,9 @@ namespace dcn
 
         // The deployed runtime bytecode; null in the response until the registry holds it.
         Transformation transformation = (*transformation_record_res)->transformation();
-        if(location && !location->source.runtime_code_hash.empty())
+        if(location && !location->source.content_hash.empty())
         {
-            const auto runtime_code = co_await registry.getRuntimeCode(location->source.runtime_code_hash);
+            const auto runtime_code = co_await registry.getRuntimeCode(location->source.content_hash);
             if(runtime_code) transformation.set_runtime_code(chain::bytesToHex(*runtime_code));
         }
 
@@ -133,7 +133,7 @@ namespace dcn
             co_return response;
         }
 
-        (*json_res)["owner"] = (*transformation_record_res)->owner();
+        (*json_res)["author"] = (*transformation_record_res)->author();
         // A local simulation entity has no chain address; the response keeps the 0x0 sentinel.
         (*json_res)["address"] = (location && location->address != chain::Address{})
             ? chain::addressToHex(location->address)
@@ -154,6 +154,18 @@ namespace dcn
                 .setHeader(http::Header::AccessControlAllowOrigin, "*")
                 .setHeader(http::Header::ContentType, "application/json")
                 .setHeader(http::Header::Connection, "close");
+
+        // A created entity reaches the registry only through the in-process EVM's event source,
+        // so without it the entity would never become readable.
+        if(!config.chain_ingestion.use_local_evm_source)
+        {
+            response.setCode(http::Code::Forbidden)
+                .setBodyWithContentLength(json {
+                    {"message", "Entity creation is disabled on this server"}
+                }.dump());
+
+            co_return response;
+        }
 
         if(!args.empty())
         {
@@ -220,7 +232,7 @@ namespace dcn
         }
 
         TransformationRecord transformation_record;
-        transformation_record.set_owner(chain::addressToHex(address));
+        transformation_record.set_author(chain::addressToHex(address));
         *transformation_record.mutable_transformation() = std::move(transformation);
 
         const auto deploy_res = co_await loader::deployTransformation(
@@ -233,7 +245,7 @@ namespace dcn
 
         json json_output;
         json_output["name"] = transformation_record.transformation().name();
-        json_output["owner"] = transformation_record.owner();
+        json_output["author"] = transformation_record.author();
         json_output["address"] = "0x0";
         json_output["args_count"] = transformation_record.transformation().args_count();
 

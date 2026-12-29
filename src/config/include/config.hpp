@@ -23,14 +23,15 @@ namespace dcn::config
         unsigned int block_batch_size;
     };
 
-    /// POST /execute of a chain connector: an eth_call of Runner.gen.
+    /// Runner.genWithPaths runs: POST /execute as an eth_call against the chain, POST /simulate
+    /// in the local EVM. `max_gas` caps both.
     struct ExecuteConfig
     {
         std::uint64_t max_gas = 100'000'000;
         std::string block_tag = "safe";
     };
 
-    /// On-chain publication. Owners send and pay for their own publication transactions:
+    /// On-chain publication. Authors send and pay for their own publication transactions:
     /// the server prepares and confirms them and holds no key for them. The deployer key
     /// is needed only to deploy or upgrade the PT contracts of the manifest deployment.
     struct PublishConfig
@@ -51,26 +52,17 @@ namespace dcn::config
         bool upgrade_registry = false;
         bool upgrade_runner = false;
 
-        // Copies the entries of a registry of another PT protocol into the manifest registry after
-        // the contract actions (see publish::importRegistry). A registry deployed in the
-        // same run keeps publishing closed until open_publishing; one deployed without an
-        // import opens it at once.
-        std::string import_registry;   // the registry to import from; empty for none
-        std::int64_t import_from_block = 0;
-        std::optional<std::int64_t> import_snapshot_block = std::nullopt;
-        bool open_publishing = false;
-
         // The deployer key is accepted only from a protected file or an environment
         // secret; a command-line value would be visible in the process table.
         std::filesystem::path deployer_key_file;
         std::string deployer_key_env;
-        std::uint64_t deployer_max_gas = 12'000'000;
+        // The PT registry implementation deploys for about 20.5M gas under Glamsterdam's state gas.
+        std::uint64_t deployer_max_gas = 30'000'000;
         std::uint64_t deployer_max_fee_per_gas_wei = 200'000'000'000;
 
         bool hasDeploymentAction() const
         {
-            return deploy_registry || deploy_runner || upgrade_registry || upgrade_runner
-                || !import_registry.empty() || open_publishing;
+            return deploy_registry || deploy_runner || upgrade_registry || upgrade_runner;
         }
     };
 

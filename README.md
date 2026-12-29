@@ -101,12 +101,12 @@ Quote paths that contain spaces. `<storage>` below is
 | `--chain-rpc-env <name>` | Unset | Read the RPC URL from a nonempty environment variable, keeping provider credentials out of the process arguments. Mutually exclusive with `--chain-rpc`. |
 | `--chain-registry <address>` | From manifest, if present | PT registry proxy address. Required for RPC access without a manifest; must match the registry if a manifest exists. |
 | `--chain-runner <address>` | From manifest, if present | PT runner proxy address for executing chain connectors. Must match the runner if a manifest exists. |
-| `--chain-start-block <number>` | Manifest deployment block | Starting block for event sync when no local cursor exists. Required for RPC access without a manifest. |
+| `--chain-start-block <number>` | Manifest deployment block | Starting block for event sync when no local cursor exists. Required for RPC access without a manifest. Must not be later than the registry deployment block: connectors are verified against the publications of their dependencies. |
 | `--chain-poll-ms <milliseconds>` | `60000` | Interval between chain event polls. |
 | `--chain-confirmations <blocks>` | `12` | Finality depth used when the RPC endpoint does not support `safe` and `finalized` block tags. |
 | `--chain-batch-size <blocks>` | `500` | Maximum blocks fetched per `eth_getLogs` request. |
-| `--chain-local-source` | Off | Ingest events from the in-process EVM. Can be used on its own or alongside an RPC source. |
-| `--execute-max-gas <gas>` | `100000000` | Gas cap for the runner `eth_call` used by `POST /execute` for chain connectors. |
+| `--chain-local-source` | Off | Ingest events from the in-process EVM. Can be used on its own or alongside an RPC source. Without it, `POST /transformation`, `POST /condition`, `POST /connector` and `POST /simulate` answer `403`. |
+| `--execute-max-gas <gas>` | `100000000` | Gas cap for the runner call: the `eth_call` of `POST /execute` and the local EVM run of `POST /simulate`. |
 | `--execute-block-tag <tag>` | `safe` | Chain state used by `POST /execute`: `safe`, `finalized` or `latest`. |
 | `--registry-db <path>` | `<storage>/registry.sqlite` | SQLite registry database path. Use `:memory:` for an in-memory registry. |
 | `--registry-wal-sync-ms <milliseconds>` | `30000` | Interval between passive SQLite WAL checkpoints for a file-backed registry database. |
@@ -121,7 +121,7 @@ Quote paths that contain spaces. `<storage>` below is
 | `--events-outbox-retention-days <days>` | `7` | Retention window for replay outbox rows. |
 | `--events-projector-retry-attempts <count>` | `5` | Consecutive failed projector passes on a row before it is dead-lettered. |
 | `--events-dead-letter-sweep-ms <milliseconds>` | `60000` | Interval between idle-time retries of dead-lettered rows. |
-| `--publish` | Off | Enable `/publish/*` routes for owner-paid publication. Requires an RPC endpoint; does not require a deployer key. |
+| `--publish` | Off | Enable `/publish/*` routes for author-paid publication. Requires an RPC endpoint; does not require a deployer key. |
 | `--deployment-manifest <path>` | `<storage>/deployment.json` | PT deployment manifest supplying contract addresses and the deployment block. An existing unreadable or invalid manifest stops startup. Deployment actions write to this path. |
 | `--publish-deploy` | Off | Deploy new registry and runner proxies with the deployer key, update the manifest, then start serving. |
 | `--publish-deploy-registry` | Off | Deploy a new registry proxy and update or create the manifest, keeping any manifest runner. |
@@ -131,7 +131,7 @@ Quote paths that contain spaces. `<storage>` below is
 | `--publish-upgrade-runner` | Off | Upgrade the manifest runner proxy to a new implementation and update the manifest. |
 | `--deployer-key-file <path>` | Unset | File containing a 32-byte hex deployer private key, optionally prefixed with `0x`. Takes precedence over `--deployer-key-env`; on non-Windows systems, group and other permissions must be disabled. |
 | `--deployer-key-env <name>` | Unset | Explicitly name the environment variable containing the hex deployer private key, used when no key file is supplied. |
-| `--deployer-max-gas <gas>` | `12000000` | Maximum gas the deployer will sign for one transaction. An estimate above this limit fails the action. |
+| `--deployer-max-gas <gas>` | `30000000` | Maximum gas the deployer will sign for one transaction. An estimate above this limit fails the action. The PT registry implementation deploys for about 20.5M gas under Glamsterdam. |
 | `--deployer-max-fee-gwei <gwei>` | `200` | Maximum total fee per gas the deployer will sign, in whole gwei. A required fee above this limit fails the action. |
 
 Deploy and upgrade flags require an RPC endpoint and a deployer key supplied via

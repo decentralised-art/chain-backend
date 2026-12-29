@@ -126,11 +126,11 @@ namespace
         return true;
     }
 
-    ConnectorRecord makeConnectorRecord(const std::string & name, const std::string & owner_hex)
+    ConnectorRecord makeConnectorRecord(const std::string & name, const std::string & author_hex)
     {
         ConnectorRecord record;
         record.mutable_connector()->set_name(name);
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         return record;
     }
 
@@ -437,44 +437,44 @@ TEST_F(UnitTest, PT_Registry_FormatHash_MatchesForSeparateConnectorsWithSameProd
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_format_same_labels");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const chain::Address author = makeAddressFromSuffix("pt_format_same_labels");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const std::string owner_hex = evmc::hex(owner);
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.set_author(author_hex);
     const auto tx_deploy_result = runAwaitable(
         io_context,
         loader::deployTransformation(evm_instance, registry, transformation_record, storage_path));
     ASSERT_TRUE(tx_deploy_result) << std::format("deployTransformation failed: {}", tx_deploy_result.error().kind);
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, time, storage_path)).has_value());
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimension(pitch, "");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, pitch, storage_path)).has_value());
 
-    ConnectorRecord first = makeConnectorRecord("SAME_A", owner_hex);
+    ConnectorRecord first = makeConnectorRecord("SAME_A", author_hex);
     addDimension(first, "TIME");
     addDimension(first, "PITCH");
     const auto first_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, first, storage_path));
     ASSERT_TRUE(first_result.has_value()) << std::format("deployConnector(SAME_A) failed: {}", first_result.error().kind);
 
-    ConnectorRecord second = makeConnectorRecord("SAME_B", owner_hex);
+    ConnectorRecord second = makeConnectorRecord("SAME_B", author_hex);
     addDimension(second, "TIME");
     addDimension(second, "PITCH");
     const auto second_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, second, storage_path));
     ASSERT_TRUE(second_result.has_value()) << std::format("deployConnector(SAME_B) failed: {}", second_result.error().kind);
 
-    const auto first_hash_res = callGetFormatHash(io_context, evm_instance, owner, "SAME_A");
+    const auto first_hash_res = callGetFormatHash(io_context, evm_instance, author, "SAME_A");
     ASSERT_TRUE(first_hash_res.has_value()) << first_hash_res.error();
-    const auto second_hash_res = callGetFormatHash(io_context, evm_instance, owner, "SAME_B");
+    const auto second_hash_res = callGetFormatHash(io_context, evm_instance, author, "SAME_B");
     ASSERT_TRUE(second_hash_res.has_value()) << second_hash_res.error();
 
     EXPECT_TRUE(equalBytes32(*first_hash_res, *second_hash_res));
@@ -496,44 +496,44 @@ TEST_F(UnitTest, PT_Registry_FormatHash_IsOrderIndependentAcrossDimensionOrder)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_format_dim_order");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const chain::Address author = makeAddressFromSuffix("pt_format_dim_order");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const std::string owner_hex = evmc::hex(owner);
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.set_author(author_hex);
     const auto tx_deploy_result = runAwaitable(
         io_context,
         loader::deployTransformation(evm_instance, registry, transformation_record, storage_path));
     ASSERT_TRUE(tx_deploy_result) << std::format("deployTransformation failed: {}", tx_deploy_result.error().kind);
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, time, storage_path)).has_value());
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimension(pitch, "");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, pitch, storage_path)).has_value());
 
-    ConnectorRecord left = makeConnectorRecord("LEFT", owner_hex);
+    ConnectorRecord left = makeConnectorRecord("LEFT", author_hex);
     addDimension(left, "TIME");
     addDimension(left, "PITCH");
     const auto left_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, left, storage_path));
     ASSERT_TRUE(left_result.has_value()) << std::format("deployConnector(LEFT) failed: {}", left_result.error().kind);
 
-    ConnectorRecord right = makeConnectorRecord("RIGHT", owner_hex);
+    ConnectorRecord right = makeConnectorRecord("RIGHT", author_hex);
     addDimension(right, "PITCH");
     addDimension(right, "TIME");
     const auto right_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, right, storage_path));
     ASSERT_TRUE(right_result.has_value()) << std::format("deployConnector(RIGHT) failed: {}", right_result.error().kind);
 
-    const auto left_hash_res = callGetFormatHash(io_context, evm_instance, owner, "LEFT");
+    const auto left_hash_res = callGetFormatHash(io_context, evm_instance, author, "LEFT");
     ASSERT_TRUE(left_hash_res.has_value()) << left_hash_res.error();
-    const auto right_hash_res = callGetFormatHash(io_context, evm_instance, owner, "RIGHT");
+    const auto right_hash_res = callGetFormatHash(io_context, evm_instance, author, "RIGHT");
     ASSERT_TRUE(right_hash_res.has_value()) << right_hash_res.error();
 
     EXPECT_TRUE(equalBytes32(*left_hash_res, *right_hash_res));
@@ -563,40 +563,40 @@ TEST_F(UnitTest, PT_Registry_FormatHash_IgnoresScalarMultiplicity)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_format_multiset");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const chain::Address author = makeAddressFromSuffix("pt_format_multiset");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const std::string owner_hex = evmc::hex(owner);
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.set_author(author_hex);
     const auto tx_deploy_result = runAwaitable(
         io_context,
         loader::deployTransformation(evm_instance, registry, transformation_record, storage_path));
     ASSERT_TRUE(tx_deploy_result) << std::format("deployTransformation failed: {}", tx_deploy_result.error().kind);
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimension(pitch, "");
     const auto pitch_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, pitch, storage_path));
     ASSERT_TRUE(pitch_result) << std::format("deployConnector(PITCH) failed: {}", pitch_result.error().kind);
 
-    ConnectorRecord one = makeConnectorRecord("FMT_ONE_PITCH", owner_hex);
+    ConnectorRecord one = makeConnectorRecord("FMT_ONE_PITCH", author_hex);
     addDimension(one, "PITCH");
     const auto one_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, one, storage_path));
     ASSERT_TRUE(one_result) << std::format("deployConnector(FMT_ONE_PITCH) failed: {}", one_result.error().kind);
 
-    ConnectorRecord two = makeConnectorRecord("FMT_TWO_PITCH", owner_hex);
+    ConnectorRecord two = makeConnectorRecord("FMT_TWO_PITCH", author_hex);
     addDimension(two, "PITCH");
     addDimension(two, "PITCH");
     const auto two_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, two, storage_path));
     ASSERT_TRUE(two_result) << std::format("deployConnector(FMT_TWO_PITCH) failed: {}", two_result.error().kind);
 
-    const auto one_hash_res = callGetFormatHash(io_context, evm_instance, owner, "FMT_ONE_PITCH");
+    const auto one_hash_res = callGetFormatHash(io_context, evm_instance, author, "FMT_ONE_PITCH");
     ASSERT_TRUE(one_hash_res.has_value()) << one_hash_res.error();
-    const auto two_hash_res = callGetFormatHash(io_context, evm_instance, owner, "FMT_TWO_PITCH");
+    const auto two_hash_res = callGetFormatHash(io_context, evm_instance, author, "FMT_TWO_PITCH");
     ASSERT_TRUE(two_hash_res.has_value()) << two_hash_res.error();
 
     EXPECT_TRUE(equalBytes32(*one_hash_res, *two_hash_res));
@@ -623,43 +623,43 @@ TEST_F(UnitTest, PT_Registry_FormatHash_IsPathSensitiveAcrossBindingSlots)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_format_slot_bind");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const chain::Address author = makeAddressFromSuffix("pt_format_slot_bind");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const std::string owner_hex = evmc::hex(owner);
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.set_author(author_hex);
     const auto tx_deploy_result = runAwaitable(
         io_context,
         loader::deployTransformation(evm_instance, registry, transformation_record, storage_path));
     ASSERT_TRUE(tx_deploy_result) << std::format("deployTransformation failed: {}", tx_deploy_result.error().kind);
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimension(pitch, "");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, pitch, storage_path)).has_value());
 
-    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", author_hex);
     addDimension(base2, "");
     addDimension(base2, "");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, base2, storage_path)).has_value());
 
-    ConnectorRecord bind_slot0 = makeConnectorRecord("BIND_SLOT0", owner_hex);
+    ConnectorRecord bind_slot0 = makeConnectorRecord("BIND_SLOT0", author_hex);
     addDimension(bind_slot0, "BASE2", {{"0", "PITCH"}});
     const auto bind_slot0_res = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, bind_slot0, storage_path));
     ASSERT_TRUE(bind_slot0_res.has_value()) << std::format("deployConnector(BIND_SLOT0) failed: {}", bind_slot0_res.error().kind);
 
-    ConnectorRecord bind_slot1 = makeConnectorRecord("BIND_SLOT1", owner_hex);
+    ConnectorRecord bind_slot1 = makeConnectorRecord("BIND_SLOT1", author_hex);
     addDimension(bind_slot1, "BASE2", {{"1", "PITCH"}});
     const auto bind_slot1_res = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, bind_slot1, storage_path));
     ASSERT_TRUE(bind_slot1_res.has_value()) << std::format("deployConnector(BIND_SLOT1) failed: {}", bind_slot1_res.error().kind);
 
-    const auto slot0_hash_res = callGetFormatHash(io_context, evm_instance, owner, "BIND_SLOT0");
+    const auto slot0_hash_res = callGetFormatHash(io_context, evm_instance, author, "BIND_SLOT0");
     ASSERT_TRUE(slot0_hash_res.has_value()) << slot0_hash_res.error();
-    const auto slot1_hash_res = callGetFormatHash(io_context, evm_instance, owner, "BIND_SLOT1");
+    const auto slot1_hash_res = callGetFormatHash(io_context, evm_instance, author, "BIND_SLOT1");
     ASSERT_TRUE(slot1_hash_res.has_value()) << slot1_hash_res.error();
 
     EXPECT_FALSE(equalBytes32(*slot0_hash_res, *slot1_hash_res));
@@ -687,51 +687,51 @@ TEST_F(UnitTest, PT_Registry_FormatHash_MatchesForSameScalarNamesWhenTailLabelsM
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_format_paths");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const chain::Address author = makeAddressFromSuffix("pt_format_paths");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const std::string owner_hex = evmc::hex(owner);
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.set_author(author_hex);
     const auto tx_deploy_result = runAwaitable(
         io_context,
         loader::deployTransformation(evm_instance, registry, transformation_record, storage_path));
     ASSERT_TRUE(tx_deploy_result) << std::format("deployTransformation failed: {}", tx_deploy_result.error().kind);
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     const auto time_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, time, storage_path));
     ASSERT_TRUE(time_result) << std::format("deployConnector(TIME) failed: {}", time_result.error().kind);
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimension(pitch, "");
     const auto pitch_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, pitch, storage_path));
     ASSERT_TRUE(pitch_result) << std::format("deployConnector(PITCH) failed: {}", pitch_result.error().kind);
 
-    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", author_hex);
     addDimension(base2, "");
     addDimension(base2, "");
     const auto base2_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, base2, storage_path));
     ASSERT_TRUE(base2_result) << std::format("deployConnector(BASE2) failed: {}", base2_result.error().kind);
 
-    ConnectorRecord direct = makeConnectorRecord("DIRECT", owner_hex);
+    ConnectorRecord direct = makeConnectorRecord("DIRECT", author_hex);
     addDimension(direct, "TIME");
     addDimension(direct, "PITCH");
     const auto direct_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, direct, storage_path));
     ASSERT_TRUE(direct_result) << std::format("deployConnector(DIRECT) failed: {}", direct_result.error().kind);
 
-    ConnectorRecord bound = makeConnectorRecord("BOUND", owner_hex);
+    ConnectorRecord bound = makeConnectorRecord("BOUND", author_hex);
     addDimension(bound, "BASE2", {{"0", "TIME"}, {"1", "PITCH"}});
     const auto bound_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, bound, storage_path));
     ASSERT_TRUE(bound_result) << std::format("deployConnector(BOUND) failed: {}", bound_result.error().kind);
 
-    const auto direct_hash_res = callGetFormatHash(io_context, evm_instance, owner, "DIRECT");
+    const auto direct_hash_res = callGetFormatHash(io_context, evm_instance, author, "DIRECT");
     ASSERT_TRUE(direct_hash_res.has_value()) << direct_hash_res.error();
-    const auto bound_hash_res = callGetFormatHash(io_context, evm_instance, owner, "BOUND");
+    const auto bound_hash_res = callGetFormatHash(io_context, evm_instance, author, "BOUND");
     ASSERT_TRUE(bound_hash_res.has_value()) << bound_hash_res.error();
 
     EXPECT_TRUE(equalBytes32(*direct_hash_res, *bound_hash_res));
@@ -762,20 +762,20 @@ TEST_F(UnitTest, PT_Registry_ScalarLabels_AnswerEveryScalarIdWhenLabelsRepeat)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_format_label_ids");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("pt_format_label_ids");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.set_author(author_hex);
     ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, transformation_record, storage_path)).has_value());
 
     const auto deploy = [&](const std::string & name, std::initializer_list<std::string> composites)
     {
-        ConnectorRecord record = makeConnectorRecord(name, owner_hex);
+        ConnectorRecord record = makeConnectorRecord(name, author_hex);
         for(const auto & composite : composites) addDimension(record, composite);
         const auto deployed = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, record, storage_path));
         ASSERT_TRUE(deployed.has_value()) << std::format("deployConnector({}) failed: {}", name, deployed.error().kind);
@@ -786,12 +786,12 @@ TEST_F(UnitTest, PT_Registry_ScalarLabels_AnswerEveryScalarIdWhenLabelsRepeat)
     deploy("MIXED", {"TWO_PITCH", "", "PAIR"});
 
     const auto pitch = expectedLabel("PITCH", 0);
-    expectScalarLabels(io_context, evm_instance, owner, "PAIR", {expectedLabel("PAIR", 0), expectedLabel("PAIR", 1)});
-    expectScalarLabels(io_context, evm_instance, owner, "TWO_PITCH", {pitch, pitch});
-    expectScalarLabels(io_context, evm_instance, owner, "MIXED",
+    expectScalarLabels(io_context, evm_instance, author, "PAIR", {expectedLabel("PAIR", 0), expectedLabel("PAIR", 1)});
+    expectScalarLabels(io_context, evm_instance, author, "TWO_PITCH", {pitch, pitch});
+    expectScalarLabels(io_context, evm_instance, author, "MIXED",
         {pitch, pitch, expectedLabel("MIXED", 1), expectedLabel("PAIR", 0), expectedLabel("PAIR", 1)});
 
-    const auto mixed_hash = callGetFormatHash(io_context, evm_instance, owner, "MIXED");
+    const auto mixed_hash = callGetFormatHash(io_context, evm_instance, author, "MIXED");
     ASSERT_TRUE(mixed_hash.has_value()) << mixed_hash.error();
     EXPECT_TRUE(equalBytes32(*mixed_hash, expectedFormatHash({
         {"PITCH", pathHash({0})},
@@ -816,36 +816,36 @@ TEST_F(UnitTest, PT_Registry_ScalarLabels_BindingReplacesTheBoundSlot)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("pt_format_label_bind");
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("pt_format_label_bind");
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
+    const std::string author_hex = evmc::hex(author);
 
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name(kFormatIdentityTransformation);
     transformation_record.mutable_transformation()->set_sol_src("return x;");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.set_author(author_hex);
     ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, transformation_record, storage_path)).has_value());
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimension(pitch, "");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, pitch, storage_path)).has_value());
 
-    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", author_hex);
     addDimension(base2, "");
     addDimension(base2, "");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployConnector(evm_instance, registry, base2, storage_path)).has_value());
 
-    ConnectorRecord bound = makeConnectorRecord("BOUND", owner_hex);
+    ConnectorRecord bound = makeConnectorRecord("BOUND", author_hex);
     addDimension(bound, "PITCH");
     addDimension(bound, "BASE2", {{"1", "PITCH"}});
     const auto bound_result = runAwaitable(io_context, loader::deployConnector(evm_instance, registry, bound, storage_path));
     ASSERT_TRUE(bound_result.has_value()) << std::format("deployConnector(BOUND) failed: {}", bound_result.error().kind);
 
     const auto pitch_label = expectedLabel("PITCH", 0);
-    expectScalarLabels(io_context, evm_instance, owner, "BOUND", {pitch_label, expectedLabel("BASE2", 0), pitch_label});
+    expectScalarLabels(io_context, evm_instance, author, "BOUND", {pitch_label, expectedLabel("BASE2", 0), pitch_label});
 
-    const auto bound_hash = callGetFormatHash(io_context, evm_instance, owner, "BOUND");
+    const auto bound_hash = callGetFormatHash(io_context, evm_instance, author, "BOUND");
     ASSERT_TRUE(bound_hash.has_value()) << bound_hash.error();
     EXPECT_TRUE(equalBytes32(*bound_hash, expectedFormatHash({
         {"PITCH", pathHash({0})},

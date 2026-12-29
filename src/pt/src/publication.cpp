@@ -5,13 +5,11 @@
 #include <tuple>
 #include <utility>
 
-#include <nlohmann/json.hpp>
 #include <secp256k1.h>
 #include <secp256k1_recovery.h>
 
 #include "address.hpp"
 #include "crypto.hpp"
-#include "parser.hpp"
 
 #include "publication.hpp"
 
@@ -165,16 +163,14 @@ namespace dcn::pt
 {
     namespace
     {
-        const std::string PUBLICATION_TUPLE = "(uint8,string,bytes32,bytes32,uint256)";
+        const std::string PUBLICATION_TUPLE = "(uint8,string,bytes32)";
 
         abi::Component publicationComponent(const Publication & publication)
         {
             const std::vector<abi::Component> fields{
                 abi::uintComponent(static_cast<std::uint64_t>(publication.kind)),
                 abi::stringComponent(publication.name),
-                abi::bytes32Component(publication.content_hash),
-                abi::bytes32Component(publication.metadata_hash),
-                abi::bytes32Component(publication.salt)
+                abi::bytes32Component(publication.content_hash)
             };
 
             // The tuple holds a string, so it encodes as a dynamic component.
@@ -186,6 +182,11 @@ namespace dcn::pt
             return std::format("publish(bytes,{})", PUBLICATION_TUPLE);
         }
 
+        std::string publishConnectorSignature()
+        {
+            return std::format("publishConnector({},bytes,string[])", PUBLICATION_TUPLE);
+        }
+
         std::vector<std::uint8_t> encodeCall(
             const std::string & signature,
             const std::vector<abi::Component> & arguments)
@@ -195,29 +196,6 @@ namespace dcn::pt
             out.insert(out.end(), body.begin(), body.end());
             return out;
         }
-
-        std::optional<evmc::bytes32> tupleWord(const std::span<const std::uint8_t> tuple, const std::size_t index)
-        {
-            if(tuple.size() < (index + 1) * 32) return std::nullopt;
-            evmc::bytes32 out{};
-            std::copy_n(tuple.data() + index * 32, 32, out.bytes);
-            return out;
-        }
-
-        std::optional<EntityKind> tupleKind(const std::span<const std::uint8_t> tuple)
-        {
-            const auto encoded = chain::readWordAsSizeT(tuple.data(), tuple.size(), 0);
-            if(!encoded || *encoded > 2) return std::nullopt;
-            return static_cast<EntityKind>(*encoded);
-        }
-
-        std::optional<std::string> tupleName(const std::span<const std::uint8_t> tuple)
-        {
-            const auto offset = chain::readWordAsSizeT(tuple.data(), tuple.size(), 32);
-            if(!offset) return std::nullopt;
-            return chain::decodeAbiString(tuple.data(), tuple.size(), *offset);
-        }
-
     }
 
     evmc::bytes32 computeContentHash(const std::string & artifact_bytes)
@@ -225,30 +203,20 @@ namespace dcn::pt
         return chain::keccakString(artifact_bytes);
     }
 
-    evmc::bytes32 computeMetadataHash(const EntityKind kind, const std::string & name)
+    evmc::bytes32 entityKey(const EntityKind kind, const std::string & name)
     {
-        const std::string canonical = parse::dumpJsonLossy(nlohmann::json{
-            {"entity_type", std::string(entityKindName(kind))},
-            {"name", name},
-            {"schema_version", 1}
-        });
-        return chain::keccakString(canonical);
+        return chain::keccakBytes(abi::encodeTuple({
+            abi::uintComponent(static_cast<std::uint64_t>(kind)),
+            abi::bytes32Component(chain::keccakString(name))}));
     }
 
     chain::Address predictEntityAddress(
         const chain::Address & registry_address,
-        const Publication & publication,
-        const chain::Address & owner,
+        const EntityKind kind,
+        const std::string & name,
         const std::span<const std::uint8_t> creation_code)
     {
-        const std::vector<std::uint8_t> salt_preimage = abi::encodeTuple({
-            abi::addressComponent(registry_address),
-            abi::uintComponent(static_cast<std::uint64_t>(publication.kind)),
-            abi::bytes32Component(chain::keccakString(publication.name)),
-            abi::addressComponent(owner),
-            abi::bytes32Component(publication.content_hash),
-            abi::bytes32Component(publication.salt)});
-        const evmc::bytes32 salt = chain::keccakBytes(salt_preimage);
+        const evmc::bytes32 salt = entityKey(kind, name);
         const evmc::bytes32 code_hash = chain::keccakBytes(creation_code);
 
         std::vector<std::uint8_t> preimage{0xFF};
@@ -269,43 +237,93 @@ namespace dcn::pt
         return encodeCall(publishSignature(), {abi::bytesComponent(creation_code), publicationComponent(publication)});
     }
 
-    std::optional<PublishCallParts> decodePublishCallParts(const std::span<const std::uint8_t> call)
+    std::vector<std::uint8_t> encodePublishConnectorCall(
+        const Publication & publication,
+        const std::span<const std::uint8_t> definition,
+        const std::vector<std::string> & dependency_names)
     {
-        if(call.size() < 4) return std::nullopt;
-        const std::uint8_t * arguments = call.data() + 4;
-        const std::size_t arguments_size = call.size() - 4;
-        const auto code_offset = chain::readWordAsSizeT(arguments, arguments_size, 0);
-        const auto tuple_offset = chain::readWordAsSizeT(arguments, arguments_size, 32);
-        if(!code_offset || !tuple_offset || *tuple_offset > arguments_size) return std::nullopt;
-        // An ABI bytes value is encoded as a string.
-        const auto code = chain::decodeAbiString(arguments, arguments_size, *code_offset);
-        if(!code || code->empty()) return std::nullopt;
-        return PublishCallParts{
-            .creation_code = std::vector<std::uint8_t>(code->begin(), code->end()),
-            .publication = std::span<const std::uint8_t>(arguments + *tuple_offset, arguments_size - *tuple_offset)};
+        return encodeCall(publishConnectorSignature(), {publicationComponent(publication), abi::bytesComponent(definition),
+            abi::stringArrayComponent(dependency_names)});
     }
 
-    std::optional<Publication> decodePublishCall(const std::span<const std::uint8_t> calldata)
+    std::vector<std::uint8_t> encodeConnectorBuildCall(
+        const chain::Address & registry,
+        const chain::Address & author,
+        const Publication & publication,
+        const std::span<const std::uint8_t> definition,
+        const std::vector<std::string> & dependency_names)
     {
-        const std::vector<std::uint8_t> selector = chain::constructSelector(publishSignature());
-        if(calldata.size() < 4 || !std::equal(selector.begin(), selector.end(), calldata.begin())) return std::nullopt;
+        return encodeCall("build(address,address,string,bytes32,bytes,string[])", {
+            abi::addressComponent(registry), abi::addressComponent(author), abi::stringComponent(publication.name),
+            abi::bytes32Component(publication.content_hash), abi::bytesComponent(definition),
+            abi::stringArrayComponent(dependency_names)});
+    }
 
-        const auto parts = decodePublishCallParts(calldata);
-        if(!parts) return std::nullopt;
-        const std::span<const std::uint8_t> tuple = parts->publication;
-        auto kind = tupleKind(tuple);
-        auto name = tupleName(tuple);
-        const auto content_hash = tupleWord(tuple, 2);
-        const auto metadata_hash = tupleWord(tuple, 3);
-        const auto salt = tupleWord(tuple, 4);
-        if(!kind || !name || !content_hash || !metadata_hash || !salt) return std::nullopt;
+    std::optional<std::vector<std::uint8_t>> decodeConnectorBuildResult(const std::span<const std::uint8_t> output)
+    {
+        const auto offset = chain::readWordAsSizeT(output.data(), output.size(), 0);
+        // An ABI bytes value is encoded as a string.
+        const auto args = offset ? chain::decodeAbiString(output.data(), output.size(), *offset) : std::nullopt;
+        if(!args) return std::nullopt;
+        return std::vector<std::uint8_t>(args->begin(), args->end());
+    }
 
-        return Publication{
-            .kind = *kind,
-            .name = std::move(*name),
-            .content_hash = *content_hash,
-            .metadata_hash = *metadata_hash,
-            .salt = *salt};
+    std::vector<std::uint8_t> connectorCloneCode(const chain::Address & implementation, const std::span<const std::uint8_t> args)
+    {
+        // PUSH2 <runtime length> RETURNDATASIZE DUP2 PUSH1 0x0a RETURNDATASIZE CODECOPY RETURN, then the
+        // EIP-1167 runtime delegating to `implementation`, then the args.
+        static constexpr std::uint8_t deploy[] = {0x3d, 0x81, 0x60, 0x0a, 0x3d, 0x39, 0xf3};
+        static constexpr std::uint8_t prefix[] = {0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73};
+        static constexpr std::uint8_t suffix[] = {0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b, 0xf3};
+        const std::size_t runtime_length = sizeof(prefix) + 20 + sizeof(suffix) + args.size();
+        std::vector<std::uint8_t> code{0x61, static_cast<std::uint8_t>(runtime_length >> 8), static_cast<std::uint8_t>(runtime_length)};
+        code.insert(code.end(), std::begin(deploy), std::end(deploy));
+        code.insert(code.end(), std::begin(prefix), std::end(prefix));
+        code.insert(code.end(), implementation.bytes, implementation.bytes + 20);
+        code.insert(code.end(), std::begin(suffix), std::end(suffix));
+        code.insert(code.end(), args.begin(), args.end());
+        return code;
+    }
+
+    std::optional<ConnectorClone> decodeConnectorClone(const std::span<const std::uint8_t> runtime)
+    {
+        constexpr std::size_t prefix = CLONE_PREFIX;
+        constexpr std::size_t header = CLONE_HEADER;
+        if(runtime.size() < prefix + header || runtime.size() > MAX_RUNTIME_CODE) return std::nullopt;
+        ConnectorClone out;
+        std::copy_n(runtime.data() + CLONE_IMPLEMENTATION_AT, 20, out.implementation.bytes);
+        const auto canonical = connectorCloneCode(out.implementation, runtime.subspan(prefix));
+        if(!std::equal(runtime.begin(), runtime.end(), canonical.begin() + CLONE_CREATION_PREFIX)) return std::nullopt;
+        const std::size_t definition = prefix + header
+            + 2 * runtime[prefix + CLONE_DIM_COUNT_AT] + runtime[prefix + CLONE_NAME_LENGTH_AT];
+        if(definition >= runtime.size()) return std::nullopt;
+        const std::size_t count = runtime[definition];
+        out.dependencies_offset = definition + 1;
+        if(count > (runtime.size() - out.dependencies_offset) / 21) return std::nullopt;
+        for(std::size_t i = 0; i < count; ++i)
+        {
+            const auto at = out.dependencies_offset + 21 * i;
+            if(runtime[at] > 2) return std::nullopt;
+            chain::Address address{};
+            std::copy_n(runtime.data() + at + 1, 20, address.bytes);
+            if(address == chain::Address{}) return std::nullopt;
+            out.dependencies.emplace_back(static_cast<EntityKind>(runtime[at]), address);
+        }
+        return out;
+    }
+
+    std::optional<evmc::bytes32> decodeIdentityContentHash(
+        const std::span<const std::uint8_t> output, const EntityKind kind, const std::string_view name)
+    {
+        if(output.size() < 4 * 32) return std::nullopt;
+        if(chain::readWordAsSizeT(output.data(), output.size(), 0) != static_cast<std::size_t>(kind)
+           || chain::readWordAsSizeT(output.data(), output.size(), 32) != PT_ENTITY_VERSION)
+            return std::nullopt;
+        const auto name_offset = chain::readWordAsSizeT(output.data(), output.size(), 64);
+        if(!name_offset || chain::decodeAbiString(output.data(), output.size(), *name_offset) != name) return std::nullopt;
+        evmc::bytes32 content_hash{};
+        std::copy_n(output.data() + 3 * 32, 32, content_hash.bytes);
+        return content_hash;
     }
 
     std::optional<chain::Address> recoverSigner(

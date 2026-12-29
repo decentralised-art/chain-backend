@@ -91,7 +91,7 @@ namespace
 // Local entity names
 // ---------------------------------------------------------------------------
 
-TEST_F(UnitTest, API_AdmitLocalEntityName_RefusesInvalidAndChainOwnedNames)
+TEST_F(UnitTest, API_AdmitLocalEntityName_RefusesInvalidAndChainAuthoredNames)
 {
     asio::io_context io_context;
     registry::Registry registry(io_context);
@@ -134,7 +134,7 @@ TEST_F(UnitTest, API_AdmitLocalEntityName_RefusesANameProjectedFromAChain)
     registry::Registry registry(io_context);
 
     TransformationRecord record;
-    record.set_owner(chain::addressToHex(makeAddressFromByte(0x42)));
+    record.set_author(chain::addressToHex(makeAddressFromByte(0x42)));
     record.mutable_transformation()->set_name("OnChain");
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformationVersion(chainSource(), makeAddressFromByte(0x61), record)));
 
@@ -159,8 +159,8 @@ TEST_F(UnitTest, API_PublishConfirm_ValidatesRouteAuthenticationAndBody)
     auto node = std::make_shared<FakeNode>();
     const publish::Publisher publisher(makeClient(node), makeManifest());
 
-    const chain::Address owner = makeAddressFromByte(0x42);
-    const std::string token = auth_manager.generateAccessToken(owner);
+    const chain::Address author = makeAddressFromByte(0x42);
+    const std::string token = auth_manager.generateAccessToken(author);
     const json body{{"name", "PubTx"}, {"content_hash", hexBytes(0xAA, 32)}, {"tx_hash", hexBytes(0x99, 32)}};
 
     const auto confirm = [&](const std::string & kind, const std::string & request_token, const json & request_body,
@@ -194,8 +194,8 @@ TEST_F(UnitTest, API_PublishConfirm_AnswersPendingUntilTheRegistryEventIsMined)
     auto node = std::make_shared<FakeNode>();
     const publish::Publisher publisher(makeClient(node), makeManifest());
 
-    const chain::Address owner = makeAddressFromByte(0x42);
-    const std::string token = auth_manager.generateAccessToken(owner);
+    const chain::Address author = makeAddressFromByte(0x42);
+    const std::string token = auth_manager.generateAccessToken(author);
     const std::string tx_hash = hexBytes(0x99, 32);
     const evmc::bytes32 content_hash = bytes32OfFill(0xAA);
     const json body{{"name", "PubTx"}, {"content_hash", chain::bytes32ToHex(content_hash)}, {"tx_hash", tx_hash}};
@@ -212,87 +212,102 @@ TEST_F(UnitTest, API_PublishConfirm_AnswersPendingUntilTheRegistryEventIsMined)
     EXPECT_EQ(bodyOf(pending)["tx_hash"], tx_hash);
 
     node->receipt = makeTransformationAddedReceipt(
-        tx_hash, "PubTx", owner, content_hash, pt::computeMetadataHash(pt::EntityKind::TRANSFORMATION, "PubTx"));
+        tx_hash, "PubTx", author, content_hash);
     const auto mined = confirm();
     ASSERT_EQ(mined.getCode(), http::Code::Created) << mined.getBody();
     const json result = bodyOf(mined);
     EXPECT_EQ(result["status"], "mined");
     EXPECT_EQ(result["kind"], "transformation");
     EXPECT_EQ(result["block_number"], 99);
-    EXPECT_EQ(result["owner"], chain::addressToHex(owner));
+    EXPECT_EQ(result["author"], chain::addressToHex(author));
     EXPECT_EQ(result["address"], hexAddress(0x55));
 }
 
-TEST_F(UnitTest, API_PublishSend_ValidatesRouteAuthenticationAndBody)
+// The server relays only the author's signature over exactly what it rebuilds from the author's
+// local definition, as /prepare does: the same publication, from the same creation code.
+TEST_F(UnitTest, API_PublishSend_ForwardsOnlyTheAuthorsSignedRebuildOfTheirLocalEntity)
 {
+    ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
+    ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts")) << std::format("Missing PT contracts at '{}'", (ptPath() / "contracts").string());
+
+    const auto paths = makeTempEventsPaths("api_publish_send");
+    const auto storage = makeStorage(paths.root);
+
     asio::io_context io_context;
+    registry::Registry registry(io_context);
     auth::AuthManager auth_manager(io_context);
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+
+    const auto author = makeAuthorSigner();
+    TransformationRecord record;
+    record.set_author(chain::addressToHex(author->address()));
+    record.mutable_transformation()->set_name("PubTx");
+    record.mutable_transformation()->set_sol_src("return x;");
+    ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, record, storage)).has_value());
+    const auto prepared = runAwaitable(io_context, loader::prepareTransformationPublication(evm_instance, record, storage));
+    ASSERT_TRUE(prepared.has_value());
+
     auto node = std::make_shared<FakeNode>();
     const publish::Publisher publisher(makeClient(node), makeManifest());
+    config::Config cfg;
+    cfg.storage_path = storage;
 
-    const auto owner = makeOwnerSigner();
-    const pt::Publication publication = makeRelayedPublication("PubTx");
-    const std::string token = auth_manager.generateAccessToken(owner->address());
+    publish::Transaction transaction = makePublicationTransaction(prepared->publication);
+    transaction.data = pt::encodePublishCall(prepared->creation_code, prepared->publication);
+    const std::string raw = signTransaction(*author, transaction);
     const json body{
         {"name", "PubTx"},
-        {"content_hash", chain::bytes32ToHex(publication.content_hash)},
-        {"raw_tx", signTransaction(*owner, makePublicationTransaction(publication))}};
+        {"content_hash", chain::bytes32ToHex(prepared->publication.content_hash)},
+        {"raw_tx", raw}};
+    const std::string token = auth_manager.generateAccessToken(author->address());
 
     const auto send = [&](const std::string & kind, const std::string & request_token, const json & request_body,
                           const publish::Publisher * target)
     {
         return runAwaitable(io_context, POST_publishSend(
             postRequest("/publish/" + kind + "/send", request_token, request_body),
-            {kindArg(kind)}, {}, auth_manager, target));
+            {kindArg(kind)}, {}, auth_manager, evm_instance, target, cfg));
+    };
+    const auto sendBody = [&](const json & request_body) { return send("transformation", token, request_body, &publisher); };
+    const auto sendSigned = [&](const publish::Transaction & candidate)
+    {
+        json signed_body = body;
+        signed_body["raw_tx"] = signTransaction(*author, candidate);
+        return sendBody(signed_body);
     };
 
+    // Route, authentication and body.
     EXPECT_EQ(send("transformation", token, body, nullptr).getCode(), http::Code::Forbidden);
     EXPECT_EQ(send("widget", token, body, &publisher).getCode(), http::Code::NotFound);
     EXPECT_EQ(send("transformation", "", body, &publisher).getCode(), http::Code::Unauthorized);
-
     json bad_hash = body;
     bad_hash["content_hash"] = "0x1234";
-    EXPECT_EQ(send("transformation", token, bad_hash, &publisher).getCode(), http::Code::BadRequest);
-
+    EXPECT_EQ(sendBody(bad_hash).getCode(), http::Code::BadRequest);
     json no_raw = body;
     no_raw.erase("raw_tx");
-    EXPECT_EQ(send("transformation", token, no_raw, &publisher).getCode(), http::Code::BadRequest);
-
+    EXPECT_EQ(sendBody(no_raw).getCode(), http::Code::BadRequest);
     json garbage = body;
     garbage["raw_tx"] = "0x02c0";
-    EXPECT_EQ(send("transformation", token, garbage, &publisher).getCode(), http::Code::BadRequest);
+    EXPECT_EQ(sendBody(garbage).getCode(), http::Code::BadRequest);
 
-    EXPECT_TRUE(node->sent_raw_transactions.empty());
-}
+    // Only the author's own local entity is rebuilt, at the content hash the author prepared.
+    json never_created = body;
+    never_created["name"] = "NeverCreated";
+    EXPECT_EQ(sendBody(never_created).getCode(), http::Code::NotFound);
+    const std::string other_token = auth_manager.generateAccessToken(makeAddressFromByte(0x43));
+    EXPECT_EQ(send("transformation", other_token, body, &publisher).getCode(), http::Code::Forbidden);
+    json other_content = body;
+    other_content["content_hash"] = wordOfFill(0x11);
+    EXPECT_EQ(sendBody(other_content).getCode(), http::Code::Conflict);
 
-TEST_F(UnitTest, API_PublishSend_ForwardsOnlyTheOwnersSignedPublication)
-{
-    asio::io_context io_context;
-    auth::AuthManager auth_manager(io_context);
-    auto node = std::make_shared<FakeNode>();
-    const publish::Publisher publisher(makeClient(node), makeManifest());
-
-    const auto owner = makeOwnerSigner();
-    const pt::Publication publication = makeRelayedPublication("PubTx");
-    const std::string raw = signTransaction(*owner, makePublicationTransaction(publication));
-    const json body{
-        {"name", "PubTx"},
-        {"content_hash", chain::bytes32ToHex(publication.content_hash)},
-        {"raw_tx", raw}};
-
-    const auto send = [&](const chain::Address & caller)
-    {
-        const std::string token = auth_manager.generateAccessToken(caller);
-        return runAwaitable(io_context, POST_publishSend(
-            postRequest("/publish/transformation/send", token, body),
-            {kindArg("transformation")}, {}, auth_manager, &publisher));
-    };
-
-    // Another account's session cannot pass the owner's transaction off as its own.
-    EXPECT_EQ(send(makeAddressFromByte(0x43)).getCode(), http::Code::Forbidden);
+    // The named publication with creation code the server does not build is not relayed.
+    publish::Transaction other_code = transaction;
+    other_code.data = pt::encodePublishCall(std::vector<std::uint8_t>{0x60, 0x00, 0x60, 0x00, 0xF3}, prepared->publication);
+    EXPECT_EQ(sendSigned(other_code).getCode(), http::Code::BadRequest);
     EXPECT_TRUE(node->sent_raw_transactions.empty());
 
-    const auto sent = send(owner->address());
+    const auto sent = sendBody(body);
     ASSERT_EQ(sent.getCode(), http::Code::Accepted) << sent.getBody();
     EXPECT_EQ(bodyOf(sent)["status"], "pending");
     EXPECT_EQ(bodyOf(sent)["tx_hash"], publish::transactionHash(raw));
@@ -301,10 +316,10 @@ TEST_F(UnitTest, API_PublishSend_ForwardsOnlyTheOwnersSignedPublication)
 
     // A used account nonce is resolved by preparing again.
     node->send_error = rpc::RpcError{.kind = rpc::RpcError::Kind::EXECUTION, .code = -32000, .message = "nonce too low"};
-    EXPECT_EQ(send(owner->address()).getCode(), http::Code::Conflict);
+    EXPECT_EQ(sendBody(body).getCode(), http::Code::Conflict);
 }
 
-TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnOwnerPaidTransaction)
+TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnAuthorPaidTransaction)
 {
     ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
     ASSERT_TRUE(std::filesystem::exists(ptPath() / "contracts")) << std::format("Missing PT contracts at '{}'", (ptPath() / "contracts").string());
@@ -318,9 +333,9 @@ TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnOwnerPaid
     evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     io_context.run();
 
-    const chain::Address owner = makeAddressFromByte(0x42);
+    const chain::Address author = makeAddressFromByte(0x42);
     TransformationRecord record;
-    record.set_owner(chain::addressToHex(owner));
+    record.set_author(chain::addressToHex(author));
     record.mutable_transformation()->set_name("PubTx");
     record.mutable_transformation()->set_sol_src("return x;");
     ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(evm_instance, registry, record, storage)).has_value());
@@ -343,7 +358,7 @@ TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnOwnerPaid
         return prepareWith(caller, json{{"name", name}});
     };
 
-    const auto prepared = prepare(owner, "PubTx");
+    const auto prepared = prepare(author, "PubTx");
     ASSERT_EQ(prepared.getCode(), http::Code::OK) << prepared.getBody();
     const json body = bodyOf(prepared);
     EXPECT_EQ(body["status"], "prepared");
@@ -355,18 +370,17 @@ TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnOwnerPaid
     const auto missing_artifact = runAwaitable(io_context,GET_artifact(http::Request{},
         {kindArg(chain::bytes32ToHex(evmc::bytes32{}))},{},registry));
     EXPECT_EQ(missing_artifact.getCode(),http::Code::NotFound);
-    EXPECT_EQ(body["transaction"]["from"], chain::addressToHex(owner));
+    EXPECT_EQ(body["transaction"]["from"], chain::addressToHex(author));
     EXPECT_EQ(body["transaction"]["to"], REGISTRY_ADDRESS);
     EXPECT_EQ(body["transaction"]["chainId"], "0x1");
     EXPECT_EQ(body["transaction"]["gas"], "0x2bf20");
     EXPECT_TRUE(body["transaction"]["data"].get<std::string>().starts_with("0x"));
-    EXPECT_EQ(body["salt"], chain::bytes32ToHex(evmc::bytes32{}));
     EXPECT_FALSE(body.contains("publication_nonce"));
     // A browser wallet picks its own nonce and fees.
     EXPECT_FALSE(body.contains("signing"));
 
     // A relay adds what an offline signer needs to complete the transaction.
-    const auto relayed = prepareWith(owner, json{{"name", "PubTx"}, {"relay", true}});
+    const auto relayed = prepareWith(author, json{{"name", "PubTx"}, {"relay", true}});
     ASSERT_EQ(relayed.getCode(), http::Code::OK) << relayed.getBody();
     const json signing = bodyOf(relayed)["signing"];
     EXPECT_EQ(signing["type"], "0x2");
@@ -374,25 +388,31 @@ TEST_F(UnitTest, API_PublishPrepare_RebuildsTheCallersLocalEntityIntoAnOwnerPaid
     EXPECT_EQ(signing["maxFeePerGas"], "0xd09dc300");          // 2 x 1 gwei base fee + 1.5 gwei tip
     EXPECT_EQ(signing["maxPriorityFeePerGas"], "0x59682f00");  // 1.5 gwei
     EXPECT_EQ(signing["value"], "0x0");
-    EXPECT_EQ(prepareWith(owner, json{{"name", "PubTx"}, {"relay", "yes"}}).getCode(), http::Code::BadRequest);
+    EXPECT_EQ(prepareWith(author, json{{"name", "PubTx"}, {"relay", "yes"}}).getCode(), http::Code::BadRequest);
 
     // The server sent nothing.
     EXPECT_TRUE(node->sent_raw_transactions.empty());
 
-    // Only the owner can publish it, and only what exists locally can be rebuilt.
+    // Only the author can publish it, and only what exists locally can be rebuilt.
     EXPECT_EQ(prepare(makeAddressFromByte(0x43), "PubTx").getCode(), http::Code::Forbidden);
-    EXPECT_EQ(prepare(owner, "NeverCreated").getCode(), http::Code::NotFound);
+    EXPECT_EQ(prepare(author, "NeverCreated").getCode(), http::Code::NotFound);
 
     // The registry already holds exactly this publication: there is nothing to send.
     node->contains_entity = true;
     node->entity_content_hash = body["content_hash"].get<std::string>();
-    const auto published = prepare(owner, "PubTx");
+    const auto published = prepare(author, "PubTx");
     ASSERT_EQ(published.getCode(), http::Code::OK) << published.getBody();
     EXPECT_EQ(bodyOf(published)["status"], "published");
 
     // Something else under the name is a conflict.
     node->entity_content_hash = wordOfFill(0x11);
-    EXPECT_EQ(prepare(owner, "PubTx").getCode(), http::Code::Conflict);
+    EXPECT_EQ(prepare(author, "PubTx").getCode(), http::Code::Conflict);
+
+    // The same publication sent by another account holds the name for that account.
+    node->entity_content_hash = body["content_hash"].get<std::string>();
+    node->entity_author = wordOfAddress(hexAddress(0x43));
+    const auto copied = prepare(author, "PubTx");
+    EXPECT_EQ(copied.getCode(), http::Code::Conflict) << copied.getBody();
 }
 
 // ---------------------------------------------------------------------------
@@ -410,7 +430,7 @@ TEST_F(UnitTest, API_Execute_RunsTheConnectorAsAGasCappedEthCallOnTheRunner)
         if(chain::normalizeHex(request.at("params").at(0).value("to", "")) != RUNNER_ADDRESS) return {};
         if(runner_answer == "particles")
         {
-            return rpcResult(request, encodeParticlesResult({{"/ChainConnector:0", {7, 8, 9}}}));
+            return rpcResult(request, encodeGenWithPathsResult({{7, 8, 9}}, {"/ChainConnector:0"}));
         }
 
         std::vector<std::uint8_t> revert;
@@ -462,16 +482,18 @@ TEST_F(UnitTest, API_Execute_RunsTheConnectorAsAGasCappedEthCallOnTheRunner)
     EXPECT_EQ(body["runner"], RUNNER_ADDRESS);
     EXPECT_EQ(body["registry"], REGISTRY_ADDRESS);
 
-    // One eth_call of Runner.gen at exactly that block, bounded by the configured gas.
-    ASSERT_FALSE(node->calls.empty());
-    const json & call = node->calls.back();
-    EXPECT_EQ(call.at(1).at("blockHash"), hexBytes(0x31, 32));
-    EXPECT_EQ(call.at(1).at("requireCanonical"), true);
-    EXPECT_EQ(call.at(0).at("gas"), "0xf4240");
-    // The runner holds no registry: the call names the one to look the connector up in.
-    const std::string gen_data = call.at(0).at("data").get<std::string>();
-    EXPECT_TRUE(gen_data.starts_with(selectorOf("gen(address,string,uint32,(uint32,uint32,uint32)[])")));
-    EXPECT_EQ(gen_data.substr(10, 64), wordOfAddress(REGISTRY_ADDRESS).substr(2));
+    // One eth_call of Runner.genWithPaths, at exactly that block and bounded by the configured gas.
+    ASSERT_EQ(node->calls.size(), 1u);
+    for(const json & call : node->calls)
+    {
+        EXPECT_EQ(call.at(1).at("blockHash"), hexBytes(0x31, 32));
+        EXPECT_EQ(call.at(1).at("requireCanonical"), true);
+        EXPECT_EQ(call.at(0).at("gas"), "0xf4240");
+        // The runner holds no registry: the call names the one to look the connector up in.
+        EXPECT_EQ(call.at(0).at("data").get<std::string>().substr(10, 64), wordOfAddress(REGISTRY_ADDRESS).substr(2));
+    }
+    EXPECT_TRUE(node->calls.front().at(0).at("data").get<std::string>().starts_with(
+        selectorOf("genWithPaths(address,string,uint32,(uint32,uint32,uint32)[])")));
 
     // A PT error is the connector refusing the request.
     runner_answer = "condition";
@@ -516,6 +538,10 @@ TEST_F(UnitTest, API_Simulate_ValidatesTheRequestAndRefusesUnavailableChainConne
             postRequest("/simulate", "", body), {}, {}, registry, evm_instance, cfg));
     };
 
+    // Without the in-process EVM event source, simulation is refused before anything else.
+    EXPECT_EQ(simulate(json{{"connector_name", "Missing"}, {"particles_count", 1}}).getCode(), http::Code::Forbidden);
+    cfg.chain_ingestion.use_local_evm_source = true;
+
     EXPECT_EQ(simulate(json{{"connector_name", "Any"}, {"particles_count", 0}}).getCode(), http::Code::BadRequest);
     EXPECT_EQ(simulate(json{{"connector_name", "Any"}, {"particles_count", 65537}}).getCode(), http::Code::BadRequest);
 
@@ -530,7 +556,7 @@ TEST_F(UnitTest, API_Simulate_ValidatesTheRequestAndRefusesUnavailableChainConne
 
     // A chain connector without stored creation code cannot be replayed.
     ConnectorRecord record;
-    record.set_owner(chain::addressToHex(makeAddressFromByte(0x42)));
+    record.set_author(chain::addressToHex(makeAddressFromByte(0x42)));
     record.mutable_connector()->set_name("ChainOnly");
     record.mutable_connector()->add_dimensions();
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnectorVersion(chainSource(), makeAddressFromByte(0x60), record)));

@@ -58,16 +58,14 @@ namespace dcn::registry
             // never carried.
             asio::awaitable<bool> addConnector(chain::Address address, ConnectorRecord connector,
                 std::optional<evmc::bytes32> expected_format_hash = std::nullopt);
-            // `pinned_connectors` is given for a connector imported from another protocol: by name, the
-            // definitions of the connectors it pinned, directly or through a pinned composite.
-            // Its graph resolves through them instead of the current versions of those names,
-            // and its transformations and condition, proven by its pins, need no current version.
+            // verified_scalars describes a chain connector's proven immutable graph, independently
+            // of the dependency versions currently selected by name.
             asio::awaitable<bool> addConnectorVersion(
                 EntitySource source,
                 chain::Address address,
                 ConnectorRecord connector,
                 std::optional<evmc::bytes32> expected_format_hash = std::nullopt,
-                std::optional<absl::flat_hash_map<std::string, Connector>> pinned_connectors = std::nullopt);
+                std::shared_ptr<const chain::ResolvedScalarEntries> verified_scalars = nullptr);
             asio::awaitable<bool> addConnectorsBatch(
                 std::vector<std::pair<chain::Address, ConnectorRecord>> connectors,
                 bool all_or_nothing = true);
@@ -123,36 +121,24 @@ namespace dcn::registry
             asio::awaitable<bool> hasRemoteEntity(EntityKind kind, const std::string & name) const;
             asio::awaitable<bool> hasLocalEntity(EntityKind kind, const std::string & name) const;
             // A local entity rebuilt with other code, e.g. by another compiler, keeps its
-            // definition; its local version takes the hashes of its latest event.
+            // definition; its local version takes the content hash of its latest event.
             asio::awaitable<bool> updateLocalVersionHashes(EntityKind kind, std::string name, EntitySource source);
-            asio::awaitable<bool> removeEntityVersion(EntityKind kind, std::string source_id, std::string name);
-            asio::awaitable<bool> changeEntityOwner(
-                EntityKind kind,
-                std::string source_id,
-                std::string name,
-                chain::Address old_owner,
-                chain::Address new_owner);
 
-            // Runtime code never changes under its hash, so reads are served from memory once
-            // the code has been read or stored.
+            // Runtime code never changes under its content hash, so reads are served from memory
+            // once the code has been read or stored.
             asio::awaitable<bool> putArtifact(std::string content_hash, std::string bytes);
             asio::awaitable<std::optional<std::string>> getArtifact(std::string content_hash) const;
-            asio::awaitable<bool> putRuntimeCode(std::string code_hash, std::vector<std::uint8_t> code);
-            asio::awaitable<std::optional<std::vector<std::uint8_t>>> getRuntimeCode(std::string code_hash) const;
-            asio::awaitable<bool> hasRuntimeCode(std::string code_hash) const;
+            asio::awaitable<bool> putRuntimeCode(std::string content_hash, std::vector<std::uint8_t> code);
+            asio::awaitable<std::optional<std::vector<std::uint8_t>>> getRuntimeCode(std::string content_hash) const;
 
             // The creation code the chain deployed `entity` of `source_id` from.
             asio::awaitable<bool> putChainCreationCode(std::string source_id, chain::Address entity, std::vector<std::uint8_t> code);
+            // A chain entity the projector verified; dependent connectors are verified against it.
+            asio::awaitable<bool> putChainEntity(std::string source_id, chain::Address entity, ChainEntity archived);
+            asio::awaitable<std::optional<ChainEntity>> getChainEntity(std::string source_id, chain::Address entity) const;
             asio::awaitable<std::optional<std::vector<std::uint8_t>>> getChainCreationCode(
                 std::string source_id, chain::Address entity) const;
             asio::awaitable<bool> hasChainCreationCode(std::string source_id, chain::Address entity) const;
-
-            // Entities of other protocols by chain address (see OriginEntity), and the pins of
-            // their connectors.
-            asio::awaitable<bool> putOriginEntity(std::string source_id, OriginEntity entity);
-            asio::awaitable<std::optional<OriginEntity>> getOriginEntity(std::string source_id, chain::Address address) const;
-            asio::awaitable<bool> putDependencyPins(std::string source_id, chain::Address connector, std::vector<pt::DependencyPin> pins);
-            asio::awaitable<std::optional<std::vector<pt::DependencyPin>>> getDependencyPins(std::string source_id, chain::Address connector) const;
 
             asio::awaitable<bool> addConditionsBatch(
                 std::vector<std::pair<chain::Address, ConditionRecord>> conditions,
@@ -163,18 +149,18 @@ namespace dcn::registry
 
             asio::awaitable<bool> hasCondition(const std::string & name) const;
 
-            asio::awaitable<NameCursorPage> getOwnedConnectorsCursor(
-                const chain::Address & owner,
+            asio::awaitable<NameCursorPage> getAuthoredConnectorsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const;
 
-            asio::awaitable<NameCursorPage> getOwnedTransformationsCursor(
-                const chain::Address & owner,
+            asio::awaitable<NameCursorPage> getAuthoredTransformationsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const;
 
-            asio::awaitable<NameCursorPage> getOwnedConditionsCursor(
-                const chain::Address & owner,
+            asio::awaitable<NameCursorPage> getAuthoredConditionsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const;
 
@@ -186,7 +172,7 @@ namespace dcn::registry
 
             asio::awaitable<storage::sqlite::WalCheckpointStats> checkpointWal(storage::sqlite::WalCheckpointMode mode) const override;
 
-            // Materialization cursor, owned by RegistryProjector. getMaterializationCursor
+            // Materialization cursor, authored by RegistryProjector. getMaterializationCursor
             // is synchronous because it is read once at construction (pre-start, single
             // threaded). setMaterializationCursor runs on the Registry strand so the cursor
             // write serializes with every other access to the registry DB.

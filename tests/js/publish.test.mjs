@@ -23,12 +23,11 @@ const requests = [];
 const walletCalls = [];
 const timers = new Map();
 let nextTimer = 0;
-const owner = `0x${'42'.repeat(20)}`;
+const author = `0x${'42'.repeat(20)}`;
 const txHash = `0x${'99'.repeat(32)}`;
 const publication = {
     status: 'prepared', address: `0x${'55'.repeat(20)}`, content_hash: `0x${'aa'.repeat(32)}`,
-    salt: `0x${'00'.repeat(32)}`,
-    transaction: { from: owner, to: `0x${'11'.repeat(20)}`, chainId: '0x1', data: '0xab', gas: '0x1234' }
+    transaction: { from: author, to: `0x${'11'.repeat(20)}`, chainId: '0x1', data: '0xab', gas: '0x1234' }
 };
 const response = (status, body) => ({ status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(body) });
 let reply = () => response(200, publication);
@@ -99,7 +98,7 @@ assert.match(elements.publishStatus.textContent, /rejected/);
 const broadcast = deferred();
 const walletOpened = deferred();
 walletReply = ({ method }) => {
-    if (method === 'eth_requestAccounts') return [owner];
+    if (method === 'eth_requestAccounts') return [author];
     if (method === 'eth_chainId') return '0x1';
     assert.equal(method, 'eth_sendTransaction');
     walletOpened.resolve();
@@ -207,7 +206,7 @@ const signing = { type: '0x2', nonce: '0x7', maxFeePerGas: '0xd09dc300', maxPrio
 const rawTx = `0x02${'ab'.repeat(40)}`;
 const walletSends = () => walletCalls.filter(call => call.method === 'eth_sendTransaction').length;
 const signingWallet = ({ method, params }) => {
-    if (method === 'eth_requestAccounts') return [owner];
+    if (method === 'eth_requestAccounts') return [author];
     if (method === 'eth_chainId') return '0x1';
     assert.equal(method, 'eth_signTransaction');
     // Built inside the module's context, so compared by value rather than by prototype.
@@ -250,7 +249,7 @@ assert.equal(send.disabled, false);
 
 // A wallet that can only sign by sending is told to turn relay off; nothing reaches the server.
 walletReply = ({ method }) => {
-    if (method === 'eth_requestAccounts') return [owner];
+    if (method === 'eth_requestAccounts') return [author];
     if (method === 'eth_chainId') return '0x1';
     throw Object.assign(new Error('The method "eth_signTransaction" does not exist'), { code: -32601 });
 };

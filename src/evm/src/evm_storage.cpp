@@ -347,7 +347,7 @@ namespace dcn::evm
                 code_address = msg.code_address;
             }
 
-            // ponytail: ecrecover is the only precompile served, since PT verifies owner
+            // ponytail: ecrecover is the only precompile served, since PT verifies author
             // signatures with it; serve others once a contract calls one.
             if(_isEcrecover(code_address))
             {
@@ -600,106 +600,6 @@ namespace dcn::evm
 
             _emitted_logs.push_back(std::move(row));
         }
-
-        // const auto connector_added_event = decodeConnectorAddedEvent(data, data_size, topics, num_topics);
-        // if(connector_added_event)
-        // {
-        //     std::string composite_names_str;
-        //     for(std::size_t i = 0; i < connector_added_event->composite_names.size(); ++i)
-        //     {
-        //         const auto & composite_name = connector_added_event->composite_names[i];
-        //         composite_names_str += std::format("    [{}] {}\n", i, composite_name.length() > 0 ? composite_name : "<none>");
-        //     }
-
-        //     std::string condition_args_str;
-        //     for(std::size_t i = 0; i < connector_added_event->condition_args.size(); ++i)
-        //     {
-        //         condition_args_str += std::format("    [{}]: {}\n", i, connector_added_event->condition_args[i]);
-        //     }
-
-        //     spdlog::info(std::format(
-        //         "Decoded PT event ConnectorAdded from {}:\n"
-        //         "  Caller: {}\n"
-        //         "  Owner: {}\n"
-        //         "  Name: {}\n"
-        //         "  Connector: {}\n"
-        //         "  Feature: {}\n"
-        //         "  Condition: {}\n"
-        //         "  CompositeNames:\n{}"
-        //         "  ConditionArgs:\n{}",
-        //         addr,
-        //         connector_added_event->caller,
-        //         connector_added_event->owner,
-        //         connector_added_event->name,
-        //         connector_added_event->connector_address,
-        //         connector_added_event->feature_name,
-        //         connector_added_event->condition_name.empty() ? "    <none>\n" : connector_added_event->condition_name,
-        //         composite_names_str.empty() ? "    <none>\n" : composite_names_str,
-        //         condition_args_str.empty() ? "    <none>\n" : condition_args_str
-        //     )
-        //     );
-        //     return;
-        // }
-
-        // const auto feature_added_event = decodeFeatureAddedEvent(data, data_size, topics, num_topics);
-        // if(feature_added_event)
-        // {
-        //     spdlog::info(std::format(
-        //         "Decoded PT event FeatureAdded from {}:\n"
-        //         "  Caller: {}\n"
-        //         "  Owner: {}\n"
-        //         "  Name: {}\n"
-        //         "  Feature: {}\n"
-        //         "  DimensionsCount: {}",
-        //         addr,
-        //         feature_added_event->caller,
-        //         feature_added_event->owner,
-        //         feature_added_event->name,
-        //         feature_added_event->feature_address,
-        //         feature_added_event->dimensions_count
-        //     ));
-        //     return;
-        // }
-
-        // const auto transformation_added_event = decodeTransformationAddedEvent(data, data_size, topics, num_topics);
-        // if(transformation_added_event)
-        // {
-        //     spdlog::info(std::format(
-        //         "Decoded PT event TransformationAdded from {}:\n"
-        //         "  Caller: {}\n"
-        //         "  Owner: {}\n"
-        //         "  Name: {}\n"
-        //         "  Transformation: {}\n"
-        //         "  ArgsCount: {}",
-        //         addr,
-        //         transformation_added_event->caller,
-        //         transformation_added_event->owner,
-        //         transformation_added_event->name,
-        //         transformation_added_event->transformation_address,
-        //         transformation_added_event->args_count
-        //     ));
-        //     return;
-        // }
-
-        // const auto condition_added_event = decodeConditionAddedEvent(data, data_size, topics, num_topics);
-        // if(condition_added_event)
-        // {
-        //     spdlog::info(std::format(
-        //         "Decoded PT event ConditionAdded from {}:\n"
-        //         "  Caller: {}\n"
-        //         "  Owner: {}\n"
-        //         "  Name: {}\n"
-        //         "  Condition: {}\n"
-        //         "  ArgsCount: {}",
-        //         addr,
-        //         condition_added_event->caller,
-        //         condition_added_event->owner,
-        //         condition_added_event->name,
-        //         condition_added_event->condition_address,
-        //         condition_added_event->args_count
-        //     ));
-        //     return;
-        // }
 
         std::string label = "<n/a>";
         std::string value = "<n/a>";

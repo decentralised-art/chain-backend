@@ -23,8 +23,8 @@ namespace dcn::events
     // with _changeRecordFromRow below.
     constexpr const char * CHANGE_RECORD_COLUMNS =
         "n.source_id, n.chain_namespace, r.address, n.chain_id, n.block_hash, n.log_index, n.change_seq, n.event_type, n.state, "
-        "n.name, n.owner, r.data_hex, r.topic0, r.topic1, r.topic2, r.topic3, n.block_number, n.tx_index, "
-        "n.tx_hash, n.block_time, n.content_hash, n.metadata_hash, n.runtime_code_hash, n.entity_kind, n.old_owner, n.entity_address ";
+        "n.name, n.author, r.data_hex, r.topic0, r.topic1, r.topic2, r.topic3, n.block_number, n.tx_index, "
+        "n.tx_hash, n.block_time, n.content_hash, n.entity_kind, n.entity_address ";
 
     static ChangeRecord _changeRecordFromRow(sqlite3_stmt * stmt)
     {
@@ -39,7 +39,7 @@ namespace dcn::events
         rec.event_type = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 7));
         rec.state = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 8));
         rec.name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 9));
-        rec.owner = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 10));
+        rec.author = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 10));
         rec.data_hex = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 11));
         rec.topics[0] = storage::sqlite::columnTextOptional(stmt, 12);
         rec.topics[1] = storage::sqlite::columnTextOptional(stmt, 13);
@@ -50,14 +50,11 @@ namespace dcn::events
         rec.tx_hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 18));
         rec.block_time = storage::sqlite::columnInt64Optional(stmt, 19);
         rec.content_hash = storage::sqlite::columnTextOptional(stmt, 20);
-        rec.metadata_hash = storage::sqlite::columnTextOptional(stmt, 21);
-        rec.runtime_code_hash = storage::sqlite::columnTextOptional(stmt, 22);
-        if(const auto kind = storage::sqlite::columnTextOptional(stmt, 23))
+        if(const auto kind = storage::sqlite::columnTextOptional(stmt, 21))
         {
             rec.entity_kind = pt::parseEntityKind(*kind);
         }
-        rec.old_owner = storage::sqlite::columnTextOptional(stmt, 24);
-        rec.entity_address = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 25));
+        rec.entity_address = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 22));
         return rec;
     }
 
@@ -478,22 +475,22 @@ namespace dcn::events
                 _write_db,
                 "INSERT INTO normalized_events_hot("
                 "chain_id, block_hash, log_index, tx_hash, block_number, tx_index, block_time, "
-                "event_type, name, caller, owner, entity_address, args_count, format_hash, state, "
-                "seen_at_ms, updated_at_ms, change_seq, content_hash, metadata_hash, runtime_code_hash, "
-                "entity_kind, old_owner, source_id, chain_namespace"
+                "event_type, name, author, entity_address, args_count, format_hash, state, "
+                "seen_at_ms, updated_at_ms, change_seq, content_hash, "
+                "entity_kind, source_id, chain_namespace"
                 ") VALUES("
                 "?1, ?2, ?3, ?4, ?5, ?6, ?7, "
-                "?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, "
-                "?19, ?20, ?21, ?22, ?23, ?24, ?25"
+                "?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, "
+                "?18, ?19, ?20, ?21"
                 ") "
                 "ON CONFLICT(source_id, block_hash, log_index) DO UPDATE SET "
                 "tx_hash=excluded.tx_hash, block_number=excluded.block_number, tx_index=excluded.tx_index, "
                 "block_time=excluded.block_time, "
-                "event_type=excluded.event_type, name=excluded.name, caller=excluded.caller, owner=excluded.owner, "
+                "event_type=excluded.event_type, name=excluded.name, author=excluded.author, "
                 "entity_address=excluded.entity_address, "
                 "args_count=excluded.args_count, format_hash=excluded.format_hash, "
-                "content_hash=excluded.content_hash, metadata_hash=excluded.metadata_hash, "
-                "runtime_code_hash=excluded.runtime_code_hash, entity_kind=excluded.entity_kind, old_owner=excluded.old_owner, "
+                "content_hash=excluded.content_hash, "
+                "entity_kind=excluded.entity_kind, "
                 "state=CASE "
                 "WHEN excluded.state='removed' THEN 'removed' "
                 "WHEN normalized_events_hot.state='finalized' THEN 'finalized' "
@@ -508,16 +505,12 @@ namespace dcn::events
                 "OR normalized_events_hot.block_time IS NOT excluded.block_time "
                 "OR normalized_events_hot.event_type<>excluded.event_type "
                 "OR normalized_events_hot.name<>excluded.name "
-                "OR normalized_events_hot.caller<>excluded.caller "
-                "OR normalized_events_hot.owner<>excluded.owner "
+                "OR normalized_events_hot.author<>excluded.author "
                 "OR normalized_events_hot.entity_address<>excluded.entity_address "
                 "OR normalized_events_hot.args_count IS NOT excluded.args_count "
                 "OR normalized_events_hot.format_hash IS NOT excluded.format_hash "
                 "OR normalized_events_hot.content_hash IS NOT excluded.content_hash "
-                "OR normalized_events_hot.metadata_hash IS NOT excluded.metadata_hash "
-                "OR normalized_events_hot.runtime_code_hash IS NOT excluded.runtime_code_hash "
                 "OR normalized_events_hot.entity_kind IS NOT excluded.entity_kind "
-                "OR normalized_events_hot.old_owner IS NOT excluded.old_owner "
                 "OR normalized_events_hot.state<>CASE "
                 "WHEN excluded.state='removed' THEN 'removed' "
                 "WHEN normalized_events_hot.state='finalized' THEN 'finalized' "
@@ -771,18 +764,12 @@ namespace dcn::events
                 sqlite3_bind_text(
                     normalized_stmt.get(),
                     10,
-                    decoded->caller.c_str(),
-                    static_cast<int>(decoded->caller.size()),
+                    decoded->author.c_str(),
+                    static_cast<int>(decoded->author.size()),
                     SQLITE_TRANSIENT);
                 sqlite3_bind_text(
                     normalized_stmt.get(),
                     11,
-                    decoded->owner.c_str(),
-                    static_cast<int>(decoded->owner.size()),
-                    SQLITE_TRANSIENT);
-                sqlite3_bind_text(
-                    normalized_stmt.get(),
-                    12,
                     decoded->entity_address.c_str(),
                     static_cast<int>(decoded->entity_address.size()),
                     SQLITE_TRANSIENT);
@@ -791,39 +778,36 @@ namespace dcn::events
                 {
                     sqlite3_bind_int64(
                         normalized_stmt.get(),
-                        13,
+                        12,
                         static_cast<sqlite3_int64>(*decoded->args_count));
                 }
                 else
                 {
-                    sqlite3_bind_null(normalized_stmt.get(), 13);
+                    sqlite3_bind_null(normalized_stmt.get(), 12);
                 }
 
-                storage::sqlite::bindOptionalText(normalized_stmt.get(), 14, decoded->format_hash);
+                storage::sqlite::bindOptionalText(normalized_stmt.get(), 13, decoded->format_hash);
                 sqlite3_bind_text(
                     normalized_stmt.get(),
-                    15,
+                    14,
                     state_str.c_str(),
                     static_cast<int>(state_str.size()),
                     SQLITE_TRANSIENT);
                 sqlite3_bind_int64(
                     normalized_stmt.get(),
-                    16,
+                    15,
                     static_cast<sqlite3_int64>(decoded->raw.seen_at_ms));
-                sqlite3_bind_int64(normalized_stmt.get(), 17, static_cast<sqlite3_int64>(now_ms));
-                sqlite3_bind_int64(normalized_stmt.get(), 18, static_cast<sqlite3_int64>(_nextChangeSeq()));
-                storage::sqlite::bindOptionalText(normalized_stmt.get(), 19, decoded->content_hash);
-                storage::sqlite::bindOptionalText(normalized_stmt.get(), 20, decoded->metadata_hash);
-                storage::sqlite::bindOptionalText(normalized_stmt.get(), 21, decoded->runtime_code_hash);
+                sqlite3_bind_int64(normalized_stmt.get(), 16, static_cast<sqlite3_int64>(now_ms));
+                sqlite3_bind_int64(normalized_stmt.get(), 17, static_cast<sqlite3_int64>(_nextChangeSeq()));
+                storage::sqlite::bindOptionalText(normalized_stmt.get(), 18, decoded->content_hash);
                 storage::sqlite::bindOptionalText(
                     normalized_stmt.get(),
-                    22,
+                    19,
                     decoded->entity_kind
                         ? std::optional<std::string>(pt::entityKindName(*decoded->entity_kind))
                         : std::nullopt);
-                storage::sqlite::bindOptionalText(normalized_stmt.get(), 23, decoded->old_owner);
-                sqlite3_bind_text(normalized_stmt.get(), 24, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
-                sqlite3_bind_text(normalized_stmt.get(), 25, decoded->raw.chain_namespace.c_str(), static_cast<int>(decoded->raw.chain_namespace.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_text(normalized_stmt.get(), 20, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_text(normalized_stmt.get(), 21, decoded->raw.chain_namespace.c_str(), static_cast<int>(decoded->raw.chain_namespace.size()), SQLITE_TRANSIENT);
 
                 if (normalized_stmt.step() != SQLITE_DONE)
                 {
@@ -1451,16 +1435,12 @@ namespace dcn::events
                     "block_time INTEGER,"
                     "event_type TEXT NOT NULL,"
                     "name TEXT NOT NULL,"
-                    "caller TEXT NOT NULL,"
-                    "owner TEXT NOT NULL,"
+                    "author TEXT NOT NULL,"
                     "entity_address TEXT NOT NULL,"
                     "args_count INTEGER,"
                     "format_hash TEXT,"
                     "content_hash TEXT,"
-                    "metadata_hash TEXT,"
-                    "runtime_code_hash TEXT,"
                     "entity_kind TEXT,"
-                    "old_owner TEXT,"
                     "state TEXT NOT NULL,"
                     "seen_at_ms INTEGER NOT NULL,"
                     "updated_at_ms INTEGER NOT NULL,"

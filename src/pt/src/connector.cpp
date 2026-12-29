@@ -7,403 +7,247 @@
 #include <vector>
 
 #include "connector.hpp"
+#include "publication.hpp"
 #include "solidity_identifier.hpp"
 
 namespace dcn
 {
-    parse::Result<std::string> constructConnectorSolidityCode(const Connector & connector)
+    namespace
     {
-        const auto invalid = [](std::string message) -> parse::Result<std::string>
+        constexpr std::uint8_t NO_DEPENDENCY = 0xFF;
+        constexpr std::size_t MAX_U8 = std::numeric_limits<std::uint8_t>::max();
+        constexpr std::size_t MAX_U16 = std::numeric_limits<std::uint16_t>::max();
+
+        void appendBigEndian(std::vector<std::uint8_t> & out, const std::uint64_t value, const std::size_t width)
+        {
+            for(std::size_t i = width; i > 0; --i) out.push_back(static_cast<std::uint8_t>(value >> (8 * (i - 1))));
+        }
+
+        // Fewest bytes, one to four, that hold every value.
+        std::size_t fieldWidth(const std::uint32_t value)
+        {
+            if(value > 0xFFFFFF) return 4;
+            if(value > 0xFFFF) return 3;
+            if(value > 0xFF) return 2;
+            return 1;
+        }
+
+        // The definition with each dependency's address from `address_of`, which returns nullopt
+        // for an unknown dependency.
+        template<class AddressOf>
+        parse::Result<pt::ConnectorDefinition> encodeDefinition(const Connector & connector, AddressOf address_of)
+        {
+            const auto validated = validateConnector(connector);
+            if(!validated) return std::unexpected(validated.error());
+            const auto invalid = [](std::string message) -> parse::Result<pt::ConnectorDefinition>
+            {
+                return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, std::move(message)});
+            };
+
+            const std::set<pt::DependencyKey> required = connectorDependencies(connector);
+            std::map<pt::DependencyKey, std::uint8_t> index;
+            pt::ConnectorDefinition out;
+            out.bytes.push_back(static_cast<std::uint8_t>(required.size()));
+            for(const pt::DependencyKey & key : required)
+            {
+                const std::optional<chain::Address> address = address_of(key);
+                if(!address) return invalid(std::format("Connector dependency '{}' has no address", key.second));
+                index.emplace(key, static_cast<std::uint8_t>(out.dependency_names.size()));
+                out.bytes.push_back(static_cast<std::uint8_t>(key.first));
+                out.bytes.insert(out.bytes.end(), address->bytes, address->bytes + 20);
+                out.dependency_names.push_back(key.second);
+            }
+
+            if(connector.condition_name().empty())
+            {
+                out.bytes.push_back(NO_DEPENDENCY);
+                out.bytes.push_back(0);
+            }
+            else
+            {
+                out.bytes.push_back(index.at({pt::EntityKind::CONDITION, connector.condition_name()}));
+                out.bytes.push_back(static_cast<std::uint8_t>(connector.condition_args_size()));
+                for(const std::int32_t arg : connector.condition_args()) appendBigEndian(out.bytes, static_cast<std::uint32_t>(arg), 4);
+            }
+
+            out.bytes.push_back(static_cast<std::uint8_t>(connector.dimensions_size()));
+            for(const Dimension & dimension : connector.dimensions())
+            {
+                out.bytes.push_back(dimension.composite().empty()
+                    ? NO_DEPENDENCY : index.at({pt::EntityKind::CONNECTOR, dimension.composite()}));
+                out.bytes.push_back(static_cast<std::uint8_t>(dimension.transformations_size()));
+                for(const TransformationDef & operation : dimension.transformations())
+                {
+                    out.bytes.push_back(index.at({pt::EntityKind::TRANSFORMATION, operation.name()}));
+                    out.bytes.push_back(static_cast<std::uint8_t>(operation.args_size()));
+                    for(const std::int32_t arg : operation.args()) appendBigEndian(out.bytes, static_cast<std::uint32_t>(arg), 4);
+                }
+                std::map<std::uint32_t, std::string> bindings;
+                for(const auto & [slot, name] : dimension.bindings()) bindings.emplace(*parse::parseUint32Decimal(slot), name);
+                out.bytes.push_back(static_cast<std::uint8_t>(bindings.size()));
+                for(const auto & [slot, name] : bindings)
+                {
+                    appendBigEndian(out.bytes, slot, 2);
+                    out.bytes.push_back(index.at({pt::EntityKind::CONNECTOR, name}));
+                }
+            }
+
+            std::map<std::uint32_t, RunningInstance> running_instances;
+            for(const auto & [position, ri] : connector.static_ri()) running_instances.emplace(position, ri);
+            std::size_t position_width = 1, start_width = 1, shift_width = 1;
+            for(const auto & [position, ri] : running_instances)
+            {
+                position_width = std::max(position_width, fieldWidth(position));
+                start_width = std::max(start_width, fieldWidth(ri.start_point()));
+                shift_width = std::max(shift_width, fieldWidth(ri.transformation_shift()));
+            }
+            appendBigEndian(out.bytes, running_instances.size(), 2);
+            out.bytes.push_back(static_cast<std::uint8_t>((position_width - 1) | (start_width - 1) << 2 | (shift_width - 1) << 4));
+            for(const auto & [position, ri] : running_instances)
+            {
+                appendBigEndian(out.bytes, position, position_width);
+                appendBigEndian(out.bytes, ri.start_point(), start_width);
+                appendBigEndian(out.bytes, ri.transformation_shift(), shift_width);
+            }
+
+            // The clone args hold the header, the dimension offsets, the name, the definition and
+            // at least a two-byte label count and one label: ConnectorBase refuses past MAX_CLONE_ARGS.
+            const std::size_t least_args = pt::CLONE_HEADER + 2 * static_cast<std::size_t>(connector.dimensions_size())
+                + connector.name().size() + out.bytes.size() + 2 + 32;
+            if(least_args > pt::MAX_CLONE_ARGS)
+            {
+                return invalid(std::format("Connector definition is too large: its clone needs at least {} bytes of args, at most {} fit",
+                    least_args, pt::MAX_CLONE_ARGS));
+            }
+            return out;
+        }
+    }
+
+    std::set<pt::DependencyKey> connectorDependencies(const Connector & connector)
+    {
+        std::set<pt::DependencyKey> required;
+        for(const Dimension & dimension : connector.dimensions())
+        {
+            for(const TransformationDef & operation : dimension.transformations())
+                required.emplace(pt::EntityKind::TRANSFORMATION, operation.name());
+            if(!dimension.composite().empty()) required.emplace(pt::EntityKind::CONNECTOR, dimension.composite());
+            for(const auto & [slot, name] : dimension.bindings()) required.emplace(pt::EntityKind::CONNECTOR, name);
+        }
+        if(!connector.condition_name().empty()) required.emplace(pt::EntityKind::CONDITION, connector.condition_name());
+        return required;
+    }
+
+    parse::Result<chain::ResolvedScalarEntries> resolveConnectorScalars(
+        const Connector & connector,
+        const absl::flat_hash_map<std::string, std::shared_ptr<const chain::ResolvedScalarEntries>> & dependencies)
+    {
+        const auto invalid = [&connector](std::string message)
+        {
+            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE,
+                std::format("Connector '{}': {}", connector.name(), message)});
+        };
+        const auto entries = [&dependencies](const std::string & name) -> const chain::ResolvedScalarEntries *
+        {
+            const auto found = dependencies.find(name);
+            if(found == dependencies.end() || !found->second || found->second->hash_entries.empty()
+               || found->second->hash_entries.size() != found->second->display_entries.size()
+               || found->second->hash_entries.size() > std::numeric_limits<std::uint32_t>::max()) return nullptr;
+            return found->second.get();
+        };
+        chain::ResolvedScalarEntries out;
+        for(int dim = 0; dim < connector.dimensions_size(); ++dim)
+        {
+            const Dimension & dimension = connector.dimensions(dim);
+            if(dimension.composite().empty())
+            {
+                if(!dimension.bindings().empty()) return invalid("bindings require a composite dimension");
+                const auto path = chain::dimPathHash(static_cast<std::uint32_t>(dim));
+                out.hash_entries.push_back({chain::keccakString(connector.name()), path});
+                out.display_entries.push_back({connector.name(), path, static_cast<std::uint32_t>(dim)});
+                continue;
+            }
+            const auto * child = entries(dimension.composite());
+            if(!child) return invalid(std::format("invalid scalar entries for '{}'", dimension.composite()));
+            std::map<std::uint32_t, const chain::ResolvedScalarEntries *> bindings;
+            for(const auto & [slot, name] : dimension.bindings())
+            {
+                const auto id = parse::parseUint32Decimal(slot);
+                const auto * replacement = entries(name);
+                if(!id || *id >= child->hash_entries.size() || name.empty() || !replacement
+                   || !bindings.emplace(*id, replacement).second)
+                    return invalid(std::format("invalid binding at slot '{}'", slot));
+            }
+            for(std::size_t slot = 0; slot < child->hash_entries.size(); ++slot)
+            {
+                const auto bound = bindings.find(static_cast<std::uint32_t>(slot));
+                if(bound == bindings.end())
+                {
+                    out.hash_entries.push_back(child->hash_entries[slot]);
+                    out.display_entries.push_back(child->display_entries[slot]);
+                    continue;
+                }
+                const auto & replacement = *bound->second;
+                out.hash_entries.insert(out.hash_entries.end(), replacement.hash_entries.begin(), replacement.hash_entries.end());
+                out.display_entries.insert(out.display_entries.end(), replacement.display_entries.begin(), replacement.display_entries.end());
+            }
+        }
+        if(out.hash_entries.empty()) return invalid("no scalar entries");
+        return out;
+    }
+
+    parse::Result<void> validateConnector(const Connector & connector)
+    {
+        const auto invalid = [](std::string message) -> parse::Result<void>
         {
             return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, std::move(message)});
         };
         if(!pt::isValidSolidityIdentifier(connector.name())) return invalid("Invalid connector name");
+        if(connector.name().size() > MAX_U8) return invalid("Connector name is longer than 255 bytes");
         if(connector.dimensions_size() == 0) return invalid("Connector has no dimensions");
+        if(static_cast<std::size_t>(connector.dimensions_size()) > MAX_U8) return invalid("Connector has more than 255 dimensions");
         if(!connector.condition_name().empty() && !pt::isValidEntityName(connector.condition_name()))
             return invalid("Invalid condition name");
         if(connector.condition_name().empty() && connector.condition_args_size() != 0)
             return invalid("Condition arguments require a condition");
+        if(static_cast<std::size_t>(connector.condition_args_size()) > MAX_U8) return invalid("Condition has more than 255 arguments");
+        if(connector.static_ri_size() > static_cast<int>(MAX_U16)) return invalid("Connector has more than 65535 static running instances");
         for(const auto & dimension : connector.dimensions())
         {
             if(!dimension.composite().empty() && !pt::isValidSolidityIdentifier(dimension.composite()))
                 return invalid("Invalid composite connector name");
             if(dimension.composite().empty() && !dimension.bindings().empty())
                 return invalid("Bindings require a composite dimension");
+            if(static_cast<std::size_t>(dimension.transformations_size()) > MAX_U8)
+                return invalid("Dimension has more than 255 transformations");
+            if(static_cast<std::size_t>(dimension.bindings_size()) > MAX_U8) return invalid("Dimension has more than 255 bindings");
             for(const auto & [slot, name] : dimension.bindings())
             {
                 const auto id = parse::parseUint32Decimal(slot);
-                if(!id || slot != std::to_string(*id)) return invalid("Invalid binding slot");
+                if(!id || slot != std::to_string(*id) || *id > MAX_U16) return invalid("Invalid binding slot");
                 if(!pt::isValidSolidityIdentifier(name)) return invalid("Invalid binding connector name");
             }
             for(const auto & operation : dimension.transformations())
             {
                 if(!pt::isValidEntityName(operation.name())) return invalid("Invalid transformation name");
+                if(static_cast<std::size_t>(operation.args_size()) > MAX_U8) return invalid("Transformation has more than 255 arguments");
                 if(std::ranges::any_of(operation.args(), [](auto arg) { return arg < 0; }))
                     return invalid("Transformation arguments must be unsigned");
             }
         }
-        return "// SPDX-License-Identifier: GPL-3.0\n"
-               "pragma solidity >=0.8.2 <0.9.0;\n"
-               "import \"connector/ConnectorInstance.sol\";\n";
+        if(connectorDependencies(connector).size() > MAX_U8) return invalid("Connector has more than 255 dependencies");
+        return {};
     }
 
-    parse::Result<pt::abi::Component> encodeConnectorDefinition(
+    parse::Result<pt::ConnectorDefinition> encodeConnectorDefinition(
         const Connector & connector,
-        const std::span<const pt::ArtifactDependency> dependencies)
+        const pt::DependencyAddresses & addresses)
     {
-        const auto validated = constructConnectorSolidityCode(connector);
-        if(!validated) return std::unexpected(validated.error());
-        using namespace pt::abi;
-        std::vector<Component> dimensions;
-        std::vector<std::uint32_t> composite_dims, binding_dims, binding_slots;
-        std::vector<std::string> composite_names, binding_names;
-        std::set<std::pair<pt::EntityKind, std::string>> required;
-        for(int dim = 0; dim < connector.dimensions_size(); ++dim)
+        return encodeDefinition(connector, [&addresses](const pt::DependencyKey & key) -> std::optional<chain::Address>
         {
-            const auto & dimension = connector.dimensions(dim);
-            std::vector<Component> operations;
-            for(const auto & operation : dimension.transformations())
-            {
-                std::vector<std::uint32_t> args(operation.args().begin(), operation.args().end());
-                operations.push_back(Component{.dynamic = true,
-                    .data = encodeTuple({stringComponent(operation.name()), uint32ArrayComponent(args)})});
-                required.emplace(pt::EntityKind::TRANSFORMATION, operation.name());
-            }
-            dimensions.push_back(arrayComponent(operations));
-            if(!dimension.composite().empty())
-            {
-                composite_dims.push_back(static_cast<std::uint32_t>(dim));
-                composite_names.push_back(dimension.composite());
-                required.emplace(pt::EntityKind::CONNECTOR, dimension.composite());
-            }
-            std::map<std::uint32_t, std::string> bindings;
-            for(const auto & [slot, name] : dimension.bindings())
-                bindings.emplace(*parse::parseUint32Decimal(slot), name);
-            for(const auto & [slot, name] : bindings)
-            {
-                binding_dims.push_back(static_cast<std::uint32_t>(dim));
-                binding_slots.push_back(slot);
-                binding_names.push_back(name);
-                required.emplace(pt::EntityKind::CONNECTOR, name);
-            }
-        }
-        if(!connector.condition_name().empty())
-            required.emplace(pt::EntityKind::CONDITION, connector.condition_name());
-        std::map<std::pair<pt::EntityKind, std::string>, std::pair<evmc::bytes32, evmc::bytes32>> hashes;
-        for(const auto & dependency : dependencies)
-        {
-            const auto hash = evmc::from_hex<evmc::bytes32>(dependency.content_hash);
-            const auto execution = evmc::from_hex<evmc::bytes32>(dependency.execution_hash);
-            if(!hash || *hash == evmc::bytes32{} || !execution || *execution == evmc::bytes32{}
-               || !hashes.emplace(std::pair{dependency.kind, dependency.name}, std::pair{*hash, *execution}).second)
-                return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, "Invalid connector dependency"});
-        }
-        if(hashes.size() != required.size())
-            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, "Connector dependencies do not match its definition"});
-        std::vector<Component> dependency_values;
-        for(const auto & key : required)
-        {
-            const auto found = hashes.find(key);
-            if(found == hashes.end())
-                return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, "Connector dependency is missing"});
-            dependency_values.push_back(Component{.dynamic = true, .data = encodeTuple({
-                uintComponent(static_cast<std::uint64_t>(key.first)), stringComponent(key.second),
-                bytes32Component(found->second.first), bytes32Component(found->second.second)})});
-        }
-        std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> running_instances;
-        for(const auto & [position, ri] : connector.static_ri())
-            running_instances.emplace(position, std::pair{ri.start_point(), ri.transformation_shift()});
-        std::vector<std::uint32_t> positions, starts, shifts;
-        for(const auto & [position, ri] : running_instances)
-        {
-            positions.push_back(position);
-            starts.push_back(ri.first);
-            shifts.push_back(ri.second);
-        }
-        const std::vector<std::int32_t> condition_args(connector.condition_args().begin(), connector.condition_args().end());
-        return Component{.dynamic = true, .data = encodeTuple({
-            stringComponent(connector.name()), arrayComponent(dimensions),
-            uint32ArrayComponent(composite_dims), stringArrayComponent(composite_names),
-            uint32ArrayComponent(binding_dims), uint32ArrayComponent(binding_slots), stringArrayComponent(binding_names),
-            uint32ArrayComponent(positions), uint32ArrayComponent(starts), uint32ArrayComponent(shifts),
-            stringComponent(connector.condition_name()), int32ArrayComponent(condition_args), arrayComponent(dependency_values)})};
-    }
-}
-
-namespace dcn::pt
-{
-    std::optional<ConnectorAddedEvent> decodeConnectorAddedEvent(
-        const std::uint8_t* data,
-        std::size_t data_size,
-        const evmc::bytes32 topics[],
-        std::size_t num_topics)
-    {
-        if(data == nullptr || topics == nullptr || num_topics < 3 || data_size < 32 * 21)
-        {
-            return std::nullopt;
-        }
-
-        const evmc::bytes32 expected_topic = chain::constructEventTopic(
-            "ConnectorAdded(address,address,string,address,uint32,uint32[],string[],uint32[],uint32[],string[],string,int32[],bytes32,uint32[],uint32[],uint32[],uint32[],string[],uint32[],int32[],bytes32,bytes32,bytes32)");
-
-        if(topics[0] != expected_topic)
-        {
-            return std::nullopt;
-        }
-
-        ConnectorAddedEvent event{};
-        event.caller = chain::topicWordToAddress(topics[1]);
-        event.owner = chain::topicWordToAddress(topics[2]);
-
-        const auto name_offset = chain::readWordAsSizeT(data, data_size, 0);
-        const auto connector_address = chain::readAddressWord(data, data_size, 32);
-        const auto dimensions_count = chain::readUint32Word(data, data_size, 64);
-        const auto composite_dim_ids_offset = chain::readWordAsSizeT(data, data_size, 96);
-        const auto composite_names_offset = chain::readWordAsSizeT(data, data_size, 128);
-        const auto binding_dim_ids_offset = chain::readWordAsSizeT(data, data_size, 160);
-        const auto binding_slot_ids_offset = chain::readWordAsSizeT(data, data_size, 192);
-        const auto binding_names_offset = chain::readWordAsSizeT(data, data_size, 224);
-        const auto condition_offset = chain::readWordAsSizeT(data, data_size, 256);
-        const auto condition_args_offset = chain::readWordAsSizeT(data, data_size, 288);
-        evmc::bytes32 format_hash_word{};
-        if(320 + 32 > data_size)
-        {
-            return std::nullopt;
-        }
-        std::memcpy(format_hash_word.bytes, data + 320, 32);
-
-        const auto static_ri_positions_offset = chain::readWordAsSizeT(data, data_size, 352);
-        const auto static_ri_start_points_offset = chain::readWordAsSizeT(data, data_size, 384);
-        const auto static_ri_transform_shifts_offset = chain::readWordAsSizeT(data, data_size, 416);
-
-        // Four new dynamic-array head pointers appended after staticRiTransformShifts.
-        const auto transformation_dim_ids_offset = chain::readWordAsSizeT(data, data_size, 448);
-        const auto transformation_names_offset = chain::readWordAsSizeT(data, data_size, 480);
-        const auto transformation_arg_counts_offset = chain::readWordAsSizeT(data, data_size, 512);
-        const auto transformation_args_offset = chain::readWordAsSizeT(data, data_size, 544);
-
-        // Publication hashes, appended after the reconstruction arrays.
-        std::memcpy(event.content_hash.bytes, data + 576, 32);
-        std::memcpy(event.metadata_hash.bytes, data + 608, 32);
-        std::memcpy(event.runtime_code_hash.bytes, data + 640, 32);
-
-        if(!name_offset || !connector_address || !dimensions_count || !composite_dim_ids_offset || !composite_names_offset || !binding_dim_ids_offset || !binding_slot_ids_offset || !binding_names_offset || !condition_offset || !condition_args_offset || !static_ri_positions_offset || !static_ri_start_points_offset || !static_ri_transform_shifts_offset || !transformation_dim_ids_offset || !transformation_names_offset || !transformation_arg_counts_offset || !transformation_args_offset)
-        {
-            return std::nullopt;
-        }
-
-        if(*dimensions_count == 0)
-        {
-            return std::nullopt;
-        }
-
-        const auto name = chain::decodeAbiString(data, data_size, *name_offset);
-        const auto composite_dim_ids = chain::decodeAbiUint32Array(data, data_size, *composite_dim_ids_offset);
-        const auto composite_names = chain::decodeAbiStringArray(data, data_size, *composite_names_offset);
-        const auto binding_dim_ids = chain::decodeAbiUint32Array(data, data_size, *binding_dim_ids_offset);
-        const auto binding_slot_ids = chain::decodeAbiUint32Array(data, data_size, *binding_slot_ids_offset);
-        const auto binding_names = chain::decodeAbiStringArray(data, data_size, *binding_names_offset);
-        const auto condition_name = chain::decodeAbiString(data, data_size, *condition_offset);
-        const auto condition_args = chain::decodeAbiInt32Array(data, data_size, *condition_args_offset);
-        const auto static_ri_positions = chain::decodeAbiUint32Array(data, data_size, *static_ri_positions_offset);
-        const auto static_ri_start_points = chain::decodeAbiUint32Array(data, data_size, *static_ri_start_points_offset);
-        const auto static_ri_transform_shifts = chain::decodeAbiUint32Array(data, data_size, *static_ri_transform_shifts_offset);
-        const auto transformation_dim_ids = chain::decodeAbiUint32Array(data, data_size, *transformation_dim_ids_offset);
-        const auto transformation_names = chain::decodeAbiStringArray(data, data_size, *transformation_names_offset);
-        const auto transformation_arg_counts = chain::decodeAbiUint32Array(data, data_size, *transformation_arg_counts_offset);
-        const auto transformation_args = chain::decodeAbiInt32Array(data, data_size, *transformation_args_offset);
-
-        if(!name || !composite_dim_ids || !composite_names || !binding_dim_ids || !binding_slot_ids || !binding_names || !condition_name || !condition_args || !static_ri_positions || !static_ri_start_points || !static_ri_transform_shifts || !transformation_dim_ids || !transformation_names || !transformation_arg_counts || !transformation_args)
-        {
-            return std::nullopt;
-        }
-
-        if(static_ri_positions->size() != static_ri_start_points->size() || static_ri_positions->size() != static_ri_transform_shifts->size())
-        {
-            return std::nullopt;
-        }
-
-        if(transformation_dim_ids->size() != transformation_names->size() || transformation_dim_ids->size() != transformation_arg_counts->size())
-        {
-            return std::nullopt;
-        }
-
-        if(composite_dim_ids->size() != composite_names->size())
-        {
-            return std::nullopt;
-        }
-
-        if(binding_dim_ids->size() != binding_slot_ids->size() || binding_dim_ids->size() != binding_names->size())
-        {
-            return std::nullopt;
-        }
-
-        event.name = *name;
-        event.connector_address = *connector_address;
-        event.dimensions_count = *dimensions_count;
-        event.condition_name = *condition_name;
-        event.condition_args = *condition_args;
-        event.format_hash = format_hash_word;
-
-        for(std::size_t i = 0; i < composite_dim_ids->size(); ++i)
-        {
-            if(composite_names->at(i).empty())
-            {
-                return std::nullopt;
-            }
-
-            if(composite_dim_ids->at(i) >= event.dimensions_count)
-            {
-                return std::nullopt;
-            }
-
-            const auto [_, inserted] = event.composites.try_emplace(composite_dim_ids->at(i), composite_names->at(i));
-            if(!inserted)
-            {
-                return std::nullopt;
-            }
-        }
-
-        for(std::size_t i = 0; i < binding_dim_ids->size(); ++i)
-        {
-            if(binding_names->at(i).empty())
-            {
-                return std::nullopt;
-            }
-
-            if(binding_dim_ids->at(i) >= event.dimensions_count)
-            {
-                return std::nullopt;
-            }
-
-            const auto [_, inserted] = event.bindings.try_emplace(
-                std::make_pair(binding_dim_ids->at(i), binding_slot_ids->at(i)),
-                binding_names->at(i));
-            if(!inserted)
-            {
-                return std::nullopt;
-            }
-        }
-
-        for(std::size_t i = 0; i < static_ri_positions->size(); ++i)
-        {
-            const auto [_, inserted] = event.static_ri.try_emplace(
-                static_ri_positions->at(i),
-                std::make_pair(static_ri_start_points->at(i), static_ri_transform_shifts->at(i)));
-            if(!inserted)
-            {
-                return std::nullopt;
-            }
-        }
-
-        // Walk the parallel transformation arrays, consuming the flattened args left-to-right
-        // by transformationArgCounts[k], grouping into transformations[transformationDimIds[k]].
-        std::size_t transformation_arg_cursor = 0;
-        for(std::size_t k = 0; k < transformation_dim_ids->size(); ++k)
-        {
-            const std::uint32_t dim_id = transformation_dim_ids->at(k);
-            if(dim_id >= event.dimensions_count)
-            {
-                return std::nullopt;
-            }
-
-            const std::size_t arg_count = transformation_arg_counts->at(k);
-            if(arg_count > transformation_args->size() - transformation_arg_cursor)
-            {
-                return std::nullopt;
-            }
-
-            TransformationDef transformation;
-            transformation.set_name(transformation_names->at(k));
-            for(std::size_t a = 0; a < arg_count; ++a)
-            {
-                transformation.add_args(transformation_args->at(transformation_arg_cursor + a));
-            }
-            transformation_arg_cursor += arg_count;
-
-            event.transformations[dim_id].push_back(std::move(transformation));
-        }
-
-        if(transformation_arg_cursor != transformation_args->size())
-        {
-            return std::nullopt;
-        }
-
-        return event;
-    }
-
-    std::optional<ConnectorAddedEvent> decodeConnectorAddedEvent(
-        const std::string & data_hex,
-        const std::vector<std::string> & topics_hex)
-    {
-        const auto data_bytes = evmc::from_hex(data_hex);
-        if(!data_bytes)
-        {
-            return std::nullopt;
-        }
-
-        const auto topic_words = chain::decodeTopicWords(topics_hex);
-        if(!topic_words)
-        {
-            return std::nullopt;
-        }
-
-        return decodeConnectorAddedEvent(
-            data_bytes->data(),
-            data_bytes->size(),
-            topic_words->data(),
-            topic_words->size());
-    }
-
-    ConnectorRecord buildConnectorRecordFromEvent(const ConnectorAddedEvent & event)
-    {
-        ConnectorRecord record;
-        record.set_owner(chain::addressToHex(event.owner));
-
-        Connector * connector = record.mutable_connector();
-        connector->set_name(event.name);
-        connector->set_condition_name(event.condition_name);
-        for(const std::int32_t arg : event.condition_args)
-        {
-            connector->add_condition_args(arg);
-        }
-
-        // Allocate dims [0, dimensions_count), then fill each from the parallel maps.
-        for(std::uint32_t dim = 0; dim < event.dimensions_count; ++dim)
-        {
-            Dimension * dimension = connector->add_dimensions();
-
-            if(const auto it = event.transformations.find(dim); it != event.transformations.end())
-            {
-                for(const auto & transformation : it->second)
-                {
-                    *dimension->add_transformations() = transformation;
-                }
-            }
-
-            if(const auto it = event.composites.find(dim); it != event.composites.end())
-            {
-                dimension->set_composite(it->second);
-            }
-
-            for(const auto & [key, name] : event.bindings)
-            {
-                if(key.first == dim)
-                {
-                    (*dimension->mutable_bindings())[std::to_string(key.second)] = name;
-                }
-            }
-        }
-
-        for(const auto & [position, running_instance] : event.static_ri)
-        {
-            RunningInstance instance;
-            instance.set_start_point(running_instance.first);
-            instance.set_transformation_shift(running_instance.second);
-            (*connector->mutable_static_ri())[position] = instance;
-        }
-
-        return record;
+            const auto found = addresses.find(key);
+            if(found == addresses.end()) return std::nullopt;
+            return found->second;
+        });
     }
 }
 
@@ -862,7 +706,7 @@ namespace dcn::parse
         }
 
         json_obj["connector"] = std::move(*connector_result);
-        json_obj["owner"] = connector_record.owner();
+        json_obj["author"] = connector_record.author();
         return json_obj;
     }
 
@@ -901,11 +745,11 @@ namespace dcn::parse
         }
         *connector_record.mutable_connector() = std::move(*connector);
 
-        if(json_obj.contains("owner") == false)
+        if(json_obj.contains("author") == false)
         {
-            return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "invalid owner"});
+            return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "invalid author"});
         }
-        connector_record.set_owner(json_obj["owner"].get<std::string>());
+        connector_record.set_author(json_obj["author"].get<std::string>());
 
         return connector_record;
     }

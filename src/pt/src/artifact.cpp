@@ -10,7 +10,7 @@ namespace dcn::pt
 {
     namespace
     {
-        constexpr int ARTIFACT_SCHEMA_VERSION = 2;
+        constexpr int ARTIFACT_SCHEMA_VERSION = 1;
 
         bool validHash(const std::string & value)
         {
@@ -26,7 +26,7 @@ namespace dcn::pt
         {
             try
             {
-                if(!value.is_object() || value.size() != 10
+                if(!value.is_object() || value.size() != 8
                    || value.at("schema_version").get<int>() != ARTIFACT_SCHEMA_VERSION)
                 {
                     return std::unexpected("unsupported artifact schema");
@@ -42,7 +42,7 @@ namespace dcn::pt
                 bundle.generated_solidity = value.at("generated_solidity").get<std::string>();
 
                 const auto & compiler = value.at("compiler");
-                if(!bundle.definition.is_object() || !compiler.is_object() || compiler.size() != 7
+                if(!bundle.definition.is_object() || !compiler.is_object() || compiler.size() != 8
                    || !compiler.at("imports").is_array())
                 {
                     return std::unexpected("artifact structure is invalid");
@@ -53,20 +53,17 @@ namespace dcn::pt
                 bundle.optimizer = compiler.at("optimizer").get<bool>();
                 bundle.optimizer_runs = compiler.at("optimizer_runs").get<std::uint32_t>();
                 bundle.via_ir = compiler.at("via_ir").get<bool>();
+                bundle.cbor_metadata = compiler.at("cbor_metadata").get<bool>();
                 bundle.imports = compiler.at("imports").get<std::vector<std::string>>();
 
-                const auto & bytecode = value.at("bytecode");
-                if(!bytecode.is_object() || bytecode.size() != 2 || !value.at("dependencies").is_array())
+                if(!value.at("dependencies").is_array())
                 {
                     return std::unexpected("artifact structure is invalid");
                 }
-                bundle.creation_code_hash = bytecode.at("creation_hash").get<std::string>();
-                bundle.runtime_code_hash = bytecode.at("runtime_hash").get<std::string>();
-                bundle.metadata_hash = value.at("metadata_hash").get<std::string>();
 
                 for(const auto & dependency : value.at("dependencies"))
                 {
-                    if(!dependency.is_object() || dependency.size() != 4)
+                    if(!dependency.is_object() || dependency.size() != 3)
                     {
                         return std::unexpected("artifact dependency structure is invalid");
                     }
@@ -75,30 +72,27 @@ namespace dcn::pt
                     bundle.dependencies.push_back(ArtifactDependency{
                         .kind = *dependency_kind,
                         .name = dependency.at("name").get<std::string>(),
-                        .content_hash = dependency.at("content_hash").get<std::string>(),
-                        .execution_hash = dependency.at("execution_hash").get<std::string>()});
+                        .content_hash = dependency.at("content_hash").get<std::string>()});
                 }
 
-                if(!isValidEntityName(bundle.name) || bundle.generated_solidity.empty() || !validHash(bundle.pt_revision)
-                   || bundle.solc_version.empty() || bundle.evm_version.empty()
-                   || !validHash(bundle.creation_code_hash) || !validHash(bundle.runtime_code_hash)
-                   || !validHash(bundle.metadata_hash)
-                   || bundle.metadata_hash != chain::bytes32ToHex(computeMetadataHash(bundle.kind, bundle.name)))
+                if(!isValidEntityName(bundle.name) || !validHash(bundle.pt_revision)
+                   || bundle.solc_version.empty() || bundle.evm_version.empty())
                 {
                     return std::unexpected("artifact is missing required values");
                 }
-                if(bundle.kind == EntityKind::CONNECTOR && !bundle.sol_src.empty())
+                // A connector is a clone of the shared ConnectorBase, with no source of its own.
+                if(bundle.kind == EntityKind::CONNECTOR
+                   && (!bundle.sol_src.empty() || !bundle.generated_solidity.empty() || !bundle.imports.empty()))
                 {
-                    return std::unexpected("connector artifact has source fragment");
+                    return std::unexpected("connector artifact has source");
                 }
-                if(bundle.kind != EntityKind::CONNECTOR && bundle.sol_src.empty())
+                if(bundle.kind != EntityKind::CONNECTOR && (bundle.sol_src.empty() || bundle.generated_solidity.empty()))
                 {
-                    return std::unexpected("artifact source fragment is missing");
+                    return std::unexpected("artifact source is missing");
                 }
                 if(std::ranges::any_of(bundle.dependencies, [](const ArtifactDependency & dependency)
                 {
-                    return !isValidEntityName(dependency.name) || !validHash(dependency.content_hash)
-                        || !validHash(dependency.execution_hash);
+                    return !isValidEntityName(dependency.name) || !validHash(dependency.content_hash);
                 }))
                 {
                     return std::unexpected("artifact dependency is invalid");
@@ -143,16 +137,13 @@ namespace dcn::pt
         {
             dependencies.push_back({
                 {"content_hash", dependency.content_hash},
-                {"execution_hash", dependency.execution_hash},
                 {"entity_type", std::string(entityKindName(dependency.kind))},
                 {"name", dependency.name}});
         }
 
         nlohmann::json value{
-            {"bytecode", {
-                {"creation_hash", bundle.creation_code_hash},
-                {"runtime_hash", bundle.runtime_code_hash}}},
             {"compiler", {
+                {"cbor_metadata", canonical.cbor_metadata},
                 {"evm_version", bundle.evm_version},
                 {"imports", canonical.imports},
                 {"optimizer", canonical.optimizer},
@@ -164,7 +155,6 @@ namespace dcn::pt
             {"dependencies", std::move(dependencies)},
             {"entity_type", std::string(entityKindName(canonical.kind))},
             {"generated_solidity", canonical.generated_solidity},
-            {"metadata_hash", canonical.metadata_hash},
             {"name", canonical.name},
             {"schema_version", ARTIFACT_SCHEMA_VERSION},
             {"sol_src", canonical.sol_src}};
@@ -223,9 +213,7 @@ namespace dcn::pt
         return imports;
     }
 
-    std::string artifactSourcesRevision(
-        const std::map<std::string, std::string> & sources,
-        const std::string & own_unit)
+    std::string artifactSourcesRevision(const std::map<std::string, std::string> & sources, const std::string & own_unit)
     {
         std::string preimage;
         for(const auto & [unit, content_hash] : sources)

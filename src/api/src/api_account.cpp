@@ -363,28 +363,28 @@ namespace dcn
         }
 
         const std::size_t limit = limit_res.value();
-        const auto connectors_page = co_await registry.getOwnedConnectorsCursor(address, after_connectors, limit);
-        const auto transformations_page = co_await registry.getOwnedTransformationsCursor(address, after_transformations, limit);
-        const auto conditions_page = co_await registry.getOwnedConditionsCursor(address, after_conditions, limit);
+        const auto connectors_page = co_await registry.getAuthoredConnectorsCursor(address, after_connectors, limit);
+        const auto transformations_page = co_await registry.getAuthoredTransformationsCursor(address, after_transformations, limit);
+        const auto conditions_page = co_await registry.getAuthoredConditionsCursor(address, after_conditions, limit);
 
         json json_output;
 
-        json_output["owned_connectors"] = json::array();
+        json_output["authored_connectors"] = json::array();
         for(const auto & name : connectors_page.entries)
         {
-            json_output["owned_connectors"].push_back(name);
+            json_output["authored_connectors"].push_back(name);
         }
 
-        json_output["owned_transformations"] = json::array();
+        json_output["authored_transformations"] = json::array();
         for(const auto & name : transformations_page.entries)
         {
-            json_output["owned_transformations"].push_back(name);
+            json_output["authored_transformations"].push_back(name);
         }
 
-        json_output["owned_conditions"] = json::array();
+        json_output["authored_conditions"] = json::array();
         for(const auto & name : conditions_page.entries)
         {
-            json_output["owned_conditions"].push_back(name);
+            json_output["authored_conditions"].push_back(name);
         }
 
         json_output["address"] = evmc::hex(address);

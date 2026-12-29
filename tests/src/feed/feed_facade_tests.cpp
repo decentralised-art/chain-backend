@@ -21,7 +21,7 @@ TEST_F(UnitTest, Feed_Facade_ApplyChangeThenQueryViaStrand)
     row.event_type = std::string(dcn::events::CONNECTOR_ADDED_TYPE);
     row.state = std::string(dcn::events::FINALIZED_STATE);
     row.name = "alpha";
-    row.owner = hexBytes(0xD0, 20);
+    row.author = hexBytes(0xD0, 20);
     row.data_hex = "0x";
     row.block_number = 60;
 

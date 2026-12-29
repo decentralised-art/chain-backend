@@ -18,7 +18,7 @@ namespace
     {
         ConditionRecord record;
         *record.mutable_condition() = makeConditionSample();
-        record.set_owner("0xabc123");
+        record.set_author("0xabc123");
         return record;
     }
 
@@ -33,7 +33,7 @@ namespace
     void expectEqual(const ConditionRecord & lhs, const ConditionRecord & rhs)
     {
         expectEqual(lhs.condition(), rhs.condition());
-        EXPECT_EQ(lhs.owner(), rhs.owner());
+        EXPECT_EQ(lhs.author(), rhs.author());
     }
 }
 
@@ -79,7 +79,7 @@ TEST_F(UnitTest, ConditionRecord_ParseFromJson_JsonAndProtobufMatch)
     };
     json json_input = {
         {"condition", json_condition},
-        {"owner", "0xabc123"}
+        {"author", "0xabc123"}
     };
 
     auto json_record = parseFromJson<ConditionRecord>(json_input, use_json);
@@ -160,10 +160,14 @@ TEST_F(UnitTest, Condition_ConstructSolidityCode_UsesConstructorPattern)
     ASSERT_TRUE(solidity_result.has_value());
     const std::string & solidity = solidity_result->code;
 
-    // ConditionBase(name, argc, contentHash, metadataHash) binds the published hashes.
+    // The constructor binds the content hash; kind, name and argument count are code constants.
     EXPECT_NE(solidity.find(
-        "constructor(bytes32 contentHash_, bytes32 metadataHash_) "
-        "ConditionBase(\"condition_check\",0, contentHash_, metadataHash_){}"), std::string::npos);
+        "constructor(bytes32 contentHash_) ConditionBase(contentHash_){}\n"
+        "function identity() external view returns (uint8, uint64, string memory, bytes32){bytes32 h = _contentHash; "
+        "assembly (\"memory-safe\"){let p := mload(0x40) mstore(p, 2) mstore(add(p, 0x20), PT_ENTITY_VERSION) "
+        "mstore(add(p, 0x40), 0x80) mstore(add(p, 0x60), h) mstore(add(p, 0x80), 15) mstore(add(p, 0xa0), 0x636f6e646974696f6e5f636865636b0000000000000000000000000000000000) return(p, 0xc0)}}\n"
+        "function getArgsCount() public pure override returns (uint32){return 0;}\n"
+        "function check("), std::string::npos);
     EXPECT_EQ(solidity.find("function initialize(address registryAddr) external initializer"), std::string::npos);
     EXPECT_EQ(solidity.find("__ConditionBase_init"), std::string::npos);
 }
@@ -194,7 +198,7 @@ TEST_F(UnitTest, Condition_ConstructSolidityCode_TakesArgsCountUpToTheLimit)
     condition.set_args_count(pt::MAX_ENTITY_ARGS_COUNT);
     const auto accepted = constructConditionSolidityCode(condition);
     ASSERT_TRUE(accepted.has_value());
-    EXPECT_NE(accepted->code.find(std::format("ConditionBase(\"condition_check\",{}, ", pt::MAX_ENTITY_ARGS_COUNT)), std::string::npos);
+    EXPECT_NE(accepted->code.find(std::format("returns (uint32){{return {};}}", pt::MAX_ENTITY_ARGS_COUNT)), std::string::npos);
 
     condition.set_args_count(pt::MAX_ENTITY_ARGS_COUNT + 1);
     const auto refused = constructConditionSolidityCode(condition);
@@ -212,5 +216,5 @@ TEST_F(UnitTest, Condition_ConstructSolidityCode_LocatesTheFunctionBodyAfterTheA
     EXPECT_EQ(generated->code[generated->block_begin], '{');
     EXPECT_EQ(generated->code[generated->block_end - 1], '}');
     const std::string_view check = std::string_view(generated->code).substr(generated->block_begin, generated->body_begin - generated->block_begin);
-    EXPECT_NE(check.find("if(args.length != this.getArgsCount()) revert ArgumentCountMismatch();"), std::string_view::npos);
+    EXPECT_NE(check.find("if(args.length != getArgsCount()) revert ArgumentCountMismatch();"), std::string_view::npos);
 }

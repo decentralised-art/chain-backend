@@ -31,5 +31,5 @@ message Connector
 message ConnectorRecord 
 {
   Connector connector = 1;
-  string owner = 2;
+  string author = 2;
 }

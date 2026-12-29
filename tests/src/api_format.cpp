@@ -41,31 +41,31 @@ TEST_F(UnitTest, API_Format_Get_ReturnsPaginatedConnectorsForGivenHash)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xF0));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xF0));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x11));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x12));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x11));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x12));
 
     const chain::Address fmt_a_address = makeAddressFromByte(0x21);
-    ConnectorRecord fmt_a = makeConnectorRecord("FMT_A", owner_hex);
+    ConnectorRecord fmt_a = makeConnectorRecord("FMT_A", author_hex);
     addDimension(fmt_a, "TIME");
     addDimension(fmt_a, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(fmt_a_address, std::move(fmt_a))));
 
     const chain::Address fmt_b_address = makeAddressFromByte(0x22);
-    ConnectorRecord fmt_b = makeConnectorRecord("FMT_B", owner_hex);
+    ConnectorRecord fmt_b = makeConnectorRecord("FMT_B", author_hex);
     addDimension(fmt_b, "TIME");
     addDimension(fmt_b, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(fmt_b_address, std::move(fmt_b))));
 
     const chain::Address fmt_c_address = makeAddressFromByte(0x23);
-    ConnectorRecord fmt_c = makeConnectorRecord("FMT_C", owner_hex);
+    ConnectorRecord fmt_c = makeConnectorRecord("FMT_C", author_hex);
     addDimension(fmt_c, "TIME");
     addDimension(fmt_c, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(fmt_c_address, std::move(fmt_c))));
 
     const chain::Address other_address = makeAddressFromByte(0x24);
-    ConnectorRecord other = makeConnectorRecord("FMT_OTHER", owner_hex);
+    ConnectorRecord other = makeConnectorRecord("FMT_OTHER", author_hex);
     addDimension(other, "TIME");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(other_address, std::move(other))));
 

@@ -1,4 +1,5 @@
 #include "unit-tests.hpp"
+#include "runner_calls.hpp"
 
 #include <array>
 #include <chrono>
@@ -130,25 +131,25 @@ namespace
     TransformationRecord makeTransformationRecord(
         const std::string & name,
         const std::string & sol_src,
-        const std::string & owner_hex)
+        const std::string & author_hex)
     {
         TransformationRecord record;
         record.mutable_transformation()->set_name(name);
         record.mutable_transformation()->set_sol_src(sol_src);
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         return record;
     }
 
-    TransformationRecord makeIdentityTransformationRecord(const std::string & owner_hex)
+    TransformationRecord makeIdentityTransformationRecord(const std::string & author_hex)
     {
-        return makeTransformationRecord(kIdentityTransformationName, "return x;", owner_hex);
+        return makeTransformationRecord(kIdentityTransformationName, "return x;", author_hex);
     }
 
-    ConnectorRecord makeConnectorRecord(const std::string & name, const std::string & owner_hex)
+    ConnectorRecord makeConnectorRecord(const std::string & name, const std::string & author_hex)
     {
         ConnectorRecord record;
         record.mutable_connector()->set_name(name);
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         return record;
     }
 
@@ -200,14 +201,14 @@ namespace
     bool addIdentityTransformation(
         asio::io_context & io_context,
         registry::Registry & registry,
-        const std::string & owner_hex,
+        const std::string & author_hex,
         std::uint8_t address_byte)
     {
         return runAwaitable(
             io_context,
             registry.addTransformation(
                 makeAddressFromByte(address_byte),
-                makeIdentityTransformationRecord(owner_hex)));
+                makeIdentityTransformationRecord(author_hex)));
     }
 
     bool addConnectorRecord(
@@ -225,11 +226,11 @@ namespace
         asio::io_context & io_context,
         registry::Registry & registry,
         const std::string & name,
-        const std::string & owner_hex,
+        const std::string & author_hex,
         std::uint8_t address_byte,
         std::uint32_t dimensions_count = 1)
     {
-        ConnectorRecord record = makeConnectorRecord(name, owner_hex);
+        ConnectorRecord record = makeConnectorRecord(name, author_hex);
         for(std::uint32_t i = 0; i < dimensions_count; ++i)
         {
             addDimension(record, "");
@@ -265,14 +266,14 @@ namespace
         asio::io_context & io_context,
         evm::EVM & evm_instance,
         registry::Registry & registry,
-        const std::string & owner_hex,
+        const std::string & author_hex,
         const std::filesystem::path & storage_path)
     {
         return deployTransformationRecord(
             io_context,
             evm_instance,
             registry,
-            makeIdentityTransformationRecord(owner_hex),
+            makeIdentityTransformationRecord(author_hex),
             storage_path);
     }
 
@@ -299,67 +300,30 @@ namespace
         return deploy_result.value();
     }
 
-    std::vector<std::uint8_t> makeRunnerGenInput(
-        const chain::Address & registry,
-        const std::string & connector_name,
-        std::uint32_t particles_count,
-        const std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> & dynamic_ri)
-    {
-        std::vector<std::uint8_t> input_data =
-            chain::constructSelector("gen(address,string,uint32,(uint32,uint32,uint32)[])");
-        const std::vector<std::uint8_t> arguments = pt::abi::encodeTuple({
-            pt::abi::addressComponent(registry),
-            pt::abi::stringComponent(connector_name),
-            pt::abi::uintComponent(particles_count),
-            pt::abi::Component{.dynamic = true, .data = evm::encodeAsArg(dynamic_ri)}});
-        input_data.insert(input_data.end(), arguments.begin(), arguments.end());
-        return input_data;
-    }
-
     std::expected<std::vector<Particles>, std::string> runGeneration(
         asio::io_context & io_context,
         evm::EVM & evm_instance,
-        const chain::Address & owner,
+        const chain::Address & author,
         const std::string & connector_name,
         std::uint32_t particles_count)
     {
-        const auto input_data = makeRunnerGenInput(evm_instance.getRegistryAddress(), connector_name, particles_count, {});
-        auto execute_result = runAwaitable(
-            io_context,
-            evm_instance.execute(
-                owner,
-                evm_instance.getRunnerAddress(),
-                input_data,
-                evm::DEFAULT_GAS_LIMIT,
-                0));
-
-        if(!execute_result)
-        {
-            return std::unexpected(std::format("runner.gen failed: {}", execute_result.error().kind));
-        }
-
-        auto particles_result = parse::decodeBytes<std::vector<Particles>>(execute_result.value());
-        if(!particles_result)
-        {
-            return std::unexpected(std::format("Failed to decode particles: {}", particles_result.error().kind));
-        }
-
-        return particles_result.value();
+        return generateParticles(io_context, evm_instance, author, evm_instance.getRunnerAddress(),
+            evm_instance.getRegistryAddress(), connector_name, particles_count);
     }
 
     std::expected<pt::PTExecuteError::Kind, std::string> runGenerationExpectRevert(
         asio::io_context & io_context,
         evm::EVM & evm_instance,
-        const chain::Address & owner,
+        const chain::Address & author,
         const std::string & connector_name,
         std::uint32_t particles_count,
         const std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> & dynamic_ri)
     {
-        const auto input_data = makeRunnerGenInput(evm_instance.getRegistryAddress(), connector_name, particles_count, dynamic_ri);
+        const auto input_data = runnerGenCall(evm_instance.getRegistryAddress(), connector_name, particles_count, dynamic_ri);
         auto execute_result = runAwaitable(
             io_context,
             evm_instance.execute(
-                owner,
+                author,
                 evm_instance.getRunnerAddress(),
                 input_data,
                 evm::DEFAULT_GAS_LIMIT,
@@ -401,25 +365,25 @@ TEST_F(UnitTest, PT_Bindings_RegistryAcceptsDeepBindingToNestedSlot)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x11, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x12, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x11, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x12, 2));
 
-    ConnectorRecord rhythm = makeConnectorRecord("RHYTHM", owner_hex);
+    ConnectorRecord rhythm = makeConnectorRecord("RHYTHM", author_hex);
     addDimension(rhythm, "TIME");
     addDimension(rhythm, "");
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x13, std::move(rhythm)));
 
-    ConnectorRecord melody = makeConnectorRecord("MELODY", owner_hex);
+    ConnectorRecord melody = makeConnectorRecord("MELODY", author_hex);
     addDimension(melody, "PITCH");
     addDimension(melody, "RHYTHM");
     addDimension(melody, "");
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(melody)));
 
-    ConnectorRecord song = makeConnectorRecord("SONG", owner_hex);
+    ConnectorRecord song = makeConnectorRecord("SONG", author_hex);
     addDimension(song, "MELODY", {{"3", "TIME"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(song)));
 }
@@ -429,19 +393,19 @@ TEST_F(UnitTest, PT_Bindings_RegistryAcceptsBindingToPropagatedStaticChildSlot)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE2", owner_hex, 0x11, 2));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TARGET2", owner_hex, 0x12, 2));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x13, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE2", author_hex, 0x11, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TARGET2", author_hex, 0x12, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x13, 1));
 
-    ConnectorRecord test = makeConnectorRecord("TEST", owner_hex);
+    ConnectorRecord test = makeConnectorRecord("TEST", author_hex);
     addDimension(test, "BASE2", {{"0", "TARGET2"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(test)));
 
-    ConnectorRecord test2 = makeConnectorRecord("TEST2", owner_hex);
+    ConnectorRecord test2 = makeConnectorRecord("TEST2", author_hex);
     addDimension(test2, "TEST", {{"2", "TIME"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(test2)));
 }
@@ -451,28 +415,28 @@ TEST_F(UnitTest, PT_Bindings_RegistryComputesNestedPropagatedSlotsAcrossMixedSta
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE3", owner_hex, 0x11, 3));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", owner_hex, 0x13, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH2", owner_hex, 0x14, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE3", author_hex, 0x11, 3));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", author_hex, 0x13, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH2", author_hex, 0x14, 2));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE3", {{"0", "TIME"}, {"2", "ALT"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(child)));
 
-    ConnectorRecord mid = makeConnectorRecord("MID", owner_hex);
+    ConnectorRecord mid = makeConnectorRecord("MID", author_hex);
     addDimension(mid, "CHILD", {{"1", "PITCH2"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x16, std::move(mid)));
 
-    ConnectorRecord root_valid = makeConnectorRecord("ROOT_VALID", owner_hex);
+    ConnectorRecord root_valid = makeConnectorRecord("ROOT_VALID", author_hex);
     addDimension(root_valid, "MID", {{"3", "TIME"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x17, std::move(root_valid)));
 
-    ConnectorRecord root_invalid = makeConnectorRecord("ROOT_INVALID", owner_hex);
+    ConnectorRecord root_invalid = makeConnectorRecord("ROOT_INVALID", author_hex);
     addDimension(root_invalid, "MID", {{"4", "TIME"}});
     EXPECT_FALSE(addConnectorRecord(io_context, registry, 0x18, std::move(root_invalid)));
 }
@@ -482,12 +446,12 @@ TEST_F(UnitTest, PT_Bindings_RegistryRejectsBindingsOnScalarDimension)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x11, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x11, 1));
 
-    ConnectorRecord invalid = makeConnectorRecord("SCALAR_WITH_BINDING", owner_hex);
+    ConnectorRecord invalid = makeConnectorRecord("SCALAR_WITH_BINDING", author_hex);
     addDimension(invalid, "", {{"0", "TIME"}});
 
     EXPECT_FALSE(addConnectorRecord(io_context, registry, 0x12, std::move(invalid)));
@@ -498,13 +462,13 @@ TEST_F(UnitTest, PT_Bindings_RegistryRejectsNonNumericSlotId)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "CHILD", owner_hex, 0x11, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "CHILD", author_hex, 0x11, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
 
-    ConnectorRecord invalid = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord invalid = makeConnectorRecord("PARENT", author_hex);
     addDimension(invalid, "CHILD", {{"dim:0", "TIME"}});
 
     EXPECT_FALSE(addConnectorRecord(io_context, registry, 0x13, std::move(invalid)));
@@ -515,13 +479,13 @@ TEST_F(UnitTest, PT_Bindings_RegistryRejectsOutOfRangeSlotId)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "CHILD", owner_hex, 0x11, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "CHILD", author_hex, 0x11, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
 
-    ConnectorRecord invalid = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord invalid = makeConnectorRecord("PARENT", author_hex);
     addDimension(invalid, "CHILD", {{"1", "TIME"}});
 
     EXPECT_FALSE(addConnectorRecord(io_context, registry, 0x13, std::move(invalid)));
@@ -532,12 +496,12 @@ TEST_F(UnitTest, PT_Bindings_RegistryRejectsMissingBindingTarget)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "CHILD", owner_hex, 0x11, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "CHILD", author_hex, 0x11, 1));
 
-    ConnectorRecord invalid = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord invalid = makeConnectorRecord("PARENT", author_hex);
     addDimension(invalid, "CHILD", {{"0", "MISSING_TARGET"}});
 
     EXPECT_FALSE(addConnectorRecord(io_context, registry, 0x12, std::move(invalid)));
@@ -548,14 +512,14 @@ TEST_F(UnitTest, PT_Bindings_RegistryRejectsDuplicateCanonicalSlotIds)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "CHILD", owner_hex, 0x11, 3));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", owner_hex, 0x13, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "CHILD", author_hex, 0x11, 3));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", author_hex, 0x13, 1));
 
-    ConnectorRecord invalid = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord invalid = makeConnectorRecord("PARENT", author_hex);
     addDimension(invalid, "CHILD", {{"1", "TIME"}, {"01", "ALT"}});
 
     EXPECT_FALSE(addConnectorRecord(io_context, registry, 0x14, std::move(invalid)));
@@ -566,16 +530,16 @@ TEST_F(UnitTest, PT_Bindings_RegistryRejectsCycleThroughBindingTarget)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "LEAF", owner_hex, 0x11, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "LEAF", author_hex, 0x11, 1));
 
-    ConnectorRecord a_v1 = makeConnectorRecord("A", owner_hex);
+    ConnectorRecord a_v1 = makeConnectorRecord("A", author_hex);
     addDimension(a_v1, "LEAF");
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x12, std::move(a_v1)));
 
-    ConnectorRecord a_v2 = makeConnectorRecord("A", owner_hex);
+    ConnectorRecord a_v2 = makeConnectorRecord("A", author_hex);
     addDimension(a_v2, "LEAF", {{"0", "A"}});
 
     EXPECT_FALSE(addConnectorRecord(io_context, registry, 0x13, std::move(a_v2)));
@@ -586,17 +550,17 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsParentOverrideOfChildStaticBinding)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "LEAF", owner_hex, 0x11, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "LEAF", author_hex, 0x11, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "LEAF", {{"0", "TIME"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x13, std::move(child)));
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"0", "TIME"}});
 
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(parent)));
@@ -607,17 +571,17 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsBindingRemainingUnboundChildSlots)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x11, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", owner_hex, 0x12, 2));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x11, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", author_hex, 0x12, 2));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE", {{"0", "TIME"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x13, std::move(child)));
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"0", "TIME"}});
 
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(parent)));
@@ -628,21 +592,21 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsBindingToConnectorWithStaticBindings)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", owner_hex, 0x11, 2));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", author_hex, 0x11, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
 
-    ConnectorRecord target = makeConnectorRecord("TARGET", owner_hex);
+    ConnectorRecord target = makeConnectorRecord("TARGET", author_hex);
     addDimension(target, "BASE", {{"0", "TIME"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x13, std::move(target)));
 
-    ConnectorRecord host = makeConnectorRecord("HOST", owner_hex);
+    ConnectorRecord host = makeConnectorRecord("HOST", author_hex);
     addDimension(host, "BASE");
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(host)));
 
-    ConnectorRecord root = makeConnectorRecord("ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("ROOT", author_hex);
     addDimension(root, "HOST", {{"1", "TARGET"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(root)));
 }
@@ -652,18 +616,18 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsCompositeWithStaticBindingsReusedAcro
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", owner_hex, 0x11, 2));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", owner_hex, 0x13, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", author_hex, 0x11, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", author_hex, 0x13, 1));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE", {{"0", "TIME"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(child)));
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"0", "ALT"}});
     addDimension(parent, "CHILD");
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(parent)));
@@ -674,17 +638,17 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsBindingToPropagatedSlotWhenChildHasSt
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", owner_hex, 0x11, 2));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", author_hex, 0x11, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE", {{"0", "TIME"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x13, std::move(child)));
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"1", "TIME"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(parent)));
 }
@@ -694,26 +658,26 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsBindingTargetWithoutOpenSlots)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", owner_hex, 0x11, 2));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", owner_hex, 0x13, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE", author_hex, 0x11, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", author_hex, 0x13, 1));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE", {{"0", "TIME"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(child)));
 
-    ConnectorRecord sealed = makeConnectorRecord("SEALED", owner_hex);
+    ConnectorRecord sealed = makeConnectorRecord("SEALED", author_hex);
     addDimension(sealed, "CHILD", {{"0", "ALT"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(sealed)));
 
-    ConnectorRecord host = makeConnectorRecord("HOST", owner_hex);
+    ConnectorRecord host = makeConnectorRecord("HOST", author_hex);
     addDimension(host, "BASE");
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x16, std::move(host)));
 
-    ConnectorRecord root = makeConnectorRecord("ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("ROOT", author_hex);
     addDimension(root, "HOST", {{"1", "SEALED"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x17, std::move(root)));
 }
@@ -723,18 +687,18 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsBindingAllRemainingSlotsAfterChildSta
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE3", owner_hex, 0x11, 3));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", owner_hex, 0x13, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE3", author_hex, 0x11, 3));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", author_hex, 0x13, 1));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE3", {{"1", "TIME"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(child)));
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"0", "ALT"}, {"1", "TIME"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(parent)));
 }
@@ -744,18 +708,18 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsBindingToMiddlePropagatedSlotAfterMul
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE3", owner_hex, 0x11, 3));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", owner_hex, 0x13, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE3", author_hex, 0x11, 3));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", author_hex, 0x13, 1));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE3", {{"0", "TIME"}, {"2", "ALT"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(child)));
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"1", "TIME"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(parent)));
 }
@@ -765,18 +729,18 @@ TEST_F(UnitTest, PT_Bindings_RegistryAllowsSameCompactedSlotIdOnDifferentDimensi
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromSuffix("bindings_owner"));
+    const std::string author_hex = evmc::hex(makeAddressFromSuffix("bindings_author"));
 
-    ASSERT_TRUE(addIdentityTransformation(io_context, registry, owner_hex, 0x01));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE2", owner_hex, 0x11, 2));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12, 1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", owner_hex, 0x13, 1));
+    ASSERT_TRUE(addIdentityTransformation(io_context, registry, author_hex, 0x01));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE2", author_hex, 0x11, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12, 1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "ALT", author_hex, 0x13, 1));
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE2", {{"0", "TIME"}});
     ASSERT_TRUE(addConnectorRecord(io_context, registry, 0x14, std::move(child)));
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"0", "ALT"}});
     addDimension(parent, "CHILD", {{"0", "TIME"}});
     EXPECT_TRUE(addConnectorRecord(io_context, registry, 0x15, std::move(parent)));
@@ -791,23 +755,23 @@ TEST_F(UnitTest, PT_Bindings_DefinitionSortsBindingSlotIdsNumerically)
         {"1", "ALPHA"}
     });
 
-    auto solidity_result = constructConnectorSolidityCode(record.connector());
-    ASSERT_TRUE(solidity_result.has_value());
-    std::vector<pt::ArtifactDependency> dependencies;
-    for(const auto & name : {"ROOT_CHILD", "ZETA", "BETA", "ALPHA"})
-        dependencies.push_back({.kind = pt::EntityKind::CONNECTOR, .name = name,
-            .content_hash = chain::bytes32ToHex(chain::keccakString(name)),
-            .execution_hash = chain::bytes32ToHex(chain::keccakString(name))});
-    dependencies.push_back({.kind = pt::EntityKind::TRANSFORMATION, .name = kIdentityTransformationName,
-        .content_hash = chain::bytes32ToHex(chain::keccakString(kIdentityTransformationName)),
-        .execution_hash = chain::bytes32ToHex(chain::keccakString(kIdentityTransformationName))});
-    const auto definition = encodeConnectorDefinition(record.connector(), dependencies);
+    ASSERT_TRUE(validateConnector(record.connector()));
+    pt::DependencyAddresses addresses;
+    for(const auto & key : connectorDependencies(record.connector())) addresses.emplace(key, chain::Address{});
+    const auto definition = encodeConnectorDefinition(record.connector(), addresses);
     ASSERT_TRUE(definition);
-    const auto offset = chain::readWordAsSizeT(definition->data.data(), definition->data.size(), 5 * 32);
-    ASSERT_TRUE(offset);
-    const auto slots = chain::decodeAbiUint32Array(definition->data.data(), definition->data.size(), *offset);
-    ASSERT_TRUE(slots);
-    EXPECT_EQ(*slots, (std::vector<std::uint32_t>{1, 2, 10}));
+
+    // Past the dependency table, the empty condition and the dimension count to dimension 0,
+    // then past its operations to its bindings: (u16 slot, u8 dependency) each.
+    const std::vector<std::uint8_t> & bytes = definition->bytes;
+    std::size_t o = 1 + 21 * std::size_t{bytes.at(0)} + 2 + 1;
+    const std::size_t operations = bytes.at(o + 1);
+    o += 2;
+    for(std::size_t i = 0; i < operations; ++i) o += 2 + 4 * std::size_t{bytes.at(o + 1)};
+    ASSERT_EQ(bytes.at(o), 3u);
+    std::vector<std::uint32_t> slots;
+    for(std::size_t i = 0; i < 3; ++i) slots.push_back(std::uint32_t{bytes.at(o + 1 + 3 * i)} << 8 | bytes.at(o + 2 + 3 * i));
+    EXPECT_EQ(slots, (std::vector<std::uint32_t>{1, 2, 10}));
 }
 
 TEST_F(UnitTest, PT_Bindings_CodegenRejectsBindingsOnScalarDimension)
@@ -815,8 +779,7 @@ TEST_F(UnitTest, PT_Bindings_CodegenRejectsBindingsOnScalarDimension)
     ConnectorRecord record = makeConnectorRecord("CODEGEN_SCALAR_INVALID", "0xabc123");
     addDimension(record, "", {{"0", "TIME"}});
 
-    auto solidity_result = constructConnectorSolidityCode(record.connector());
-    EXPECT_FALSE(solidity_result.has_value());
+    EXPECT_FALSE(validateConnector(record.connector()));
 }
 
 TEST_F(UnitTest, PT_Bindings_CodegenRejectsEmptyBindingTarget)
@@ -824,8 +787,7 @@ TEST_F(UnitTest, PT_Bindings_CodegenRejectsEmptyBindingTarget)
     ConnectorRecord record = makeConnectorRecord("CODEGEN_EMPTY_TARGET", "0xabc123");
     addDimension(record, "ROOT_CHILD", {{"0", ""}});
 
-    auto solidity_result = constructConnectorSolidityCode(record.connector());
-    EXPECT_FALSE(solidity_result.has_value());
+    EXPECT_FALSE(validateConnector(record.connector()));
 }
 
 TEST_F(UnitTest, PT_Bindings_RunnerResolvesDeepGrandchildBinding)
@@ -842,34 +804,34 @@ TEST_F(UnitTest, PT_Bindings_RunnerResolvesDeepGrandchildBinding)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimension(pitch, "");
     addDimension(pitch, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(pitch), storage_path).has_value());
 
-    ConnectorRecord melody = makeConnectorRecord("MELODY", owner_hex);
+    ConnectorRecord melody = makeConnectorRecord("MELODY", author_hex);
     addDimension(melody, "PITCH");
     addDimension(melody, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(melody), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("ROOT", author_hex);
     addDimension(root, "MELODY", {{"1", "TIME"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "ROOT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "ROOT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -898,39 +860,39 @@ TEST_F(UnitTest, PT_Bindings_RunnerResolvesBindingOnPropagatedStaticChildSlot)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", author_hex);
     addDimension(base2, "");
     addDimension(base2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base2), storage_path).has_value());
 
-    ConnectorRecord target2 = makeConnectorRecord("TARGET2", owner_hex);
+    ConnectorRecord target2 = makeConnectorRecord("TARGET2", author_hex);
     addDimension(target2, "");
     addDimension(target2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(target2), storage_path).has_value());
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimension(pitch, "");
     addDimension(pitch, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(pitch), storage_path).has_value());
 
-    ConnectorRecord test = makeConnectorRecord("TEST", owner_hex);
+    ConnectorRecord test = makeConnectorRecord("TEST", author_hex);
     addDimension(test, "BASE2", {{"0", "TARGET2"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(test), storage_path).has_value());
 
-    ConnectorRecord test2 = makeConnectorRecord("TEST2", owner_hex);
+    ConnectorRecord test2 = makeConnectorRecord("TEST2", author_hex);
     addDimension(test2, "TEST", {{"2", "PITCH"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(test2), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "TEST2", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "TEST2", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -961,38 +923,38 @@ TEST_F(UnitTest, PT_Bindings_RunnerMapsStaticRangeStartToInternalSlot)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", author_hex);
     addDimension(base2, "");
     addDimension(base2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base2), storage_path).has_value());
 
-    ConnectorRecord target2 = makeConnectorRecord("TARGET2", owner_hex);
+    ConnectorRecord target2 = makeConnectorRecord("TARGET2", author_hex);
     addDimension(target2, "");
     addDimension(target2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(target2), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE2", {{"0", "TARGET2"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"0", "ALT"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(parent), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "PARENT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "PARENT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1021,38 +983,38 @@ TEST_F(UnitTest, PT_Bindings_RunnerMapsStaticRangeOffsetToInternalSlot)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", author_hex);
     addDimension(base2, "");
     addDimension(base2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base2), storage_path).has_value());
 
-    ConnectorRecord target2 = makeConnectorRecord("TARGET2", owner_hex);
+    ConnectorRecord target2 = makeConnectorRecord("TARGET2", author_hex);
     addDimension(target2, "");
     addDimension(target2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(target2), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE2", {{"0", "TARGET2"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"1", "ALT"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(parent), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "PARENT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "PARENT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1081,54 +1043,58 @@ TEST_F(UnitTest, PT_Bindings_RunnerMapsMultipleBindingsIntoSameStaticCompositeOf
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", author_hex);
     addDimension(base2, "");
     addDimension(base2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base2), storage_path).has_value());
 
-    ConnectorRecord target2 = makeConnectorRecord("TARGET2", owner_hex);
+    ConnectorRecord target2 = makeConnectorRecord("TARGET2", author_hex);
     addDimension(target2, "");
     addDimension(target2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(target2), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord extra = makeConnectorRecord("EXTRA", owner_hex);
+    ConnectorRecord extra = makeConnectorRecord("EXTRA", author_hex);
     addDimension(extra, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(extra), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE2", {{"0", "TARGET2"}});
+    addDimension(child, "BASE2");
+    addDimension(child, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
-    addDimension(parent, "CHILD", {{"0", "ALT"}, {"1", "EXTRA"}});
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
+    addDimension(parent, "CHILD", {{"0", "ALT"}, {"1", "EXTRA"}, {"4", "ALT"}, {"5", "EXTRA"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(parent), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "PARENT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "PARENT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
-    ASSERT_EQ(particles.size(), 3u);
+    ASSERT_EQ(particles.size(), 6u);
 
     EXPECT_EQ(particles[0].path(), "/PARENT:0/CHILD:0/BASE2:0/TARGET2:0/ALT:0");
     EXPECT_EQ(particles[1].path(), "/PARENT:0/CHILD:0/BASE2:0/TARGET2:1/EXTRA:0");
     EXPECT_EQ(particles[2].path(), "/PARENT:0/CHILD:0/BASE2:1");
+    EXPECT_EQ(particles[3].path(), "/PARENT:0/CHILD:1/BASE2:0");
+    EXPECT_EQ(particles[4].path(), "/PARENT:0/CHILD:1/BASE2:1/ALT:0");
+    EXPECT_EQ(particles[5].path(), "/PARENT:0/CHILD:2/EXTRA:0");
 
-    expectIdentityData(particles[0], 4);
-    expectIdentityData(particles[1], 4);
-    expectIdentityData(particles[2], 4);
+    for(const auto & particle : particles)
+        expectIdentityData(particle, 4);
 }
 
 TEST_F(UnitTest, PT_Bindings_RunnerResolvesNestedPropagatedBindingAcrossTwoLevels)
@@ -1145,52 +1111,52 @@ TEST_F(UnitTest, PT_Bindings_RunnerResolvesNestedPropagatedBindingAcrossTwoLevel
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord pitch2 = makeConnectorRecord("PITCH2", owner_hex);
+    ConnectorRecord pitch2 = makeConnectorRecord("PITCH2", author_hex);
     addDimension(pitch2, "");
     addDimension(pitch2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(pitch2), storage_path).has_value());
 
-    ConnectorRecord extra2 = makeConnectorRecord("EXTRA2", owner_hex);
+    ConnectorRecord extra2 = makeConnectorRecord("EXTRA2", author_hex);
     addDimension(extra2, "");
     addDimension(extra2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(extra2), storage_path).has_value());
 
-    ConnectorRecord base3 = makeConnectorRecord("BASE3", owner_hex);
+    ConnectorRecord base3 = makeConnectorRecord("BASE3", author_hex);
     addDimension(base3, "");
     addDimension(base3, "");
     addDimension(base3, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base3), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE3", {{"0", "TIME"}, {"2", "ALT"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord mid = makeConnectorRecord("MID", owner_hex);
+    ConnectorRecord mid = makeConnectorRecord("MID", author_hex);
     addDimension(mid, "CHILD", {{"1", "PITCH2"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(mid), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("ROOT", author_hex);
     addDimension(root, "MID", {{"3", "EXTRA2"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "ROOT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "ROOT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1223,37 +1189,37 @@ TEST_F(UnitTest, PT_Bindings_RunnerMapsParentBindingIntoChildStaticSlotRange)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord dual = makeConnectorRecord("DUAL", owner_hex);
+    ConnectorRecord dual = makeConnectorRecord("DUAL", author_hex);
     addDimension(dual, "");
     addDimension(dual, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(dual), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "DUAL", {{"0", "TIME"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"0", "ALT"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(parent), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "PARENT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "PARENT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1280,37 +1246,37 @@ TEST_F(UnitTest, PT_Bindings_RunnerAllowsBindingToConnectorWithStaticBindings)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord base = makeConnectorRecord("BASE", owner_hex);
+    ConnectorRecord base = makeConnectorRecord("BASE", author_hex);
     addDimension(base, "");
     addDimension(base, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base), storage_path).has_value());
 
-    ConnectorRecord target = makeConnectorRecord("TARGET", owner_hex);
+    ConnectorRecord target = makeConnectorRecord("TARGET", author_hex);
     addDimension(target, "BASE", {{"0", "TIME"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(target), storage_path).has_value());
 
-    ConnectorRecord host = makeConnectorRecord("HOST", owner_hex);
+    ConnectorRecord host = makeConnectorRecord("HOST", author_hex);
     addDimension(host, "BASE");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(host), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("ROOT", author_hex);
     addDimension(root, "HOST", {{"1", "TARGET"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "ROOT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "ROOT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1339,41 +1305,41 @@ TEST_F(UnitTest, PT_Bindings_RunnerSupportsChainedBoundCompositesAsComposite)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord base = makeConnectorRecord("BASE", owner_hex);
+    ConnectorRecord base = makeConnectorRecord("BASE", author_hex);
     addDimension(base, "");
     addDimension(base, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE", {{"0", "TIME"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord mid = makeConnectorRecord("MID", owner_hex);
+    ConnectorRecord mid = makeConnectorRecord("MID", author_hex);
     addDimension(mid, "CHILD", {{"0", "ALT"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(mid), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("ROOT", author_hex);
     addDimension(root, "MID");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "ROOT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "ROOT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1400,38 +1366,38 @@ TEST_F(UnitTest, PT_Bindings_RunnerMapsParentBindingsAcrossChildStaticSlotRange)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord base3 = makeConnectorRecord("BASE3", owner_hex);
+    ConnectorRecord base3 = makeConnectorRecord("BASE3", author_hex);
     addDimension(base3, "");
     addDimension(base3, "");
     addDimension(base3, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base3), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE3", {{"1", "TIME"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord parent = makeConnectorRecord("PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("PARENT", author_hex);
     addDimension(parent, "CHILD", {{"0", "ALT"}, {"1", "TIME"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(parent), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "PARENT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "PARENT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1460,42 +1426,42 @@ TEST_F(UnitTest, PT_Bindings_RunnerSupportsReusingBoundCompositeAcrossParentDime
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord extra = makeConnectorRecord("EXTRA", owner_hex);
+    ConnectorRecord extra = makeConnectorRecord("EXTRA", author_hex);
     addDimension(extra, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(extra), storage_path).has_value());
 
-    ConnectorRecord base2 = makeConnectorRecord("BASE2", owner_hex);
+    ConnectorRecord base2 = makeConnectorRecord("BASE2", author_hex);
     addDimension(base2, "");
     addDimension(base2, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base2), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimension(child, "BASE2", {{"0", "TIME"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("ROOT", author_hex);
     addDimension(root, "CHILD", {{"0", "ALT"}});
     addDimension(root, "CHILD", {{"0", "EXTRA"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "ROOT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "ROOT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1526,23 +1492,23 @@ TEST_F(UnitTest, PT_Bindings_RunnerRejectsUnsortedAndDuplicateDynamicRunningInst
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
     const auto unsorted_result = runGenerationExpectRevert(
         io_context,
         evm_instance,
-        owner,
+        author,
         "TIME",
         4,
         {{2u, 0u, 0u}, {1u, 0u, 0u}});
@@ -1552,7 +1518,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerRejectsUnsortedAndDuplicateDynamicRunningInst
     const auto duplicate_result = runGenerationExpectRevert(
         io_context,
         evm_instance,
-        owner,
+        author,
         "TIME",
         4,
         {{1u, 0u, 0u}, {1u, 2u, 0u}});
@@ -1574,39 +1540,39 @@ TEST_F(UnitTest, PT_Bindings_RunnerUsesBoundCompositeRootStaticRiForScalarSlotRe
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     const auto increment_deploy = deployTransformationRecord(
         io_context,
         evm_instance,
         registry,
-        makeTransformationRecord(kIncrementTransformationName, "return x + 1;", owner_hex),
+        makeTransformationRecord(kIncrementTransformationName, "return x + 1;", author_hex),
         storage_path);
     ASSERT_TRUE(increment_deploy.has_value()) << increment_deploy.error();
 
-    ConnectorRecord bound_target = makeConnectorRecord("BOUND_TARGET", owner_hex);
+    ConnectorRecord bound_target = makeConnectorRecord("BOUND_TARGET", author_hex);
     addDimensionWithTransformation(bound_target, "", kIncrementTransformationName);
     (*bound_target.mutable_connector()->mutable_static_ri())[0].set_start_point(5);
     (*bound_target.mutable_connector()->mutable_static_ri())[0].set_transformation_shift(0);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(bound_target), storage_path).has_value());
 
-    ConnectorRecord base_slot = makeConnectorRecord("BASE_SLOT", owner_hex);
+    ConnectorRecord base_slot = makeConnectorRecord("BASE_SLOT", author_hex);
     addDimensionWithTransformation(base_slot, "", kIncrementTransformationName);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(base_slot), storage_path).has_value());
 
-    ConnectorRecord host_bind = makeConnectorRecord("HOST_BIND", owner_hex);
+    ConnectorRecord host_bind = makeConnectorRecord("HOST_BIND", author_hex);
     addDimensionWithTransformation(host_bind, "BASE_SLOT", kIncrementTransformationName, {{"0", "BOUND_TARGET"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(host_bind), storage_path).has_value());
 
-    ConnectorRecord root_bind = makeConnectorRecord("ROOT_BIND", owner_hex);
+    ConnectorRecord root_bind = makeConnectorRecord("ROOT_BIND", author_hex);
     addDimensionWithTransformation(root_bind, "HOST_BIND", kIncrementTransformationName);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root_bind), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "ROOT_BIND", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "ROOT_BIND", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1634,39 +1600,39 @@ TEST_F(UnitTest, PT_Bindings_RunnerAppliesHostStaticRiToBindingExpandedDescendan
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     const auto increment_deploy = deployTransformationRecord(
         io_context,
         evm_instance,
         registry,
-        makeTransformationRecord(kIncrementTransformationName, "return x + 1;", owner_hex),
+        makeTransformationRecord(kIncrementTransformationName, "return x + 1;", author_hex),
         storage_path);
     ASSERT_TRUE(increment_deploy.has_value()) << increment_deploy.error();
 
-    ConnectorRecord target = makeConnectorRecord("TARGET", owner_hex);
+    ConnectorRecord target = makeConnectorRecord("TARGET", author_hex);
     addDimensionWithTransformation(target, "", kIncrementTransformationName);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(target), storage_path).has_value());
 
-    ConnectorRecord leaf = makeConnectorRecord("LEAF", owner_hex);
+    ConnectorRecord leaf = makeConnectorRecord("LEAF", author_hex);
     addDimensionWithTransformation(leaf, "", kIncrementTransformationName);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(leaf), storage_path).has_value());
 
-    ConnectorRecord child = makeConnectorRecord("CHILD", owner_hex);
+    ConnectorRecord child = makeConnectorRecord("CHILD", author_hex);
     addDimensionWithTransformation(child, "LEAF", kIncrementTransformationName, {{"0", "TARGET"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(child), storage_path).has_value());
 
-    ConnectorRecord host = makeConnectorRecord("HOST", owner_hex);
+    ConnectorRecord host = makeConnectorRecord("HOST", author_hex);
     addDimensionWithTransformation(host, "CHILD", kIncrementTransformationName);
     (*host.mutable_connector()->mutable_static_ri())[4].set_start_point(7);
     (*host.mutable_connector()->mutable_static_ri())[4].set_transformation_shift(0);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(host), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "HOST", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "HOST", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1693,17 +1659,17 @@ TEST_F(UnitTest, PT_Bindings_RunnerSupportsNestedBindingDescendantStaticRiOverri
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     const auto add1_deploy = deployTransformationRecord(
         io_context,
         evm_instance,
         registry,
-        makeTransformationRecord("Add1Tx", "return x + 1;", owner_hex),
+        makeTransformationRecord("Add1Tx", "return x + 1;", author_hex),
         storage_path);
     ASSERT_TRUE(add1_deploy.has_value()) << add1_deploy.error();
 
@@ -1711,7 +1677,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerSupportsNestedBindingDescendantStaticRiOverri
         io_context,
         evm_instance,
         registry,
-        makeTransformationRecord("Add2Tx", "return x + 2;", owner_hex),
+        makeTransformationRecord("Add2Tx", "return x + 2;", author_hex),
         storage_path);
     ASSERT_TRUE(add2_deploy.has_value()) << add2_deploy.error();
 
@@ -1719,7 +1685,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerSupportsNestedBindingDescendantStaticRiOverri
         io_context,
         evm_instance,
         registry,
-        makeTransformationRecord("Add3Tx", "return x + 3;", owner_hex),
+        makeTransformationRecord("Add3Tx", "return x + 3;", author_hex),
         storage_path);
     ASSERT_TRUE(add3_deploy.has_value()) << add3_deploy.error();
 
@@ -1727,26 +1693,26 @@ TEST_F(UnitTest, PT_Bindings_RunnerSupportsNestedBindingDescendantStaticRiOverri
         io_context,
         evm_instance,
         registry,
-        makeTransformationRecord("Add10Tx", "return x + 10;", owner_hex),
+        makeTransformationRecord("Add10Tx", "return x + 10;", author_hex),
         storage_path);
     ASSERT_TRUE(add10_deploy.has_value()) << add10_deploy.error();
 
-    ConnectorRecord pitch = makeConnectorRecord("PITCH", owner_hex);
+    ConnectorRecord pitch = makeConnectorRecord("PITCH", author_hex);
     addDimensionWithTransformation(pitch, "", "Add1Tx");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(pitch), storage_path).has_value());
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimensionWithTransformation(time, "", "Add1Tx");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord t0 = makeConnectorRecord("T0", owner_hex);
+    ConnectorRecord t0 = makeConnectorRecord("T0", author_hex);
     addDimensionWithTransformation(t0, "PITCH", "Add2Tx");
     addDimensionWithTransformation(t0, "TIME", "Add10Tx");
     (*t0.mutable_connector()->mutable_static_ri())[1].set_start_point(10);
     (*t0.mutable_connector()->mutable_static_ri())[1].set_transformation_shift(0);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(t0), storage_path).has_value());
 
-    ConnectorRecord t1 = makeConnectorRecord("T1", owner_hex);
+    ConnectorRecord t1 = makeConnectorRecord("T1", author_hex);
     addDimensionWithTransformation(t1, "PITCH", "Add3Tx");
     addDimensionWithTransformation(t1, "T0", "Add2Tx", {{"0", "TIME"}});
     // DFS position 6 in T1 points to /T1:1/T0:0/PITCH:0/TIME:0
@@ -1754,7 +1720,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerSupportsNestedBindingDescendantStaticRiOverri
     (*t1.mutable_connector()->mutable_static_ri())[6].set_transformation_shift(0);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(t1), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "T1", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "T1", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1796,41 +1762,41 @@ TEST_F(UnitTest, PT_Bindings_RunnerAllowsBindingToSealedCompositeTarget)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, owner_hex, storage_path);
+    const auto tx_deploy = deployIdentityTransformation(io_context, evm_instance, registry, author_hex, storage_path);
     ASSERT_TRUE(tx_deploy.has_value()) << tx_deploy.error();
 
-    ConnectorRecord time = makeConnectorRecord("TIME", owner_hex);
+    ConnectorRecord time = makeConnectorRecord("TIME", author_hex);
     addDimension(time, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time), storage_path).has_value());
 
-    ConnectorRecord alt = makeConnectorRecord("ALT", owner_hex);
+    ConnectorRecord alt = makeConnectorRecord("ALT", author_hex);
     addDimension(alt, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(alt), storage_path).has_value());
 
-    ConnectorRecord dual = makeConnectorRecord("DUAL", owner_hex);
+    ConnectorRecord dual = makeConnectorRecord("DUAL", author_hex);
     addDimension(dual, "");
     addDimension(dual, "");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(dual), storage_path).has_value());
 
-    ConnectorRecord sealed = makeConnectorRecord("SEALED", owner_hex);
+    ConnectorRecord sealed = makeConnectorRecord("SEALED", author_hex);
     addDimension(sealed, "DUAL", {{"0", "TIME"}, {"1", "ALT"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(sealed), storage_path).has_value());
 
-    ConnectorRecord host = makeConnectorRecord("HOST", owner_hex);
+    ConnectorRecord host = makeConnectorRecord("HOST", author_hex);
     addDimension(host, "DUAL");
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(host), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("ROOT", author_hex);
     addDimension(root, "HOST", {{"1", "SEALED"}});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "ROOT", 4);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "ROOT", 4);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1859,11 +1825,11 @@ TEST_F(UnitTest, PT_Bindings_RunnerSamplesParentFromConnectorAWithThreeDimsAcros
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     constexpr const char * kAdd3000TransformationName = "Add3000Tx";
     constexpr std::int32_t kSampleGap = 3000;
@@ -1875,21 +1841,21 @@ TEST_F(UnitTest, PT_Bindings_RunnerSamplesParentFromConnectorAWithThreeDimsAcros
         io_context,
         evm_instance,
         registry,
-        makeTransformationRecord(kAdd3000TransformationName, "return x + 3000;", owner_hex),
+        makeTransformationRecord(kAdd3000TransformationName, "return x + 3000;", author_hex),
         storage_path);
     ASSERT_TRUE(add3000_deploy.has_value()) << add3000_deploy.error();
 
-    ConnectorRecord connector_a = makeConnectorRecord("CONNECTOR_A", owner_hex);
+    ConnectorRecord connector_a = makeConnectorRecord("CONNECTOR_A", author_hex);
     addDimensionWithTransformation(connector_a, "", kAdd3000TransformationName);
     addDimensionWithTransformation(connector_a, "", kAdd3000TransformationName);
     addDimensionWithTransformation(connector_a, "", kAdd3000TransformationName);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(connector_a), storage_path).has_value());
 
-    ConnectorRecord parent_a = makeConnectorRecord("PARENT_A", owner_hex);
+    ConnectorRecord parent_a = makeConnectorRecord("PARENT_A", author_hex);
     addDimensionWithTransformation(parent_a, "CONNECTOR_A", kAdd3000TransformationName);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(parent_a), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "PARENT_A", kSampleCount);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "PARENT_A", kSampleCount);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1927,11 +1893,11 @@ TEST_F(UnitTest, PT_Bindings_RunnerSamplesConnectorAStandaloneAcrossLargeGap)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     constexpr const char * kAdd3000TransformationName = "Add3000Tx";
     constexpr std::int32_t kSampleGap = 3000;
@@ -1941,17 +1907,17 @@ TEST_F(UnitTest, PT_Bindings_RunnerSamplesConnectorAStandaloneAcrossLargeGap)
         io_context,
         evm_instance,
         registry,
-        makeTransformationRecord(kAdd3000TransformationName, "return x + 3000;", owner_hex),
+        makeTransformationRecord(kAdd3000TransformationName, "return x + 3000;", author_hex),
         storage_path);
     ASSERT_TRUE(add3000_deploy.has_value()) << add3000_deploy.error();
 
-    ConnectorRecord connector_a = makeConnectorRecord("CONNECTOR_A_STANDALONE", owner_hex);
+    ConnectorRecord connector_a = makeConnectorRecord("CONNECTOR_A_STANDALONE", author_hex);
     addDimensionWithTransformation(connector_a, "", kAdd3000TransformationName);
     addDimensionWithTransformation(connector_a, "", kAdd3000TransformationName);
     addDimensionWithTransformation(connector_a, "", kAdd3000TransformationName);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(connector_a), storage_path).has_value());
 
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "CONNECTOR_A_STANDALONE", kSampleCount);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "CONNECTOR_A_STANDALONE", kSampleCount);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -1989,11 +1955,11 @@ TEST_F(UnitTest, PT_Bindings_RunnerCyclesMultipleTransformationsPerDimension)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     constexpr const char * kAddTwoTransformationName = "AddTwoTx";
     constexpr const char * kMulThreeTransformationName = "MulThreeTx";
@@ -2001,18 +1967,18 @@ TEST_F(UnitTest, PT_Bindings_RunnerCyclesMultipleTransformationsPerDimension)
 
     ASSERT_TRUE(deployTransformationRecord(
         io_context, evm_instance, registry,
-        makeTransformationRecord(kAddTwoTransformationName, "return x + 2;", owner_hex),
+        makeTransformationRecord(kAddTwoTransformationName, "return x + 2;", author_hex),
         storage_path).has_value());
     ASSERT_TRUE(deployTransformationRecord(
         io_context, evm_instance, registry,
-        makeTransformationRecord(kMulThreeTransformationName, "return x * 3;", owner_hex),
+        makeTransformationRecord(kMulThreeTransformationName, "return x * 3;", author_hex),
         storage_path).has_value());
     ASSERT_TRUE(deployTransformationRecord(
         io_context, evm_instance, registry,
-        makeTransformationRecord(kSubOneTransformationName, "return x - 1;", owner_hex),
+        makeTransformationRecord(kSubOneTransformationName, "return x - 1;", author_hex),
         storage_path).has_value());
 
-    ConnectorRecord cycle = makeConnectorRecord("CYCLE", owner_hex);
+    ConnectorRecord cycle = makeConnectorRecord("CYCLE", author_hex);
     {
         auto * dim = cycle.mutable_connector()->add_dimensions();
         dim->set_composite("");
@@ -2023,7 +1989,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerCyclesMultipleTransformationsPerDimension)
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(cycle), storage_path).has_value());
 
     constexpr std::uint32_t kSampleCount = 8;
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "CYCLE", kSampleCount);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "CYCLE", kSampleCount);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -2062,11 +2028,11 @@ TEST_F(UnitTest, PT_Bindings_RunnerSamplesChildWithUnsortedIndexesExceedingEarli
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     constexpr const char * kAddFiveTransformationName = "AddFiveTx";
     constexpr const char * kSubTwoTransformationName = "SubTwoTx";
@@ -2081,23 +2047,23 @@ TEST_F(UnitTest, PT_Bindings_RunnerSamplesChildWithUnsortedIndexesExceedingEarli
     {
         const auto deploy_result = deployTransformationRecord(
             io_context, evm_instance, registry,
-            makeTransformationRecord(name, body, owner_hex),
+            makeTransformationRecord(name, body, author_hex),
             storage_path);
         ASSERT_TRUE(deploy_result.has_value()) << name << ": " << deploy_result.error();
     }
 
-    ConnectorRecord leaf = makeConnectorRecord("UNSORTED_LEAF", owner_hex);
+    ConnectorRecord leaf = makeConnectorRecord("UNSORTED_LEAF", author_hex);
     addDimensionWithTransformation(leaf, "", kAddTwoTransformationName);
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(leaf), storage_path).has_value());
 
     // Parent space cycles [+5, -2, +6]: [0, 5, 3, 9]. These become indexes
     // into UNSORTED_LEAF: unsorted after 5 -> 3, then 9 exceeds the earlier peak.
-    ConnectorRecord parent = makeConnectorRecord("UNSORTED_PARENT", owner_hex);
+    ConnectorRecord parent = makeConnectorRecord("UNSORTED_PARENT", author_hex);
     addCycleDimension(parent, "UNSORTED_LEAF", {kAddFiveTransformationName, kSubTwoTransformationName, kAddSixTransformationName});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(parent), storage_path).has_value());
 
     constexpr std::uint32_t kSampleCount = 4;
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "UNSORTED_PARENT", kSampleCount);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "UNSORTED_PARENT", kSampleCount);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
 
     const auto & particles = particles_result.value();
@@ -2153,7 +2119,7 @@ namespace
         asio::io_context & io_context,
         evm::EVM & evm_instance,
         registry::Registry & registry,
-        const std::string & owner_hex,
+        const std::string & author_hex,
         const std::filesystem::path & storage_path,
         std::initializer_list<std::pair<std::string, std::string>> name_to_body)
     {
@@ -2161,7 +2127,7 @@ namespace
         {
             auto deploy_result = deployTransformationRecord(
                 io_context, evm_instance, registry,
-                makeTransformationRecord(name, body, owner_hex),
+                makeTransformationRecord(name, body, author_hex),
                 storage_path);
             ASSERT_TRUE(deploy_result.has_value())
                 << "deploy " << name << " failed: " << deploy_result.error();
@@ -2183,13 +2149,13 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3ChainWithMultiTransformationC
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    deployCycleTransformations(io_context, evm_instance, registry, owner_hex, storage_path, {
+    deployCycleTransformations(io_context, evm_instance, registry, author_hex, storage_path, {
         {"AddOneTx",   "return x + 1;"},
         {"AddTwoTx",   "return x + 2;"},
         {"AddThreeTx", "return x + 3;"},
@@ -2201,15 +2167,15 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3ChainWithMultiTransformationC
     // Each dim cycles through a list of transformations. Cycles are
     // additive so 12-particle propagation through the tree stays under
     // uint32 (Solidity 0.8+ reverts on overflow).
-    ConnectorRecord leaf = makeConnectorRecord("CHAIN_LEAF", owner_hex);
+    ConnectorRecord leaf = makeConnectorRecord("CHAIN_LEAF", author_hex);
     addCycleDimension(leaf, "", {"AddOneTx", "AddTwoTx", "AddFourTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(leaf), storage_path).has_value());
 
-    ConnectorRecord mid = makeConnectorRecord("CHAIN_MID", owner_hex);
+    ConnectorRecord mid = makeConnectorRecord("CHAIN_MID", author_hex);
     addCycleDimension(mid, "CHAIN_LEAF", {"AddThreeTx", "AddFiveTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(mid), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("CHAIN_ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("CHAIN_ROOT", author_hex);
     addCycleDimension(root, "CHAIN_MID", {"AddOneTx", "AddTwoTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
 
@@ -2229,7 +2195,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3ChainWithMultiTransformationC
     };
 
     constexpr std::uint32_t kSampleCount = 12;
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "CHAIN_ROOT", kSampleCount);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "CHAIN_ROOT", kSampleCount);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
     expectParticles(particles_result.value(), expected);
 }
@@ -2248,13 +2214,13 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3TreeWithMultipleDimensionsAtM
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    deployCycleTransformations(io_context, evm_instance, registry, owner_hex, storage_path, {
+    deployCycleTransformations(io_context, evm_instance, registry, author_hex, storage_path, {
         {"AddOneTx",   "return x + 1;"},
         {"AddTwoTx",   "return x + 2;"},
         {"AddThreeTx", "return x + 3;"},
@@ -2267,20 +2233,20 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3TreeWithMultipleDimensionsAtM
     //              dim 0 → WIDEMID_LEAF_A   (scalar leaf, cycle {+1, +2})
     //              dim 1 → WIDEMID_LEAF_B   (scalar leaf, cycle {+5, +1})
     // Cycles are additive so 12-particle propagation stays under uint32.
-    ConnectorRecord leaf_a = makeConnectorRecord("WIDEMID_LEAF_A", owner_hex);
+    ConnectorRecord leaf_a = makeConnectorRecord("WIDEMID_LEAF_A", author_hex);
     addCycleDimension(leaf_a, "", {"AddOneTx", "AddTwoTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(leaf_a), storage_path).has_value());
 
-    ConnectorRecord leaf_b = makeConnectorRecord("WIDEMID_LEAF_B", owner_hex);
+    ConnectorRecord leaf_b = makeConnectorRecord("WIDEMID_LEAF_B", author_hex);
     addCycleDimension(leaf_b, "", {"AddFiveTx", "AddOneTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(leaf_b), storage_path).has_value());
 
-    ConnectorRecord mid = makeConnectorRecord("WIDEMID_MID", owner_hex);
+    ConnectorRecord mid = makeConnectorRecord("WIDEMID_MID", author_hex);
     addCycleDimension(mid, "WIDEMID_LEAF_A", {"AddTwoTx", "AddFourTx"});
     addCycleDimension(mid, "WIDEMID_LEAF_B", {"AddThreeTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(mid), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("WIDEMID_ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("WIDEMID_ROOT", author_hex);
     addCycleDimension(root, "WIDEMID_MID", {"AddOneTx", "AddFiveTx", "AddThreeTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
 
@@ -2310,7 +2276,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3TreeWithMultipleDimensionsAtM
     };
 
     constexpr std::uint32_t kSampleCount = 12;
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "WIDEMID_ROOT", kSampleCount);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "WIDEMID_ROOT", kSampleCount);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
     expectParticles(particles_result.value(), expected);
 }
@@ -2329,13 +2295,13 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3TreeBranchingAtRoot)
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    deployCycleTransformations(io_context, evm_instance, registry, owner_hex, storage_path, {
+    deployCycleTransformations(io_context, evm_instance, registry, author_hex, storage_path, {
         {"AddOneTx",   "return x + 1;"},
         {"AddTwoTx",   "return x + 2;"},
         {"AddThreeTx", "return x + 3;"},
@@ -2353,28 +2319,28 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3TreeBranchingAtRoot)
     // semantics), but BRANCH_ROOT.dim1 and BRANCH_MID_B.dim0 are additive
     // so the maximum index reaching LEAF_B stays small enough for the
     // runAt loop to fit under DEFAULT_GAS_LIMIT.
-    ConnectorRecord leaf_a = makeConnectorRecord("BRANCH_LEAF_A", owner_hex);
+    ConnectorRecord leaf_a = makeConnectorRecord("BRANCH_LEAF_A", author_hex);
     addCycleDimension(leaf_a, "", {"AddFiveTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(leaf_a), storage_path).has_value());
 
-    ConnectorRecord leaf_b = makeConnectorRecord("BRANCH_LEAF_B", owner_hex);
+    ConnectorRecord leaf_b = makeConnectorRecord("BRANCH_LEAF_B", author_hex);
     addCycleDimension(leaf_b, "", {"MulTwoTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(leaf_b), storage_path).has_value());
 
-    ConnectorRecord leaf_c = makeConnectorRecord("BRANCH_LEAF_C", owner_hex);
+    ConnectorRecord leaf_c = makeConnectorRecord("BRANCH_LEAF_C", author_hex);
     addCycleDimension(leaf_c, "", {"AddOneTx", "AddThreeTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(leaf_c), storage_path).has_value());
 
-    ConnectorRecord mid_a = makeConnectorRecord("BRANCH_MID_A", owner_hex);
+    ConnectorRecord mid_a = makeConnectorRecord("BRANCH_MID_A", author_hex);
     addCycleDimension(mid_a, "BRANCH_LEAF_A", {"AddTwoTx", "MulTwoTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(mid_a), storage_path).has_value());
 
-    ConnectorRecord mid_b = makeConnectorRecord("BRANCH_MID_B", owner_hex);
+    ConnectorRecord mid_b = makeConnectorRecord("BRANCH_MID_B", author_hex);
     addCycleDimension(mid_b, "BRANCH_LEAF_B", {"AddOneTx", "AddTwoTx", "AddOneTx"});
     addCycleDimension(mid_b, "BRANCH_LEAF_C", {"AddThreeTx", "AddOneTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(mid_b), storage_path).has_value());
 
-    ConnectorRecord root = makeConnectorRecord("BRANCH_ROOT", owner_hex);
+    ConnectorRecord root = makeConnectorRecord("BRANCH_ROOT", author_hex);
     addCycleDimension(root, "BRANCH_MID_A", {"AddOneTx", "AddTwoTx"});
     addCycleDimension(root, "BRANCH_MID_B", {"AddOneTx", "AddThreeTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(root), storage_path).has_value());
@@ -2411,7 +2377,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesHeight3TreeBranchingAtRoot)
     };
 
     constexpr std::uint32_t kSampleCount = 12;
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "BRANCH_ROOT", kSampleCount);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "BRANCH_ROOT", kSampleCount);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
     expectParticles(particles_result.value(), expected);
 }
@@ -2430,13 +2396,13 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesC1Tree_PitchAndC0WithSharedPitchAndT
     io_context.run();
 
     registry::Registry registry(io_context);
-    const chain::Address owner = makeAddressFromSuffix("binding_runtime_owner");
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromSuffix("binding_runtime_author");
+    const std::string author_hex = evmc::hex(author);
 
-    runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
-    deployCycleTransformations(io_context, evm_instance, registry, owner_hex, storage_path, {
+    deployCycleTransformations(io_context, evm_instance, registry, author_hex, storage_path, {
         {"AddOneTx",   "return x + 1;"},
         {"AddTwoTx",   "return x + 2;"},
         {"AddThreeTx", "return x + 3;"},
@@ -2456,20 +2422,20 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesC1Tree_PitchAndC0WithSharedPitchAndT
     //                                                └─ dim 1 (composite = time,  cycle: {+1})       → time (scalar, cycle {+10})
     //
     // pitch is shared between c1.dim0 and c0.dim0 (same named connector).
-    ConnectorRecord pitch_connector = makeConnectorRecord("pitch", owner_hex);
+    ConnectorRecord pitch_connector = makeConnectorRecord("pitch", author_hex);
     addCycleDimension(pitch_connector, "", {"AddOneTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(pitch_connector), storage_path).has_value());
 
-    ConnectorRecord time_connector = makeConnectorRecord("time", owner_hex);
+    ConnectorRecord time_connector = makeConnectorRecord("time", author_hex);
     addCycleDimension(time_connector, "", {"AddTenTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(time_connector), storage_path).has_value());
 
-    ConnectorRecord c0 = makeConnectorRecord("c0", owner_hex);
+    ConnectorRecord c0 = makeConnectorRecord("c0", author_hex);
     addCycleDimension(c0, "pitch", {"AddOneTx", "AddTwoTx"});
     addCycleDimension(c0, "time",  {"AddOneTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(c0), storage_path).has_value());
 
-    ConnectorRecord c1 = makeConnectorRecord("c1", owner_hex);
+    ConnectorRecord c1 = makeConnectorRecord("c1", author_hex);
     addCycleDimension(c1, "pitch", {"AddTwoTx"});
     addCycleDimension(c1, "c0",    {"AddOneTx", "AddThreeTx"});
     ASSERT_TRUE(deployConnectorRecord(io_context, evm_instance, registry, std::move(c1), storage_path).has_value());
@@ -2501,7 +2467,7 @@ TEST_F(UnitTest, PT_Bindings_RunnerTraversesC1Tree_PitchAndC0WithSharedPitchAndT
     };
 
     constexpr std::uint32_t kSampleCount = 12;
-    const auto particles_result = runGeneration(io_context, evm_instance, owner, "c1", kSampleCount);
+    const auto particles_result = runGeneration(io_context, evm_instance, author, "c1", kSampleCount);
     ASSERT_TRUE(particles_result.has_value()) << particles_result.error();
     expectParticles(particles_result.value(), expected);
 }

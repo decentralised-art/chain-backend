@@ -63,9 +63,12 @@ namespace dcn::rpc
             "already imported"};
 
         // The provider could not answer right now; the same request can succeed later.
-        constexpr std::array<std::string_view, 8> TRANSIENT_MESSAGES{
+        // A load-balanced provider's node that has not reached the block yet reports it
+        // missing; another node, or the same one a moment later, has it.
+        constexpr std::array<std::string_view, 9> TRANSIENT_MESSAGES{
             "header not found",
             "unknown block",
+            "block not found",
             "internal error",
             "temporarily",
             "try again",

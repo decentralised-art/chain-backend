@@ -132,7 +132,7 @@ namespace dcn
             co_return response;
         }
 
-        (*json_res)["owner"] = (*connector_record_res)->owner();
+        (*json_res)["author"] = (*connector_record_res)->author();
         const auto location = co_await registry.getEntityLocation(
             registry::EntityKind::CONNECTOR, connector_name_result.value());
         // A local simulation entity has no chain address; the response keeps the 0x0 sentinel.
@@ -140,25 +140,6 @@ namespace dcn
             ? chain::addressToHex(location->address)
             : "0x0";
         (*json_res)["format_hash"] = evmc::hex(*format_hash);
-
-        // A connector imported from a registry of another protocol calls the dependencies it
-        // pinned in its constructor, whatever their names resolve to today.
-        if(location && location->address != chain::Address{})
-        {
-            const auto pins = co_await registry.getDependencyPins(location->source.source_id, location->address);
-            if(pins && !pins->empty())
-            {
-                json pinned = json::array();
-                for(const pt::DependencyPin & pin : *pins)
-                {
-                    pinned.push_back(json{
-                        {"kind", std::string(pt::entityKindName(pin.kind))},
-                        {"name", pin.name},
-                        {"address", chain::addressToHex(pin.address)}});
-                }
-                (*json_res)["pinned_dependencies"] = std::move(pinned);
-            }
-        }
 
         response.setCode(http::Code::OK)
             .setBodyWithContentLength(json_res->dump());
@@ -175,6 +156,18 @@ namespace dcn
                 .setHeader(http::Header::AccessControlAllowOrigin, "*")
                 .setHeader(http::Header::ContentType, "application/json")
                 .setHeader(http::Header::Connection, "close");
+
+        // A created entity reaches the registry only through the in-process EVM's event source,
+        // so without it the entity would never become readable.
+        if(!config.chain_ingestion.use_local_evm_source)
+        {
+            response.setCode(http::Code::Forbidden)
+                .setBodyWithContentLength(json {
+                    {"message", "Entity creation is disabled on this server"}
+                }.dump());
+
+            co_return response;
+        }
 
         if(!args.empty())
         {
@@ -222,7 +215,7 @@ namespace dcn
         }
 
         ConnectorRecord connector_record;
-        connector_record.set_owner(chain::addressToHex(address));
+        connector_record.set_author(chain::addressToHex(address));
         *connector_record.mutable_connector() = std::move(connector);
 
         const auto deploy_res = co_await loader::deployConnector(
@@ -249,7 +242,7 @@ namespace dcn
 
         json json_output;
         json_output["name"] = connector_record.connector().name();
-        json_output["owner"] = connector_record.owner();
+        json_output["author"] = connector_record.author();
         json_output["address"] = "0x0";
         json_output["format_hash"] = evmc::hex(*format_hash_opt);
 

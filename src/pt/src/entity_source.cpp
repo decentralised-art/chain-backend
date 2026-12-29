@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <evmc/hex.hpp>
 #include <nlohmann/json.hpp>
 
 namespace dcn::pt
@@ -103,6 +104,26 @@ namespace dcn::pt
             if(error == std::errc::result_out_of_range) return std::numeric_limits<std::uint64_t>::max();
             return error == std::errc{} ? std::optional(parsed) : std::nullopt;
         }
+    }
+
+    std::string entityIdentityFunction(const EntityKind kind, const std::string_view name)
+    {
+        // The head is kind, version, the name's offset and the content hash; the name's length and
+        // its zero-padded words follow.
+        std::string stores;
+        const std::size_t words = (name.size() + 31) / 32;
+        for(std::size_t i = 0; i < words; ++i)
+        {
+            const std::string_view chunk = name.substr(32 * i, 32);
+            std::string word = evmc::hex({reinterpret_cast<const std::uint8_t *>(chunk.data()), chunk.size()});
+            word.resize(64, '0');
+            stores += std::format(" mstore(add(p, {:#x}), 0x{})", 0xa0 + 32 * i, word);
+        }
+        return std::format(
+            "function identity() external view returns (uint8, uint64, string memory, bytes32){{bytes32 h = _contentHash; "
+            "assembly (\"memory-safe\"){{let p := mload(0x40) mstore(p, {}) mstore(add(p, 0x20), PT_ENTITY_VERSION) "
+            "mstore(add(p, 0x40), 0x80) mstore(add(p, 0x60), h) mstore(add(p, 0x80), {}){} return(p, {:#x})}}}}\n",
+            static_cast<unsigned>(kind), name.size(), stores, 0xa0 + 32 * words);
     }
 
     std::optional<std::string> checkEntityInput(const std::uint32_t args_count, const std::string_view body)
@@ -210,19 +231,25 @@ namespace dcn::pt
         {
             return outside(_start(contract));
         }
-        for(std::size_t i = 0; i < std::max<std::size_t>(members->size(), 2); ++i)
+        // The constructor, the generated identity and argument count, then the designated function,
+        // each with the state mutability the template gives it.
+        const std::array<std::pair<std::string_view, std::string_view>, 4> template_members{{
+            {"", ""}, {"identity", "view"}, {"getArgsCount", "pure"}, {function, "view"}}};
+        for(std::size_t i = 0; i < std::max(members->size(), template_members.size()); ++i)
         {
             if(i >= members->size()) return outside(std::nullopt);
             const json & member = (*members)[i];
             const bool expected = i == 0
                 ? _isFunction(member, "constructor")
-                : i == 1 && _isFunction(member, "function") && _text(member, "name") == function
-                    && _text(member, "stateMutability") == "view";
+                : i < template_members.size() && _isFunction(member, "function")
+                    && _text(member, "name") == template_members[i].first
+                    && _text(member, "stateMutability") == template_members[i].second;
             if(!expected) return outside(_start(member));
         }
+        const json & designated_function = (*members)[template_members.size() - 1];
 
         // An escape that solc still accepts ends the body block at the user's brace.
-        const json * block = _child((*members)[1], "body");
+        const json * block = _child(designated_function, "body");
         const auto block_span = block ? _span(*block) : std::nullopt;
         if(!block_span || block_span->first != generated.block_begin
            || block_span->second != generated.block_end - generated.block_begin)
@@ -234,7 +261,7 @@ namespace dcn::pt
 
         // The template names the argument array parameter `args`.
         std::optional<std::int64_t> args_id;
-        const json * parameters = _child((*members)[1], "parameters");
+        const json * parameters = _child(designated_function, "parameters");
         const json * parameter_list = parameters ? _child(*parameters, "parameters") : nullptr;
         if(parameter_list && parameter_list->is_array())
         {

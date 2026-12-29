@@ -52,12 +52,6 @@ namespace dcn::registry
             const std::string & root_connector_name,
             ConnectorGraphContext & context);
 
-        // Append local scalar entry for connector scalar dimension.
-        static void appendLocalScalarEntry(
-            const std::string & connector_name,
-            std::uint32_t dim_id,
-            dcn::chain::ResolvedScalarEntries & connector_scalar_entries);
-
         static const Connector * resolveConnector(const std::string & connector_name, ConnectorGraphContext & graph_context)
         {
             if(connector_name == graph_context.pending_connector.name())
@@ -356,24 +350,6 @@ namespace dcn::registry
             return root_it->second;
         }
 
-        static void appendLocalScalarEntry(
-            const std::string & connector_name,
-            std::uint32_t dim_id,
-            dcn::chain::ResolvedScalarEntries & connector_scalar_entries)
-        {
-            const evmc::bytes32 dim_path_hash = dcn::chain::dimPathHash(dim_id);
-            const evmc::bytes32 scalar_hash = dcn::chain::keccakString(connector_name);
-            connector_scalar_entries.hash_entries.push_back(dcn::chain::ScalarHashEntry{
-                .scalar_hash = scalar_hash,
-                .path_hash = dim_path_hash
-            });
-            connector_scalar_entries.display_entries.push_back(ScalarLabel{
-                .scalar = connector_name,
-                .path_hash = dim_path_hash,
-                .tail_id = dim_id
-            });
-        }
-
         static std::optional<std::shared_ptr<const dcn::chain::ResolvedScalarEntries>> computeScalarEntriesIterative(
             const std::string & root_connector_name,
             ConnectorGraphContext & context)
@@ -408,145 +384,16 @@ namespace dcn::registry
                         return std::nullopt;
                     }
 
-                    auto connector_scalar_entries = std::make_shared<dcn::chain::ResolvedScalarEntries>();
-
-                    for(std::uint32_t dim_id = 0; dim_id < static_cast<std::uint32_t>(connector->dimensions_size()); ++dim_id)
+                    auto connector_scalar_entries = resolveConnectorScalars(*connector, scalar_entries_cache);
+                    if(!connector_scalar_entries)
                     {
-                        const Dimension & dimension = connector->dimensions(static_cast<int>(dim_id));
-                        const std::string & composite_name = dimension.composite();
-                        if(composite_name.empty())
-                        {
-                            if(dimension.bindings_size() != 0)
-                            {
-                                spdlog::error(
-                                    "Connector `{}` has bindings on scalar dimension {} while resolving scalar slots",
-                                    frame.connector_name,
-                                    dim_id);
-                                return std::nullopt;
-                            }
-
-                            appendLocalScalarEntry(frame.connector_name, dim_id, *connector_scalar_entries);
-                            continue;
-                        }
-
-                        const auto child_it = scalar_entries_cache.find(composite_name);
-                        if(child_it == scalar_entries_cache.end() || !child_it->second)
-                        {
-                            spdlog::error(
-                                "Cannot resolve scalar entries for child `{}` in connector `{}`",
-                                composite_name,
-                                frame.connector_name);
-                            return std::nullopt;
-                        }
-
-                        const dcn::chain::ResolvedScalarEntries & child_scalar_entries = *child_it->second;
-                        if(child_scalar_entries.hash_entries.size() != child_scalar_entries.display_entries.size())
-                        {
-                            spdlog::error(
-                                "Connector `{}` child `{}` has inconsistent scalar-entry cache",
-                                frame.connector_name,
-                                composite_name);
-                            return std::nullopt;
-                        }
-
-                        if(
-                            child_scalar_entries.display_entries.size() >
-                            static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()))
-                        {
-                            spdlog::error(
-                                "Connector `{}` child `{}` scalar labels exceed uint32 range",
-                                frame.connector_name,
-                                composite_name);
-                            return std::nullopt;
-                        }
-
-                        absl::flat_hash_map<std::uint32_t, std::string> binding_by_slot;
-                        for(const auto & [slot_str, binding_target] : dimension.bindings())
-                        {
-                            if(binding_target.empty())
-                            {
-                                spdlog::error(
-                                    "Connector `{}` has empty binding target at dim {} slot `{}` while resolving scalar slots",
-                                    frame.connector_name,
-                                    dim_id,
-                                    slot_str);
-                                return std::nullopt;
-                            }
-
-                            const auto slot_id_opt = parse::parseUint32Decimal(slot_str);
-                            if(!slot_id_opt)
-                            {
-                                spdlog::error(
-                                    "Connector `{}` has invalid binding slot id `{}` at dim {} while resolving scalar slots",
-                                    frame.connector_name,
-                                    slot_str,
-                                    dim_id);
-                                return std::nullopt;
-                            }
-
-                            const std::uint32_t slot_id = *slot_id_opt;
-                            if(slot_id >= child_scalar_entries.display_entries.size())
-                            {
-                                spdlog::error(
-                                    "Connector `{}` binding slot {} is out of range for child `{}` while resolving scalar labels",
-                                    frame.connector_name,
-                                    slot_id,
-                                    composite_name);
-                                return std::nullopt;
-                            }
-
-                            if(!binding_by_slot.try_emplace(slot_id, binding_target).second)
-                            {
-                                spdlog::error(
-                                    "Connector `{}` has duplicate binding slot id {} at dim {} while resolving scalar slots",
-                                    frame.connector_name,
-                                    slot_id,
-                                    dim_id);
-                                return std::nullopt;
-                            }
-                        }
-
-                        for(std::size_t slot_index = 0; slot_index < child_scalar_entries.display_entries.size(); ++slot_index)
-                        {
-                            const std::uint32_t slot_id = static_cast<std::uint32_t>(slot_index);
-                            const auto binding_it = binding_by_slot.find(slot_id);
-                            if(binding_it == binding_by_slot.end())
-                            {
-                                connector_scalar_entries->hash_entries.push_back(child_scalar_entries.hash_entries[slot_index]);
-                                connector_scalar_entries->display_entries.push_back(child_scalar_entries.display_entries[slot_index]);
-                                continue;
-                            }
-
-                            const auto resolved_binding_it = scalar_entries_cache.find(binding_it->second);
-                            if(resolved_binding_it == scalar_entries_cache.end() || !resolved_binding_it->second)
-                            {
-                                spdlog::error(
-                                    "Cannot resolve binding scalar entries for `{}` in connector `{}`",
-                                    binding_it->second,
-                                    frame.connector_name);
-                                return std::nullopt;
-                            }
-
-                            const dcn::chain::ResolvedScalarEntries & binding_scalar_entries = *resolved_binding_it->second;
-                            if(binding_scalar_entries.hash_entries.size() != binding_scalar_entries.display_entries.size())
-                            {
-                                spdlog::error(
-                                    "Connector `{}` binding `{}` has inconsistent scalar-entry cache",
-                                    frame.connector_name,
-                                    binding_it->second);
-                                return std::nullopt;
-                            }
-
-                            for(std::size_t i = 0; i < binding_scalar_entries.display_entries.size(); ++i)
-                            {
-                                connector_scalar_entries->hash_entries.push_back(binding_scalar_entries.hash_entries[i]);
-                                connector_scalar_entries->display_entries.push_back(binding_scalar_entries.display_entries[i]);
-                            }
-                        }
+                        spdlog::error("{}", connector_scalar_entries.error().message);
+                        return std::nullopt;
                     }
 
                     visit_state[frame.connector_name] = VisitState::DONE;
-                    scalar_entries_cache[frame.connector_name] = connector_scalar_entries;
+                    scalar_entries_cache[frame.connector_name] =
+                        std::make_shared<const chain::ResolvedScalarEntries>(std::move(*connector_scalar_entries));
                     continue;
                 }
 
@@ -848,7 +695,7 @@ namespace dcn::registry
         chain::Address address,
         ConnectorRecord record,
         std::optional<evmc::bytes32> expected_format_hash,
-        std::optional<absl::flat_hash_map<std::string, Connector>> pinned_connectors)
+        std::shared_ptr<const chain::ResolvedScalarEntries> verified_scalars)
     {
         const Connector & connector = record.connector();
         const std::string connector_name = connector.name();
@@ -866,30 +713,26 @@ namespace dcn::registry
             co_return false;
         }
 
-        if(!pinned_connectors && !validateConnectorTransformations(connector, *_store))
+        if(!verified_scalars)
+        {
+            if(!validateConnectorTransformations(connector, *_store) || !validateConnectorCondition(connector, *_store))
+                co_return false;
+            ConnectorGraphContext graph_context{
+                .pending_connector = connector,
+                .store = *_store,
+                .connector_cache = {},
+            };
+            const auto resolved = resolveConnectorScalarEntries(connector_name, graph_context);
+            if(!resolved) co_return false;
+            verified_scalars = *resolved;
+        }
+        if(verified_scalars->hash_entries.empty()
+           || verified_scalars->hash_entries.size() != verified_scalars->display_entries.size())
         {
             co_return false;
         }
 
-        if(!pinned_connectors && !validateConnectorCondition(connector, *_store))
-        {
-            co_return false;
-        }
-
-        ConnectorGraphContext graph_context{
-            .pending_connector = connector,
-            .store = *_store,
-            .staged_connectors = pinned_connectors ? &*pinned_connectors : nullptr,
-            .connector_cache = {},
-        };
-
-        const auto root_scalar_entries_opt = resolveConnectorScalarEntries(connector_name, graph_context);
-        if(!root_scalar_entries_opt)
-        {
-            co_return false;
-        }
-
-        const evmc::bytes32 format_hash = chain::computeFormatHash((*root_scalar_entries_opt)->hash_entries);
+        const evmc::bytes32 format_hash = chain::computeFormatHash(verified_scalars->hash_entries);
 
         if(expected_format_hash.has_value() && !chain::equalBytes32(*expected_format_hash, format_hash))
         {
@@ -902,12 +745,12 @@ namespace dcn::registry
         }
 
         const std::vector<ScalarLabel> canonical_scalar_labels =
-            chain::canonicalizeScalarLabels((*root_scalar_entries_opt)->display_entries);
+            chain::canonicalizeScalarLabels(verified_scalars->display_entries);
 
-        const auto owner_opt = evmc::from_hex<chain::Address>(record.owner());
-        if(!owner_opt)
+        const auto author_opt = evmc::from_hex<chain::Address>(record.author());
+        if(!author_opt)
         {
-            spdlog::error("Failed to parse owner address from hex string '{}'", record.owner());
+            spdlog::error("Failed to parse author address from hex string '{}'", record.author());
             co_return false;
         }
 
@@ -925,7 +768,9 @@ namespace dcn::registry
                 canonical_scalar_labels.size());
         }
 
-        const auto existing_record_handle_opt = _store->getConnectorRecordHandle(connector_name);
+        // A local version only conflicts with the local version of the name: a chain version
+        // is a separate version, selected over it.
+        const auto existing_record_handle_opt = _store->getConnectorRecordHandle(connector_name, true);
         if(existing_record_handle_opt.has_value() && *existing_record_handle_opt && source.source_id == "local")
         {
             if(!recordsEqual(*(*existing_record_handle_opt), record))
@@ -936,7 +781,7 @@ namespace dcn::registry
                 co_return false;
             }
 
-            const auto existing_format_hash = _store->getConnectorFormatHash(connector_name);
+            const auto existing_format_hash = _store->getConnectorFormatHash(connector_name, true);
             if(!existing_format_hash.has_value() || !chain::equalBytes32(*existing_format_hash, format_hash))
             {
                 spdlog::error(
@@ -945,14 +790,6 @@ namespace dcn::registry
                 co_return false;
             }
 
-            putHotCacheEntry(
-                _connector_record_cache,
-                connector_name,
-                existing_record_handle_opt);
-            putHotCacheEntry(
-                _format_hash_cache,
-                connector_name,
-                std::optional<evmc::bytes32>(format_hash));
             co_return true;
         }
 
@@ -1061,10 +898,10 @@ namespace dcn::registry
             std::vector<ScalarLabel> canonical_scalar_labels =
                 chain::canonicalizeScalarLabels((*root_scalar_entries_opt)->display_entries);
 
-            const auto owner_opt = evmc::from_hex<chain::Address>(record.owner());
-            if(!owner_opt)
+            const auto author_opt = evmc::from_hex<chain::Address>(record.author());
+            if(!author_opt)
             {
-                spdlog::error("Failed to parse owner address from hex string '{}'", record.owner());
+                spdlog::error("Failed to parse author address from hex string '{}'", record.author());
                 all_valid = false;
                 if(all_or_nothing)
                 {
@@ -1087,7 +924,7 @@ namespace dcn::registry
                     canonical_scalar_labels.size());
             }
 
-            const auto existing_record_handle_opt = _store->getConnectorRecordHandle(connector_name);
+            const auto existing_record_handle_opt = _store->getConnectorRecordHandle(connector_name, true);
             if(existing_record_handle_opt.has_value() && *existing_record_handle_opt)
             {
                 if(!recordsEqual(*(*existing_record_handle_opt), record))
@@ -1103,7 +940,7 @@ namespace dcn::registry
                     continue;
                 }
 
-                const auto existing_format_hash = _store->getConnectorFormatHash(connector_name);
+                const auto existing_format_hash = _store->getConnectorFormatHash(connector_name, true);
                 if(!existing_format_hash.has_value() || !chain::equalBytes32(*existing_format_hash, format_hash))
                 {
                     spdlog::error(
@@ -1117,14 +954,6 @@ namespace dcn::registry
                     continue;
                 }
 
-                putHotCacheEntry(
-                    _connector_record_cache,
-                    connector_name,
-                    existing_record_handle_opt);
-                putHotCacheEntry(
-                    _format_hash_cache,
-                    connector_name,
-                    std::optional<evmc::bytes32>(format_hash));
                 staged_connectors.insert_or_assign(connector_name, connector);
                 continue;
             }
@@ -1307,7 +1136,9 @@ namespace dcn::registry
 
         normalizeForRegistry(record);
 
-        const auto existing_record_handle_opt = _store->getTransformationRecordHandle(transformation_name);
+        // A local version only conflicts with the local version of the name: a chain version
+        // is a separate version, selected over it.
+        const auto existing_record_handle_opt = _store->getTransformationRecordHandle(transformation_name, true);
         if(existing_record_handle_opt.has_value() && *existing_record_handle_opt && source.source_id == "local")
         {
             if(!recordsEqual(*(*existing_record_handle_opt), record))
@@ -1318,10 +1149,6 @@ namespace dcn::registry
                 co_return false;
             }
 
-            putHotCacheEntry(
-                _transformation_record_cache,
-                transformation_name,
-                existing_record_handle_opt);
             co_return true;
         }
 
@@ -1373,7 +1200,7 @@ namespace dcn::registry
 
             normalizeForRegistry(record);
 
-            const auto existing_record_handle_opt = _store->getTransformationRecordHandle(transformation_name);
+            const auto existing_record_handle_opt = _store->getTransformationRecordHandle(transformation_name, true);
             if(existing_record_handle_opt.has_value() && *existing_record_handle_opt)
             {
                 if(!recordsEqual(*(*existing_record_handle_opt), record))
@@ -1389,10 +1216,6 @@ namespace dcn::registry
                     continue;
                 }
 
-                putHotCacheEntry(
-                    _transformation_record_cache,
-                    transformation_name,
-                    existing_record_handle_opt);
                 continue;
             }
 
@@ -1505,7 +1328,9 @@ namespace dcn::registry
 
         normalizeForRegistry(record);
 
-        const auto existing_record_handle_opt = _store->getConditionRecordHandle(condition_name);
+        // A local version only conflicts with the local version of the name: a chain version
+        // is a separate version, selected over it.
+        const auto existing_record_handle_opt = _store->getConditionRecordHandle(condition_name, true);
         if(existing_record_handle_opt.has_value() && *existing_record_handle_opt && source.source_id == "local")
         {
             if(!recordsEqual(*(*existing_record_handle_opt), record))
@@ -1516,10 +1341,6 @@ namespace dcn::registry
                 co_return false;
             }
 
-            putHotCacheEntry(
-                _condition_record_cache,
-                condition_name,
-                existing_record_handle_opt);
             co_return true;
         }
 
@@ -1571,7 +1392,7 @@ namespace dcn::registry
                 continue;
             }
 
-            const auto existing_record_handle_opt = _store->getConditionRecordHandle(condition_name);
+            const auto existing_record_handle_opt = _store->getConditionRecordHandle(condition_name, true);
             if(existing_record_handle_opt.has_value() && *existing_record_handle_opt)
             {
                 if(!recordsEqual(*(*existing_record_handle_opt), record))
@@ -1587,10 +1408,6 @@ namespace dcn::registry
                     continue;
                 }
 
-                putHotCacheEntry(
-                    _condition_record_cache,
-                    condition_name,
-                    existing_record_handle_opt);
                 continue;
             }
 
@@ -1679,31 +1496,31 @@ namespace dcn::registry
         co_return exists;
     }
 
-    asio::awaitable<NameCursorPage> Registry::getOwnedConnectorsCursor(
-        const chain::Address & owner,
+    asio::awaitable<NameCursorPage> Registry::getAuthoredConnectorsCursor(
+        const chain::Address & author,
         const std::optional<NameCursor> & after,
         std::size_t limit) const
     {
         co_await async::ensureOnStrand(_strand);
-        co_return _store->getOwnedConnectorsCursor(owner, after, limit);
+        co_return _store->getAuthoredConnectorsCursor(author, after, limit);
     }
 
-    asio::awaitable<NameCursorPage> Registry::getOwnedTransformationsCursor(
-        const chain::Address & owner,
+    asio::awaitable<NameCursorPage> Registry::getAuthoredTransformationsCursor(
+        const chain::Address & author,
         const std::optional<NameCursor> & after,
         std::size_t limit) const
     {
         co_await async::ensureOnStrand(_strand);
-        co_return _store->getOwnedTransformationsCursor(owner, after, limit);
+        co_return _store->getAuthoredTransformationsCursor(author, after, limit);
     }
 
-    asio::awaitable<NameCursorPage> Registry::getOwnedConditionsCursor(
-        const chain::Address & owner,
+    asio::awaitable<NameCursorPage> Registry::getAuthoredConditionsCursor(
+        const chain::Address & author,
         const std::optional<NameCursor> & after,
         std::size_t limit) const
     {
         co_await async::ensureOnStrand(_strand);
-        co_return _store->getOwnedConditionsCursor(owner, after, limit);
+        co_return _store->getAuthoredConditionsCursor(author, after, limit);
     }
 
     asio::awaitable<std::size_t> Registry::getAccountsCount() const
@@ -1770,41 +1587,6 @@ namespace dcn::registry
         co_return _store->hasLocalEntity(kind, name);
     }
 
-    asio::awaitable<bool> Registry::removeEntityVersion(
-        const EntityKind kind,
-        std::string source_id,
-        std::string name)
-    {
-        co_await async::ensureOnStrand(_strand);
-        const bool removed = _store->removeEntityVersion(kind, source_id, name);
-        if(removed)
-        {
-            eraseHotCacheEntry(_connector_record_cache, name);
-            eraseHotCacheEntry(_transformation_record_cache, name);
-            eraseHotCacheEntry(_condition_record_cache, name);
-            eraseHotCacheEntry(_format_hash_cache, name);
-        }
-        co_return removed;
-    }
-
-    asio::awaitable<bool> Registry::changeEntityOwner(
-        const EntityKind kind,
-        std::string source_id,
-        std::string name,
-        chain::Address old_owner,
-        chain::Address new_owner)
-    {
-        co_await async::ensureOnStrand(_strand);
-        const bool changed = _store->changeEntityOwner(kind, source_id, name, old_owner, new_owner);
-        if(changed)
-        {
-            eraseHotCacheEntry(_connector_record_cache, name);
-            eraseHotCacheEntry(_transformation_record_cache, name);
-            eraseHotCacheEntry(_condition_record_cache, name);
-        }
-        co_return changed;
-    }
-
     asio::awaitable<bool> Registry::putArtifact(std::string content_hash, std::string bytes)
     {
         co_await async::ensureOnStrand(_strand);
@@ -1817,29 +1599,29 @@ namespace dcn::registry
         co_return _store->getArtifact(content_hash);
     }
 
-    asio::awaitable<bool> Registry::putRuntimeCode(std::string code_hash, std::vector<std::uint8_t> code)
+    asio::awaitable<bool> Registry::putRuntimeCode(std::string content_hash, std::vector<std::uint8_t> code)
     {
         co_await async::ensureOnStrand(_strand);
-        if(!_store->putRuntimeCode(code_hash, code)) co_return false;
+        if(!_store->putRuntimeCode(content_hash, code)) co_return false;
         putHotCacheEntry(
             _runtime_code_cache,
-            code_hash,
+            content_hash,
             std::make_shared<const std::vector<std::uint8_t>>(std::move(code)));
         co_return true;
     }
 
-    asio::awaitable<std::optional<std::vector<std::uint8_t>>> Registry::getRuntimeCode(std::string code_hash) const
+    asio::awaitable<std::optional<std::vector<std::uint8_t>>> Registry::getRuntimeCode(std::string content_hash) const
     {
         co_await async::ensureOnStrand(_strand);
-        if(const auto * cached = getHotCacheEntry(_runtime_code_cache, code_hash))
+        if(const auto * cached = getHotCacheEntry(_runtime_code_cache, content_hash))
         {
             co_return **cached;
         }
 
-        auto code = _store->getRuntimeCode(code_hash);
+        auto code = _store->getRuntimeCode(content_hash);
         if(code)
         {
-            putHotCacheEntry(_runtime_code_cache, code_hash, std::make_shared<const std::vector<std::uint8_t>>(*code));
+            putHotCacheEntry(_runtime_code_cache, content_hash, std::make_shared<const std::vector<std::uint8_t>>(*code));
         }
         co_return code;
     }
@@ -1850,7 +1632,21 @@ namespace dcn::registry
         std::vector<std::uint8_t> code)
     {
         co_await async::ensureOnStrand(_strand);
-        co_return _store->putChainCreationCode(source_id, entity, code);
+        ChainEntity chain_entity;
+        chain_entity.creation_code = std::move(code);
+        co_return _store->putChainEntity(source_id, entity, std::move(chain_entity));
+    }
+
+    asio::awaitable<bool> Registry::putChainEntity(std::string source_id, chain::Address entity, ChainEntity archived)
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _store->putChainEntity(source_id, entity, archived);
+    }
+
+    asio::awaitable<std::optional<ChainEntity>> Registry::getChainEntity(std::string source_id, chain::Address entity) const
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _store->getChainEntity(source_id, entity);
     }
 
     asio::awaitable<std::optional<std::vector<std::uint8_t>>> Registry::getChainCreationCode(
@@ -1865,37 +1661,5 @@ namespace dcn::registry
     {
         co_await async::ensureOnStrand(_strand);
         co_return _store->hasChainCreationCode(source_id, entity);
-    }
-
-    asio::awaitable<bool> Registry::putOriginEntity(std::string source_id, OriginEntity entity)
-    {
-        co_await async::ensureOnStrand(_strand);
-        co_return _store->putOriginEntity(source_id, entity);
-    }
-
-    asio::awaitable<std::optional<OriginEntity>> Registry::getOriginEntity(std::string source_id, chain::Address address) const
-    {
-        co_await async::ensureOnStrand(_strand);
-        co_return _store->getOriginEntity(source_id, address);
-    }
-
-    asio::awaitable<bool> Registry::putDependencyPins(std::string source_id, chain::Address connector, std::vector<pt::DependencyPin> pins)
-    {
-        co_await async::ensureOnStrand(_strand);
-        co_return _store->putDependencyPins(source_id, connector, pins);
-    }
-
-    asio::awaitable<std::optional<std::vector<pt::DependencyPin>>> Registry::getDependencyPins(
-        std::string source_id,
-        chain::Address connector) const
-    {
-        co_await async::ensureOnStrand(_strand);
-        co_return _store->getDependencyPins(source_id, connector);
-    }
-
-    asio::awaitable<bool> Registry::hasRuntimeCode(std::string code_hash) const
-    {
-        co_await async::ensureOnStrand(_strand);
-        co_return getHotCacheEntry(_runtime_code_cache, code_hash) != nullptr || _store->hasRuntimeCode(code_hash);
     }
 }

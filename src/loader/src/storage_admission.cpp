@@ -24,13 +24,13 @@ namespace dcn::loader
             return kind / path.filename();
         }
 
-        std::string _readOwner(const std::filesystem::path & path)
+        std::string _readAuthor(const std::filesystem::path & path)
         {
             std::ifstream input(path, std::ios::binary);
             const auto record = nlohmann::json::parse(input, nullptr, false);
-            if(!record.is_object() || !record.contains("owner") || !record["owner"].is_string()) return {};
-            const auto owner = chain::addressFromHex(record["owner"].get<std::string>());
-            return owner ? chain::addressToHex(*owner) : std::string{};
+            if(!record.is_object() || !record.contains("author") || !record["author"].is_string()) return {};
+            const auto author = chain::addressFromHex(record["author"].get<std::string>());
+            return author ? chain::addressToHex(*author) : std::string{};
         }
     }
 
@@ -47,7 +47,7 @@ namespace dcn::loader
         {
             const auto held = std::chrono::steady_clock::now() - _held_since;
             const Pacing pacing{.released_at = *_admitted_at + held, .held = held};
-            _admission->_pacing.insert_or_assign(_owner, pacing);
+            _admission->_pacing.insert_or_assign(_author, pacing);
             if(!_client.empty()) _admission->_pacing.insert_or_assign(_client, pacing);
         }
         _admission->_active.clear();
@@ -56,7 +56,7 @@ namespace dcn::loader
     void StorageAdmission::Lease::record(const std::filesystem::path & definition)
     {
         std::error_code error;
-        StoredDefinition stored{.size = std::filesystem::file_size(definition, error), .owner = _owner};
+        StoredDefinition stored{.size = std::filesystem::file_size(definition, error), .author = _author};
         if(!error) stored.time = std::filesystem::last_write_time(definition, error);
         const auto key = _definitionKey(definition);
         if(error || key.empty())
@@ -108,20 +108,20 @@ namespace dcn::loader
                     other_bytes += size;
                     continue;
                 }
-                StoredDefinition stored{.size = size, .time = it->last_write_time(entry_error)};
+                StoredDefinition stored{.size = size, .time = it->last_write_time(entry_error), .author = {}};
                 if(entry_error) continue;
                 const auto cached = _definitions.find(key);
                 if(cached != _definitions.end() && cached->second.size == size && cached->second.time == stored.time)
                 {
-                    stored.owner = cached->second.owner;
+                    stored.author = cached->second.author;
                 }
                 else
                 {
-                    // A definition no owner can be read from still counts toward every global
+                    // A definition no author can be read from still counts toward every global
                     // budget; it is reported once per change rather than blocking all creation.
-                    if(size <= MAX_LOCAL_DEFINITION_BYTES) stored.owner = _readOwner(path);
-                    if(stored.owner.empty())
-                        spdlog::warn("Stored entity '{}' names no readable owner; counted without one", path.string());
+                    if(size <= MAX_LOCAL_DEFINITION_BYTES) stored.author = _readAuthor(path);
+                    if(stored.author.empty())
+                        spdlog::warn("Stored entity '{}' names no readable author; counted without one", path.string());
                 }
                 definitions.emplace(key, std::move(stored));
             }
@@ -153,7 +153,7 @@ namespace dcn::loader
     }
 
     std::expected<std::unique_ptr<StorageAdmission::Lease>, pt::PTDeployError> StorageAdmission::acquire(
-        const std::filesystem::path & root, const std::string & owner, const std::string & client,
+        const std::filesystem::path & root, const std::string & author, const std::string & client,
         const std::uintmax_t definition_bytes, const std::chrono::steady_clock::time_point now)
     {
         using Kind = pt::PTDeployError::Kind;
@@ -169,7 +169,7 @@ namespace dcn::loader
             spdlog::debug("Local entity creation refused: {}", reason);
             return std::unexpected(pt::PTDeployError{.kind = kind});
         };
-        // Refusals that block every owner are logged when they start, not per request.
+        // Refusals that block every author are logged when they start, not per request.
         const auto refuse_all = [this](std::string reason)
         {
             if(reason != _global_refusal) spdlog::warn("Local entity creation refused: {}", reason);
@@ -186,9 +186,9 @@ namespace dcn::loader
         {
             if(definition_bytes > MAX_LOCAL_DEFINITION_BYTES)
                 return refuse(Kind::DEFINITION_TOO_LARGE, "definition exceeds the size limit");
-            const auto address = chain::addressFromHex(owner);
-            if(!address) return refuse(Kind::INVALID_INPUT, "invalid entity owner");
-            lease->_owner = chain::addressToHex(*address);
+            const auto address = chain::addressFromHex(author);
+            if(!address) return refuse(Kind::INVALID_INPUT, "invalid entity author");
+            lease->_author = chain::addressToHex(*address);
             lease->_client = client;
 
             if(limits.interval > std::chrono::steady_clock::duration::zero())
@@ -199,14 +199,14 @@ namespace dcn::loader
                 };
                 std::erase_if(_pacing, [&](const auto & entry) { return paced_until(entry.second) <= now; });
                 auto until = now;
-                for(const std::string * key : {&lease->_owner, &lease->_client})
+                for(const std::string * key : {&lease->_author, &lease->_client})
                 {
                     const auto paced = key->empty() ? _pacing.end() : _pacing.find(*key);
                     if(paced != _pacing.end()) until = std::max(until, paced_until(paced->second));
                 }
                 if(until > now)
                 {
-                    spdlog::debug("Local entity creation refused: owner {} or client {} is paced", lease->_owner, client);
+                    spdlog::debug("Local entity creation refused: author {} or client {} is paced", lease->_author, client);
                     const auto wait = std::chrono::ceil<std::chrono::seconds>(until - now);
                     return std::unexpected(pt::PTDeployError{.kind = Kind::STORAGE_RATE_LIMITED, .retry_after = wait});
                 }
@@ -225,23 +225,23 @@ namespace dcn::loader
 
             // ponytail: totals summed over the in-memory inventory per admission; keep running
             // totals if the entity limit is raised far beyond 10k.
-            std::uintmax_t bytes = _other_bytes, owner_entities = 0, owner_bytes = 0;
+            std::uintmax_t bytes = _other_bytes, author_entities = 0, author_bytes = 0;
             for(const auto & [_, stored] : _definitions)
             {
                 bytes += stored.size;
-                if(stored.owner != lease->_owner) continue;
-                ++owner_entities;
-                owner_bytes += stored.size;
+                if(stored.author != lease->_author) continue;
+                ++author_entities;
+                author_bytes += stored.size;
             }
             if(_definitions.size() >= limits.entities)
                 return refuse_all("Local entity count budget exhausted");
             if(bytes > limits.bytes || LOCAL_WRITE_HEADROOM > limits.bytes - bytes)
                 return refuse_all("Local storage byte budget exhausted");
-            if(owner_entities >= limits.owner_entities)
-                return refuse(Kind::STORAGE_OWNER_QUOTA, "owner entity count budget exhausted");
-            if(owner_bytes > limits.owner_definition_bytes
-                || definition_bytes > limits.owner_definition_bytes - owner_bytes)
-                return refuse(Kind::STORAGE_OWNER_QUOTA, "owner definition byte budget exhausted");
+            if(author_entities >= limits.author_entities)
+                return refuse(Kind::STORAGE_AUTHOR_QUOTA, "author entity count budget exhausted");
+            if(author_bytes > limits.author_definition_bytes
+                || definition_bytes > limits.author_definition_bytes - author_bytes)
+                return refuse(Kind::STORAGE_AUTHOR_QUOTA, "author definition byte budget exhausted");
 
             if(!_global_refusal.empty())
             {

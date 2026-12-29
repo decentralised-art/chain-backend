@@ -59,7 +59,7 @@ namespace dcn
         {
             case Kind::STORAGE_BUSY:            return http::Code::ServiceUnavailable;
             case Kind::STORAGE_RATE_LIMITED:    return http::Code::TooManyRequests;
-            case Kind::STORAGE_OWNER_QUOTA:     return http::Code::Forbidden;
+            case Kind::STORAGE_AUTHOR_QUOTA:     return http::Code::Forbidden;
             case Kind::DEFINITION_TOO_LARGE:    return http::Code::PayloadTooLarge;
             case Kind::STORAGE_LIMIT:           return http::Code::InsufficientStorage;
             // UNKNOWN is what the server could not do itself: run the compiler, store code.

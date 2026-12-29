@@ -76,7 +76,7 @@ TEST(ResourceLimits, TemporaryDirectoryIsAPrefixedChildRemovedWithIt)
 TEST(ResourceLimits, StorageSerializesWritersAndReleasesFailedAdmission)
 {
     utils::TemporaryDirectory root(std::filesystem::temp_directory_path());
-    const std::string owner = "0x0000000000000000000000000000000000000001";
+    const std::string author = "0x0000000000000000000000000000000000000001";
     loader::StorageAdmission admission;
     admission.limits.free_bytes = 0;
     auto now = std::chrono::steady_clock::now();
@@ -85,63 +85,63 @@ TEST(ResourceLimits, StorageSerializesWritersAndReleasesFailedAdmission)
     };
     using Kind = pt::PTDeployError::Kind;
     const auto refusal = [](const auto & admitted) { return admitted ? Kind::UNKNOWN : admitted.error().kind; };
-    auto first = admit(owner, 100);
+    auto first = admit(author, 100);
     ASSERT_TRUE(first) << std::format("{}", first.error().kind);
-    const auto busy = admit(owner, 100);
+    const auto busy = admit(author, 100);
     ASSERT_EQ(refusal(busy), Kind::STORAGE_BUSY);
     EXPECT_EQ(busy.error().retry_after, 1s);
     first->reset();
     EXPECT_EQ(refusal(admit("invalid", 100)), Kind::INVALID_INPUT);
-    EXPECT_EQ(refusal(admit(owner, loader::MAX_LOCAL_DEFINITION_BYTES + 1)), Kind::DEFINITION_TOO_LARGE);
+    EXPECT_EQ(refusal(admit(author, loader::MAX_LOCAL_DEFINITION_BYTES + 1)), Kind::DEFINITION_TOO_LARGE);
     // Refused requests do not delay the next creation.
     EXPECT_FALSE(admission.acquire(root.path(), "invalid", "", 100, now));
-    EXPECT_TRUE(admission.acquire(root.path(), owner, "", 100, now));
-    const auto paced = admission.acquire(root.path(), owner, "", 100, now + 500ms);
+    EXPECT_TRUE(admission.acquire(root.path(), author, "", 100, now));
+    const auto paced = admission.acquire(root.path(), author, "", 100, now + 500ms);
     ASSERT_EQ(refusal(paced), Kind::STORAGE_RATE_LIMITED);
     EXPECT_EQ(paced.error().retry_after, 1s);
-    EXPECT_TRUE(admit(owner, 100));
-    EXPECT_EQ(refusal(admission.acquire(root.path(), owner, "", 100, now)), Kind::STORAGE_RATE_LIMITED);
+    EXPECT_TRUE(admit(author, 100));
+    EXPECT_EQ(refusal(admission.acquire(root.path(), author, "", 100, now)), Kind::STORAGE_RATE_LIMITED);
     admission.limits.free_bytes = std::numeric_limits<std::uintmax_t>::max();
-    EXPECT_EQ(refusal(admit(owner, 100)), Kind::STORAGE_LIMIT);
+    EXPECT_EQ(refusal(admit(author, 100)), Kind::STORAGE_LIMIT);
     // Storage the server cannot inspect is its own fault, answered 500, not exhausted capacity.
     admission.limits.free_bytes = 0;
-    const auto uninspectable = admission.acquire(root.path() / "missing", owner, "", 100, now += 2s);
+    const auto uninspectable = admission.acquire(root.path() / "missing", author, "", 100, now += 2s);
     ASSERT_FALSE(uninspectable);
     EXPECT_EQ(uninspectable.error().kind, Kind::UNKNOWN);
-    EXPECT_TRUE(admit(owner, 100));
+    EXPECT_TRUE(admit(author, 100));
 }
 
-// An owner waits after its creation at least as long as it held the slot, so back-to-back
-// slow creations from one owner leave the slot free for others in between.
-TEST(ResourceLimits, StorageOwnerWaitsAsLongAsItHeldTheSlot)
+// An author waits after its creation at least as long as it held the slot, so back-to-back
+// slow creations from one author leave the slot free for others in between.
+TEST(ResourceLimits, StorageAuthorWaitsAsLongAsItHeldTheSlot)
 {
     utils::TemporaryDirectory root(std::filesystem::temp_directory_path());
-    const std::string owner = "0x0000000000000000000000000000000000000001";
+    const std::string author = "0x0000000000000000000000000000000000000001";
     const std::string other = "0x0000000000000000000000000000000000000002";
     loader::StorageAdmission admission;
     admission.limits.free_bytes = 0;
     admission.limits.interval = 50ms;
     const auto start = std::chrono::steady_clock::now();
     {
-        auto lease = admission.acquire(root.path(), owner, "", 100, start);
+        auto lease = admission.acquire(root.path(), author, "", 100, start);
         ASSERT_TRUE(lease) << std::format("{}", lease.error().kind);
         std::this_thread::sleep_for(200ms);
     }
     // Held for at least 200ms: paced until at least 400ms after the start.
-    const auto paced = admission.acquire(root.path(), owner, "", 100, start + 300ms);
+    const auto paced = admission.acquire(root.path(), author, "", 100, start + 300ms);
     ASSERT_FALSE(paced);
     EXPECT_EQ(paced.error().kind, pt::PTDeployError::Kind::STORAGE_RATE_LIMITED);
     EXPECT_GE(paced.error().retry_after, 1s);
     EXPECT_TRUE(admission.acquire(root.path(), other, "", 100, start + 300ms));
-    EXPECT_TRUE(admission.acquire(root.path(), owner, "", 100, start + 10s));
+    EXPECT_TRUE(admission.acquire(root.path(), author, "", 100, start + 10s));
 }
 
 TEST(ResourceLimits, StorageCountsPersistedDefinitionsAndOtherFilesAcrossAdmissions)
 {
     utils::TemporaryDirectory root(std::filesystem::temp_directory_path());
-    const std::string owner = "0x0000000000000000000000000000000000000001";
+    const std::string author = "0x0000000000000000000000000000000000000001";
     const std::string other = "0x0000000000000000000000000000000000000002";
-    const auto definition = json{{"owner", owner}}.dump();
+    const auto definition = json{{"author", author}}.dump();
     ASSERT_TRUE(file::writeFileDurably(root.path() / "transformations" / "A.json", definition));
     ASSERT_TRUE(file::writeFileDurably(root.path() / "conditions" / "B.json", definition));
     loader::StorageAdmission admission;
@@ -151,18 +151,18 @@ TEST(ResourceLimits, StorageCountsPersistedDefinitionsAndOtherFilesAcrossAdmissi
     const auto admit = [&](const std::string & account, const std::uintmax_t bytes) {
         return admission.acquire(root.path(), account, "", bytes, now += 2s);
     };
-    admission.limits.owner_entities = 2;
-    const auto over_count = admit(owner, 100);
+    admission.limits.author_entities = 2;
+    const auto over_count = admit(author, 100);
     ASSERT_FALSE(over_count);
-    EXPECT_EQ(over_count.error().kind, pt::PTDeployError::Kind::STORAGE_OWNER_QUOTA);
+    EXPECT_EQ(over_count.error().kind, pt::PTDeployError::Kind::STORAGE_AUTHOR_QUOTA);
     EXPECT_TRUE(admit(other, 100));
-    admission.limits.owner_entities = 3;
-    admission.limits.owner_definition_bytes = 2 * definition.size() + 99;
-    const auto over_bytes = admit(owner, 100);
+    admission.limits.author_entities = 3;
+    admission.limits.author_definition_bytes = 2 * definition.size() + 99;
+    const auto over_bytes = admit(author, 100);
     ASSERT_FALSE(over_bytes);
-    EXPECT_EQ(over_bytes.error().kind, pt::PTDeployError::Kind::STORAGE_OWNER_QUOTA);
-    admission.limits.owner_definition_bytes += 1;
-    EXPECT_TRUE(admit(owner, 100));
+    EXPECT_EQ(over_bytes.error().kind, pt::PTDeployError::Kind::STORAGE_AUTHOR_QUOTA);
+    admission.limits.author_definition_bytes += 1;
+    EXPECT_TRUE(admit(author, 100));
     admission.limits.entities = 2;
     const auto over_entities = admit(other, 100);
     ASSERT_FALSE(over_entities);
@@ -177,7 +177,7 @@ TEST(ResourceLimits, StorageCountsPersistedDefinitionsAndOtherFilesAcrossAdmissi
     ASSERT_TRUE(file::writeFileDurably(root.path() / "transformations" / "notes.txt", "x"));
     EXPECT_FALSE(admit(other, 100));
     admission.limits.bytes += 1024;
-    // A definition without a readable owner counts toward the global budgets only.
+    // A definition without a readable author counts toward the global budgets only.
     ASSERT_TRUE(file::writeFileDurably(root.path() / "connectors" / "C.json", "broken"));
     EXPECT_FALSE(admit(other, 100));
     admission.limits.entities = 4;
@@ -254,16 +254,16 @@ TEST(ResourceLimits, ClientKeyTrustsOnlyConfiguredProxies)
     EXPECT_EQ(server::clientKey(proxy, {"198.51.100.7"}, {}), "127.0.0.1");
 }
 
-// A client creating for many owners is paced as one: fresh addresses buy it no extra turns.
-TEST(ResourceLimits, StorageClientIsPacedAcrossOwners)
+// A client creating for many authors is paced as one: fresh addresses buy it no extra turns.
+TEST(ResourceLimits, StorageClientIsPacedAcrossAuthors)
 {
     utils::TemporaryDirectory root(std::filesystem::temp_directory_path());
-    const std::string owner = "0x0000000000000000000000000000000000000001";
+    const std::string author = "0x0000000000000000000000000000000000000001";
     const std::string other = "0x0000000000000000000000000000000000000002";
     loader::StorageAdmission admission;
     admission.limits.free_bytes = 0;
     const auto start = std::chrono::steady_clock::now();
-    ASSERT_TRUE(admission.acquire(root.path(), owner, "198.51.100.7", 100, start));
+    ASSERT_TRUE(admission.acquire(root.path(), author, "198.51.100.7", 100, start));
 
     const auto paced = admission.acquire(root.path(), other, "198.51.100.7", 100, start + 500ms);
     ASSERT_FALSE(paced);
@@ -318,7 +318,7 @@ TEST(ResourceLimits, DeployFailuresAnswerWithTheirOwnStatus)
     const std::array<std::pair<Kind, http::Code>, 9> expected{{
         {Kind::STORAGE_BUSY, http::Code::ServiceUnavailable},
         {Kind::STORAGE_RATE_LIMITED, http::Code::TooManyRequests},
-        {Kind::STORAGE_OWNER_QUOTA, http::Code::Forbidden},
+        {Kind::STORAGE_AUTHOR_QUOTA, http::Code::Forbidden},
         {Kind::DEFINITION_TOO_LARGE, http::Code::PayloadTooLarge},
         {Kind::STORAGE_LIMIT, http::Code::InsufficientStorage},
         {Kind::DEFINITION_NOT_SAVED, http::Code::InternalServerError},
@@ -344,26 +344,26 @@ TEST(ResourceLimits, DeployFailuresAnswerWithTheirOwnStatus)
 TEST(ResourceLimits, StorageRecountsRewrittenDefinitionsAndIgnoresCompilerScratch)
 {
     utils::TemporaryDirectory root(std::filesystem::temp_directory_path());
-    const std::string owner = "0x0000000000000000000000000000000000000001";
+    const std::string author = "0x0000000000000000000000000000000000000001";
     const std::string other = "0x0000000000000000000000000000000000000002";
     const auto definition = root.path() / "transformations" / "A.json";
-    ASSERT_TRUE(file::writeFileDurably(definition, json{{"owner", owner}}.dump()));
+    ASSERT_TRUE(file::writeFileDurably(definition, json{{"author", author}}.dump()));
     ASSERT_TRUE(file::writeFileDurably(root.path() / "transformations" / "build" / "dcn-tmp-1" / "A.bin", "scratch"));
     loader::StorageAdmission admission;
     admission.limits.free_bytes = 0;
     admission.limits.rescan = {};
-    admission.limits.owner_entities = 1;
+    admission.limits.author_entities = 1;
     admission.limits.bytes = loader::LOCAL_WRITE_HEADROOM + std::filesystem::file_size(definition);
     auto now = std::chrono::steady_clock::now();
     const auto admit = [&](const std::string & account) {
         return admission.acquire(root.path(), account, "", 100, now += 2s);
     };
-    EXPECT_FALSE(admit(owner));
+    EXPECT_FALSE(admit(author));
     EXPECT_TRUE(admit(other));
 
-    ASSERT_TRUE(file::writeFileDurably(definition, json{{"owner", other}, {"name", "A"}}.dump()));
+    ASSERT_TRUE(file::writeFileDurably(definition, json{{"author", other}, {"name", "A"}}.dump()));
     admission.limits.bytes = loader::LOCAL_WRITE_HEADROOM + std::filesystem::file_size(definition);
-    EXPECT_TRUE(admit(owner));
+    EXPECT_TRUE(admit(author));
     EXPECT_FALSE(admit(other));
 }
 
@@ -423,32 +423,32 @@ TEST(ResourceLimits, StagedFileReplacesTargetOnlyOnCommit)
 TEST(ResourceLimits, StorageTrustsInventoryBetweenRescans)
 {
     utils::TemporaryDirectory root(std::filesystem::temp_directory_path());
-    const std::string owner = "0x0000000000000000000000000000000000000001";
+    const std::string author = "0x0000000000000000000000000000000000000001";
     loader::StorageAdmission admission;
     admission.limits.free_bytes = 0;
     admission.limits.interval = {};
-    admission.limits.owner_entities = 1;
+    admission.limits.author_entities = 1;
     admission.limits.rescan = 1min;
     const auto start = std::chrono::steady_clock::now();
     ASSERT_TRUE(admission.scan(root.path(), start));
 
     // Written behind the admission's back: unseen until the next walk.
-    ASSERT_TRUE(file::writeFileDurably(root.path() / "conditions" / "A.json", json{{"owner", owner}}.dump()));
-    EXPECT_TRUE(admission.acquire(root.path(), owner, "", 100, start + 1s));
-    EXPECT_FALSE(admission.acquire(root.path(), owner, "", 100, start + 1min));
+    ASSERT_TRUE(file::writeFileDurably(root.path() / "conditions" / "A.json", json{{"author", author}}.dump()));
+    EXPECT_TRUE(admission.acquire(root.path(), author, "", 100, start + 1s));
+    EXPECT_FALSE(admission.acquire(root.path(), author, "", 100, start + 1min));
     std::filesystem::remove(root.path() / "conditions" / "A.json");
-    EXPECT_FALSE(admission.acquire(root.path(), owner, "", 100, start + 61s));
-    EXPECT_TRUE(admission.acquire(root.path(), owner, "", 100, start + 2min));
+    EXPECT_FALSE(admission.acquire(root.path(), author, "", 100, start + 61s));
+    EXPECT_TRUE(admission.acquire(root.path(), author, "", 100, start + 2min));
 
     // Saved through a lease: counted at once.
     {
-        auto lease = admission.acquire(root.path(), owner, "", 100, start + 2min);
+        auto lease = admission.acquire(root.path(), author, "", 100, start + 2min);
         ASSERT_TRUE(lease) << std::format("{}", lease.error().kind);
         const auto definition = root.path() / "transformations" / "B.json";
-        ASSERT_TRUE(file::writeFileDurably(definition, json{{"owner", owner}}.dump()));
+        ASSERT_TRUE(file::writeFileDurably(definition, json{{"author", author}}.dump()));
         (*lease)->record(definition);
     }
-    EXPECT_FALSE(admission.acquire(root.path(), owner, "", 100, start + 2min + 1s));
+    EXPECT_FALSE(admission.acquire(root.path(), author, "", 100, start + 2min + 1s));
 }
 
 TEST(ResourceLimits, EntityRequestsStateABoundedArgsCount)

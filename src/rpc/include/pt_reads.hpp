@@ -11,7 +11,6 @@
 #include <asio.hpp>
 
 #include "eth_client.hpp"
-#include "origin_protocol.hpp"
 #include "publication.hpp"
 
 namespace dcn::pt
@@ -24,87 +23,22 @@ namespace dcn::rpc
     struct RegistryEntry
     {
         std::string entity_address;
-        std::string owner;
+        std::string author;
         std::string content_hash;
     };
 
     asio::awaitable<std::expected<std::optional<RegistryEntry>,RpcError>> readRegistryEntry(
-        const EthClient & client, std::string_view registry, pt::EntityKind kind, std::string_view name);
+        const EthClient & client, std::string_view registry, pt::EntityKind kind, std::string_view name,
+        std::string block_hash = {});
+
+    /// Compares executable graphs, allowing connector authors and pinned addresses to differ.
+    /// Every implementation and every transitive dependency must execute the expected code.
+    /// fetched_code is shared only by verifications at the same pinned block in one request.
+    asio::awaitable<std::expected<bool, RpcError>> verifyEntityCode(
+        const EthClient & client, pt::EntityKind kind, const chain::Address & target,
+        const chain::Address & expected, const std::map<chain::Address, std::vector<std::uint8_t>> & code,
+        const std::string & block_hash, std::map<chain::Address, std::vector<std::uint8_t>> & fetched_code);
     // PT protocol reads over eth_call against a registry or runner proxy.
-
-    // The creation code of every publish call of `protocol` in the calldata of `tx_hash`,
-    // which emitted its registry events in the block with `block_hash`, keyed by the address
-    // `registry` deployed it to (see pt::OriginProtocol::publishedCreationCodes). Empty when
-    // the calldata holds none (a relay that builds the call on chain). An unknown
-    // transaction, or one mined in another block, is an error: the event names it.
-    asio::awaitable<std::expected<std::map<chain::Address, std::vector<std::uint8_t>>, RpcError>> readPublishedCreationCodes(
-        const EthClient & client,
-        const pt::OriginProtocol & protocol,
-        std::string_view tx_hash,
-        std::string_view block_hash,
-        const chain::Address & registry);
-
-    // The registry log that published `kind` `name` at `entity_address`, no later than
-    // `latest_block`: a log any known protocol announces a publication with (see
-    // pt::decodeAnnouncement). The entity's code first appears in the block it was published
-    // in, which a binary search over historical eth_getCode finds; that block's logs then name
-    // the publication. Needs a node serving historical state. nullopt when no such
-    // publication is found.
-    struct PublicationLocation
-    {
-        std::string tx_hash;
-        std::string block_hash;
-        std::int64_t block_number = 0;
-        std::int64_t log_index = 0;
-        std::string data_hex;
-        std::vector<std::string> topics;
-    };
-    asio::awaitable<std::expected<std::optional<PublicationLocation>, RpcError>> findEntityPublication(
-        const EthClient & client,
-        std::string_view registry_address,
-        pt::EntityKind kind,
-        std::string_view name,
-        const chain::Address & entity_address,
-        std::int64_t latest_block);
-
-    // The origin protocol of the registry at `registry`, from its protocolId() and
-    // protocolVersion(). An error names a registry that cannot be read or whose protocol the
-    // backend cannot import from.
-    asio::awaitable<std::expected<const pt::OriginProtocol *, std::string>> identifyOriginProtocol(
-        const EthClient & client,
-        std::string_view registry);
-
-    // An entity's publication, recovered from the registry `origin` of `protocol` that
-    // deployed it: the log that announced it; the creation code its transaction carried,
-    // proven by its CREATE2 address (nullopt when the transaction carries no publish call, as
-    // with a relay that builds the call on chain); and its runtime code at `latest_block`.
-    struct OriginPublication
-    {
-        PublicationLocation location;
-        std::optional<std::vector<std::uint8_t>> creation_code;
-        std::vector<std::uint8_t> runtime_code;
-    };
-    // nullopt when no publication of `entity` is found (see findEntityPublication).
-    asio::awaitable<std::expected<std::optional<OriginPublication>, RpcError>> recoverOriginPublication(
-        const EthClient & client,
-        const pt::OriginProtocol & protocol,
-        const chain::Address & origin,
-        pt::EntityKind kind,
-        std::string_view name,
-        const chain::Address & entity,
-        std::int64_t latest_block);
-
-    // The dependencies the connector at `connector`, deployed by a registry of `protocol`,
-    // resolved in its constructor, for every dependency name of `definition`: composites,
-    // bindings and the condition from its getComposite, getBindingComposite and getCondition,
-    // transformations from its `ITransformation[][]` storage array. Read at `block`; the
-    // connector never changes them after construction.
-    asio::awaitable<std::expected<std::vector<pt::DependencyPin>, RpcError>> readConnectorPins(
-        const EthClient & client,
-        const pt::OriginProtocol & protocol,
-        const chain::Address & connector,
-        const Connector & definition,
-        std::int64_t block);
 
     struct PtIdentity
     {
@@ -114,7 +48,7 @@ namespace dcn::rpc
 
     // keccak256("decentralised.art.pt"), as declared by RegistryBase and Runner.
     std::string ptProtocolId();
-    constexpr std::uint64_t PT_PROTOCOL_VERSION = 3;
+    constexpr std::uint64_t PT_PROTOCOL_VERSION = pt::PT_ENTITY_VERSION;
 
     asio::awaitable<std::expected<PtIdentity, RpcError>> readPtIdentity(
         const EthClient & client,
@@ -128,6 +62,14 @@ namespace dcn::rpc
         std::uint64_t expected_chain_id,
         std::string_view registry_address);
 
+    // The registry's connectorImplementation() runs `expected_runtime`, the ConnectorBase this server
+    // compiled; chain connectors are verified and published against it. Returns a human-readable
+    // reason, with both code hashes, on rejection.
+    asio::awaitable<std::expected<void, std::string>> verifyConnectorImplementation(
+        const EthClient & client,
+        std::string_view registry_address,
+        const std::vector<std::uint8_t> & expected_runtime);
+
     // Positively identifies a configured runner proxy by its PT protocol identity and
     // version. A runner serves any registry passed to Runner.gen, so it carries no link to
     // check. Returns a human-readable reason on rejection.
@@ -140,48 +82,12 @@ namespace dcn::rpc
         const EthClient & client,
         std::string_view contract_address);
 
-    // `contains{Connector,Transformation,Condition}(name)`; PT keeps a separate name
-    // space per entity kind.
+    // Whether `resolve(kind, name)` names an entity; PT keeps a separate name space per
+    // entity kind.
     asio::awaitable<std::expected<bool, RpcError>> registryContainsEntity(
         const EthClient & client,
         std::string_view registry_address,
         pt::EntityKind kind,
         std::string_view name,
         std::string_view tag = BLOCK_TAG_LATEST);
-
-    // `getEntityContentHash(kind, name)`; the zero hash when the name is not registered.
-    asio::awaitable<std::expected<std::string, RpcError>> readEntityContentHash(
-        const EthClient & client,
-        std::string_view registry_address,
-        pt::EntityKind kind,
-        std::string_view name);
-
-    // `getEntityOwner(kind, name)`; the zero address when the name is not registered.
-    asio::awaitable<std::expected<std::string, RpcError>> readEntityOwner(
-        const EthClient & client,
-        std::string_view registry_address,
-        pt::EntityKind kind,
-        std::string_view name);
-
-    // `get{Connector,Transformation,Condition}(name)`; reverts when the name is missing.
-    asio::awaitable<std::expected<std::string, RpcError>> readEntityAddress(
-        const EthClient & client,
-        std::string_view registry_address,
-        pt::EntityKind kind,
-        std::string_view name);
-
-    // The entry the registry `registry` of `protocol` holds for `kind` `name` at `tag`: its
-    // entity and owner. nullopt when it does not hold the name.
-    struct OriginEntry
-    {
-        std::string entity_address;
-        std::string owner;
-    };
-    asio::awaitable<std::expected<std::optional<OriginEntry>, RpcError>> readOriginEntry(
-        const EthClient & client,
-        const pt::OriginProtocol & protocol,
-        std::string_view registry,
-        pt::EntityKind kind,
-        std::string_view name,
-        std::string_view tag);
 }

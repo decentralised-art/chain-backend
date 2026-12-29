@@ -2,6 +2,7 @@
 #include "storage_admission.hpp"
 #include "test_connector_helpers.hpp"
 #include "events_test_harness.hpp"
+#include "runner_calls.hpp"
 
 #include <array>
 #include <chrono>
@@ -11,11 +12,13 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
+#include "entity_source.hpp"
 #include "hex.hpp"
 #include "sqlite_registry_store.hpp"
 #include "registry_projector.hpp"
@@ -230,11 +233,11 @@ namespace
 
     TransformationRecord makeTransformationRecord(
         const std::string & name,
-        const std::string & owner_hex,
+        const std::string & author_hex,
         const std::string & sol_src = "return x;")
     {
         TransformationRecord record;
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         record.mutable_transformation()->set_name(name);
         record.mutable_transformation()->set_sol_src(sol_src);
         return record;
@@ -242,20 +245,20 @@ namespace
 
     ConditionRecord makeConditionRecord(
         const std::string & name,
-        const std::string & owner_hex,
+        const std::string & author_hex,
         const std::string & sol_src = "return true;")
     {
         ConditionRecord record;
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         record.mutable_condition()->set_name(name);
         record.mutable_condition()->set_sol_src(sol_src);
         return record;
     }
 
-    ConnectorRecord makeConnectorRecord(const std::string & name, const std::string & owner_hex)
+    ConnectorRecord makeConnectorRecord(const std::string & name, const std::string & author_hex)
     {
         ConnectorRecord record;
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         record.mutable_connector()->set_name(name);
         return record;
     }
@@ -369,11 +372,11 @@ TEST_F(UnitTest, Registry_SQLite_PersistsRecordsAcrossReopen)
     ASSERT_TRUE(std::filesystem::create_directories(storage_path));
     const auto db_path = storage_path / "registry.sqlite";
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA1));
-    const auto transformation_record = makeTransformationRecord("PersistTx", owner_hex);
-    const auto condition_record = makeConditionRecord("PersistCond", owner_hex);
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA1));
+    const auto transformation_record = makeTransformationRecord("PersistTx", author_hex);
+    const auto condition_record = makeConditionRecord("PersistCond", author_hex);
 
-    ConnectorRecord connector_record = makeConnectorRecord("PersistConnector", owner_hex);
+    ConnectorRecord connector_record = makeConnectorRecord("PersistConnector", author_hex);
     addConnectorDimension(connector_record, "", "PersistTx");
     connector_record.mutable_connector()->set_condition_name("PersistCond");
 
@@ -393,19 +396,19 @@ TEST_F(UnitTest, Registry_SQLite_PersistsRecordsAcrossReopen)
         const auto transformation_handle = runAwaitable(io_context, registry.getTransformationRecordHandle("PersistTx"));
         ASSERT_TRUE(transformation_handle.has_value());
         ASSERT_TRUE(*transformation_handle);
-        EXPECT_EQ((*transformation_handle)->owner(), owner_hex);
+        EXPECT_EQ((*transformation_handle)->author(), author_hex);
         EXPECT_EQ((*transformation_handle)->transformation().name(), "PersistTx");
 
         const auto condition_handle = runAwaitable(io_context, registry.getConditionRecordHandle("PersistCond"));
         ASSERT_TRUE(condition_handle.has_value());
         ASSERT_TRUE(*condition_handle);
-        EXPECT_EQ((*condition_handle)->owner(), owner_hex);
+        EXPECT_EQ((*condition_handle)->author(), author_hex);
         EXPECT_EQ((*condition_handle)->condition().name(), "PersistCond");
 
         const auto connector_handle = runAwaitable(io_context, registry.getConnectorRecordHandle("PersistConnector"));
         ASSERT_TRUE(connector_handle.has_value());
         ASSERT_TRUE(*connector_handle);
-        EXPECT_EQ((*connector_handle)->owner(), owner_hex);
+        EXPECT_EQ((*connector_handle)->author(), author_hex);
         EXPECT_EQ((*connector_handle)->connector().name(), "PersistConnector");
 
         const auto format_hash = runAwaitable(io_context, registry.getFormatHash("PersistConnector"));
@@ -420,13 +423,13 @@ TEST_F(UnitTest, SQLiteRegistryStore_CheckpointWal_TruncatePersistsAndShrinksWal
     ASSERT_TRUE(std::filesystem::create_directories(storage_path));
     const auto db_path = storage_path / "registry.sqlite";
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xC1));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xC1));
     {
         registry::SQLiteRegistryStore store(db_path.string());
         for(int i = 0; i < 96; ++i)
         {
             const auto name = std::format("WalTx{}", i);
-            auto record = makeTransformationRecord(name, owner_hex, "return x + 1;");
+            auto record = makeTransformationRecord(name, author_hex, "return x + 1;");
             ASSERT_TRUE(store.addTransformation(makeAddressFromByte(static_cast<std::uint8_t>(0x10 + (i % 20))), record));
         }
 
@@ -453,7 +456,7 @@ TEST_F(UnitTest, SQLiteRegistryStore_CheckpointWal_TruncatePersistsAndShrinksWal
         const auto handle = runAwaitable(io_context, registry.getTransformationRecordHandle("WalTx95"));
         ASSERT_TRUE(handle.has_value());
         ASSERT_TRUE(*handle);
-        EXPECT_EQ((*handle)->owner(), owner_hex);
+        EXPECT_EQ((*handle)->author(), author_hex);
     }
 }
 
@@ -467,8 +470,8 @@ TEST_F(UnitTest, Registry_CheckpointWal_PassiveReturnsTrue)
     asio::io_context io_context;
     registry::Registry registry(io_context, db_path.string());
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xC2));
-    const auto record = makeTransformationRecord("PassiveCheckpointTx", owner_hex, "return x;");
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xC2));
+    const auto record = makeTransformationRecord("PassiveCheckpointTx", author_hex, "return x;");
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformation(makeAddressFromByte(0x55), record)));
 
     EXPECT_TRUE(runAwaitable(io_context, registry.checkpointWal(storage::sqlite::WalCheckpointMode::PASSIVE)).ok);
@@ -479,12 +482,12 @@ TEST_F(UnitTest, API_ReadEndpoints_ReturnFromDbWithoutEvmDeployment)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xB1));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xB1));
 
-    const auto transformation_record = makeTransformationRecord("DbOnlyTx", owner_hex, "return x + 1;");
-    const auto condition_record = makeConditionRecord("DbOnlyCond", owner_hex, "return args[0] > 0;");
+    const auto transformation_record = makeTransformationRecord("DbOnlyTx", author_hex, "return x + 1;");
+    const auto condition_record = makeConditionRecord("DbOnlyCond", author_hex, "return args[0] > 0;");
 
-    ConnectorRecord connector_record = makeConnectorRecord("DbOnlyConnector", owner_hex);
+    ConnectorRecord connector_record = makeConnectorRecord("DbOnlyConnector", author_hex);
     addConnectorDimension(connector_record, "", "DbOnlyTx");
     connector_record.mutable_connector()->set_condition_name("DbOnlyCond");
 
@@ -507,7 +510,7 @@ TEST_F(UnitTest, API_ReadEndpoints_ReturnFromDbWithoutEvmDeployment)
         const auto body = json::parse(response.getBody(), nullptr, false);
         ASSERT_FALSE(body.is_discarded());
         EXPECT_EQ(body["name"], "DbOnlyTx");
-        EXPECT_EQ(body["owner"], owner_hex);
+        EXPECT_EQ(body["author"], author_hex);
         EXPECT_EQ(body["address"], "0x0");
     }
 
@@ -526,7 +529,7 @@ TEST_F(UnitTest, API_ReadEndpoints_ReturnFromDbWithoutEvmDeployment)
         const auto body = json::parse(response.getBody(), nullptr, false);
         ASSERT_FALSE(body.is_discarded());
         EXPECT_EQ(body["name"], "DbOnlyCond");
-        EXPECT_EQ(body["owner"], owner_hex);
+        EXPECT_EQ(body["author"], author_hex);
         EXPECT_EQ(body["address"], "0x0");
     }
 
@@ -545,7 +548,7 @@ TEST_F(UnitTest, API_ReadEndpoints_ReturnFromDbWithoutEvmDeployment)
         const auto body = json::parse(response.getBody(), nullptr, false);
         ASSERT_FALSE(body.is_discarded());
         EXPECT_EQ(body["name"], "DbOnlyConnector");
-        EXPECT_EQ(body["owner"], owner_hex);
+        EXPECT_EQ(body["author"], author_hex);
         EXPECT_EQ(body["address"], "0x0");
         ASSERT_TRUE(body.contains("format_hash"));
         EXPECT_TRUE(body["format_hash"].is_string());
@@ -557,17 +560,16 @@ TEST_F(UnitTest, API_ReadEndpoints_TransformationAndConditionCarryStoredRuntimeC
 {
     asio::io_context io_context;
     registry::Registry registry(io_context);
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xB2));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xB2));
 
     const std::vector<std::uint8_t> code{0x60, 0x01, 0x60, 0x02, 0x01};
-    const std::string code_hash = chain::bytes32ToHex(chain::keccakBytes(code.data(), code.size()));
     registry::EntitySource source;
-    source.runtime_code_hash = code_hash;
+    source.content_hash = chain::bytes32ToHex(chain::keccakString("coded content"));
 
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformationVersion(
-        source, makeAddressFromByte(0x31), makeTransformationRecord("CodedTx", owner_hex, "return x + 1;"))));
+        source, makeAddressFromByte(0x31), makeTransformationRecord("CodedTx", author_hex, "return x + 1;"))));
     ASSERT_TRUE(runAwaitable(io_context, registry.addConditionVersion(
-        source, makeAddressFromByte(0x32), makeConditionRecord("CodedCond", owner_hex, "return args[0] > 0;"))));
+        source, makeAddressFromByte(0x32), makeConditionRecord("CodedCond", author_hex, "return args[0] > 0;"))));
 
     const auto get = [&](const std::string & kind, const std::string & name)
     {
@@ -591,7 +593,7 @@ TEST_F(UnitTest, API_ReadEndpoints_TransformationAndConditionCarryStoredRuntimeC
     EXPECT_TRUE(uncoded_transformation["runtime_code"].is_null());
     EXPECT_TRUE(uncoded_condition["runtime_code"].is_null());
 
-    ASSERT_TRUE(runAwaitable(io_context, registry.putRuntimeCode(code_hash, code)));
+    ASSERT_TRUE(runAwaitable(io_context, registry.putRuntimeCode(source.content_hash, code)));
     EXPECT_EQ(get("transformation", "CodedTx")["runtime_code"], "0x6001600201");
     EXPECT_EQ(get("condition", "CodedCond")["runtime_code"], "0x6001600201");
 }
@@ -602,42 +604,42 @@ TEST_F(UnitTest, Registry_SourceSelectionRefreshesCachesAndNameAdmission)
     registry::Registry registry(io);
     const registry::EntitySource first{.source_id = "eip155:1:first"};
     const registry::EntitySource second{.source_id = "eip155:1:second"};
-    const auto first_owner = chain::addressToHex(makeAddressFromByte(0x41));
-    const auto second_owner = chain::addressToHex(makeAddressFromByte(0x42));
-    const auto add = [&](const registry::EntitySource & source, const std::string & owner, int dimensions)
+    const auto first_author = chain::addressToHex(makeAddressFromByte(0x41));
+    const auto second_author = chain::addressToHex(makeAddressFromByte(0x42));
+    const auto add = [&](const registry::EntitySource & source, const std::string & author, int dimensions)
     {
         ASSERT_TRUE(runAwaitable(io, registry.addTransformationVersion(
-            source, {}, makeTransformationRecord("ScopedTx", owner))));
+            source, {}, makeTransformationRecord("ScopedTx", author))));
         ASSERT_TRUE(runAwaitable(io, registry.addConditionVersion(
-            source, {}, makeConditionRecord("ScopedCondition", owner))));
-        auto connector = makeConnectorRecord("ScopedConnector", owner);
+            source, {}, makeConditionRecord("ScopedCondition", author))));
+        auto connector = makeConnectorRecord("ScopedConnector", author);
         for(int i = 0; i < dimensions; ++i) addConnectorDimension(connector, "", "");
         ASSERT_TRUE(runAwaitable(io, registry.addConnectorVersion(source, {}, connector)));
     };
-    const auto expectOwner = [&](const std::string & owner)
+    const auto expectAuthor = [&](const std::string & author)
     {
         const auto connector = runAwaitable(io, registry.getConnectorRecordHandle("ScopedConnector"));
         const auto transformation = runAwaitable(io, registry.getTransformationRecordHandle("ScopedTx"));
         const auto condition = runAwaitable(io, registry.getConditionRecordHandle("ScopedCondition"));
         ASSERT_TRUE(connector && transformation && condition);
-        EXPECT_EQ(chain::normalizeHex((*connector)->owner()), owner);
-        EXPECT_EQ(chain::normalizeHex((*transformation)->owner()), owner);
-        EXPECT_EQ(chain::normalizeHex((*condition)->owner()), owner);
+        EXPECT_EQ(chain::normalizeHex((*connector)->author()), author);
+        EXPECT_EQ(chain::normalizeHex((*transformation)->author()), author);
+        EXPECT_EQ(chain::normalizeHex((*condition)->author()), author);
     };
 
     ASSERT_TRUE(runAwaitable(io, registry.selectRemoteSource(first.source_id)));
-    add(first, first_owner, 1);
+    add(first, first_author, 1);
     const auto first_format = runAwaitable(io, registry.getFormatHash("ScopedConnector"));
     ASSERT_TRUE(first_format);
-    add(second, second_owner, 2);
-    expectOwner(first_owner);
+    add(second, second_author, 2);
+    expectAuthor(first_author);
     EXPECT_EQ(runAwaitable(io, registry.getFormatHash("ScopedConnector")), first_format);
     ASSERT_TRUE(runAwaitable(io, registry.addTransformationVersion(
-        first, {}, makeTransformationRecord("RetainedTx", first_owner))));
+        first, {}, makeTransformationRecord("RetainedTx", first_author))));
     ASSERT_TRUE(runAwaitable(io, admitLocalEntityName(registry, nullptr, pt::EntityKind::TRANSFORMATION, "RetainedTx")));
 
     ASSERT_TRUE(runAwaitable(io, registry.selectRemoteSource(second.source_id)));
-    expectOwner(second_owner);
+    expectAuthor(second_author);
     const auto second_format = runAwaitable(io, registry.getFormatHash("ScopedConnector"));
     ASSERT_TRUE(second_format);
     EXPECT_NE(second_format, first_format);
@@ -645,8 +647,8 @@ TEST_F(UnitTest, Registry_SourceSelectionRefreshesCachesAndNameAdmission)
     EXPECT_FALSE(runAwaitable(io, admitLocalEntityName(registry, nullptr, pt::EntityKind::TRANSFORMATION, "RetainedTx")));
 
     // Projection can write another deployment without changing the selected records.
-    add(first, first_owner, 1);
-    expectOwner(second_owner);
+    add(first, first_author, 1);
+    expectAuthor(second_author);
     EXPECT_EQ(runAwaitable(io, registry.getFormatHash("ScopedConnector")), second_format);
 
     ASSERT_TRUE(runAwaitable(io, registry.selectRemoteSource("")));
@@ -655,7 +657,7 @@ TEST_F(UnitTest, Registry_SourceSelectionRefreshesCachesAndNameAdmission)
     EXPECT_FALSE(runAwaitable(io, registry.hasCondition("ScopedCondition")));
     EXPECT_FALSE(runAwaitable(io, registry.getFormatHash("ScopedConnector")));
     ASSERT_TRUE(runAwaitable(io, registry.selectRemoteSource(first.source_id)));
-    expectOwner(first_owner);
+    expectAuthor(first_author);
     EXPECT_TRUE(runAwaitable(io, registry.getTransformationRecordHandle("RetainedTx")));
 }
 
@@ -676,6 +678,7 @@ TEST_F(UnitTest, API_Simulate_MissingConnectorReturnsNotFound)
 
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     auto request = makeExecuteRequest("MissingConnector");
     const auto response = runAwaitable(
@@ -736,6 +739,7 @@ TEST_F(UnitTest, API_PostConnector_DeploysMissingTransformationDependencyFromDb)
 
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     http::Request request;
     request.setMethod(http::Method::POST)
@@ -763,7 +767,7 @@ TEST_F(UnitTest, API_PostConnector_DeploysMissingTransformationDependencyFromDb)
     const auto body = json::parse(response.getBody(), nullptr, false);
     ASSERT_FALSE(body.is_discarded());
     EXPECT_EQ(body["name"], "connector_with_mul");
-    EXPECT_EQ(body["owner"], chain::normalizeHex(caller_hex));
+    EXPECT_EQ(body["author"], chain::normalizeHex(caller_hex));
 
     const auto contains_tx_after = containsTransformation(io_context, evm_instance, "mul");
     ASSERT_TRUE(contains_tx_after.has_value());
@@ -809,6 +813,7 @@ TEST_F(UnitTest, API_PostConnector_MissingTransformationDependencyReturnsBadRequ
 
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     http::Request request;
     request.setMethod(http::Method::POST)
@@ -856,6 +861,7 @@ TEST_F(UnitTest, API_PostConnector_DuplicateAfterRestartReturnsAlreadyRegistered
 
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     Connector connector;
     connector.set_name("connector_dup_restart");
@@ -900,7 +906,7 @@ TEST_F(UnitTest, API_PostConnector_DuplicateAfterRestartReturnsAlreadyRegistered
         const auto body = json::parse(response.getBody(), nullptr, false);
         ASSERT_FALSE(body.is_discarded());
         EXPECT_EQ(body["name"], "connector_dup_restart");
-        EXPECT_EQ(body["owner"], chain::normalizeHex(caller_hex));
+        EXPECT_EQ(body["author"], chain::normalizeHex(caller_hex));
     }
 
     {
@@ -967,6 +973,7 @@ TEST_F(UnitTest, API_PostTransformation_DuplicateAfterRestartReturnsAlreadyRegis
 
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     Transformation transformation;
     transformation.set_name("tx_dup_restart");
@@ -1011,7 +1018,7 @@ TEST_F(UnitTest, API_PostTransformation_DuplicateAfterRestartReturnsAlreadyRegis
         const auto body = json::parse(response.getBody(), nullptr, false);
         ASSERT_FALSE(body.is_discarded());
         EXPECT_EQ(body["name"], "tx_dup_restart");
-        EXPECT_EQ(body["owner"], chain::normalizeHex(caller_hex));
+        EXPECT_EQ(body["author"], chain::normalizeHex(caller_hex));
     }
 
     {
@@ -1083,6 +1090,7 @@ TEST_F(UnitTest, API_PostTransformation_StorageAdmissionRefusalReturnsInsufficie
     const chain::Address caller = makeAddressFromByte(0x5D);
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     Transformation transformation;
     transformation.set_name("tx_storage_refused");
@@ -1121,6 +1129,57 @@ TEST_F(UnitTest, API_PostTransformation_StorageAdmissionRefusalReturnsInsufficie
     EXPECT_FALSE(std::filesystem::exists(storage_path / "transformations" / "tx_storage_refused.json"));
 }
 
+// Without the in-process EVM event source a created entity would never reach the registry, so
+// creation is refused before anything is stored.
+TEST_F(UnitTest, API_PostEntity_IsForbiddenWithoutTheLocalEventSource)
+{
+    const auto storage_path = makeTestPath("post_entity_without_local_source");
+    PathScope storage_scope(storage_path);
+    ASSERT_TRUE(prepareStorageLayout(storage_path));
+
+    config::Config cfg;
+    cfg.storage_path = storage_path;
+
+    asio::io_context io_context;
+    registry::Registry registry(io_context, (storage_path / "registry.sqlite").string());
+    auth::AuthManager auth_manager(io_context);
+    evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.run();
+
+    const auto request = [&](const std::string & path, const std::string & body)
+    {
+        http::Request created;
+        created.setMethod(http::Method::POST)
+               .setPath(http::URL(path))
+               .setVersion("HTTP/1.1")
+               .setBody(body)
+               .setHeader(http::Header::Authorization,
+                   std::format("Bearer {}", auth_manager.generateAccessToken(makeAddressFromByte(0x5E))));
+        return created;
+    };
+    const auto expectForbidden = [](const http::Response & response)
+    {
+        EXPECT_EQ(response.getCode(), http::Code::Forbidden);
+        const auto body = json::parse(response.getBody(), nullptr, false);
+        ASSERT_FALSE(body.is_discarded());
+        EXPECT_EQ(body["message"], "Entity creation is disabled on this server");
+    };
+
+    expectForbidden(runAwaitable(io_context, POST_transformation(
+        request("/transformation", R"({"name":"tx_no_local_source","sol_src":"return x;"})"),
+        {}, {}, auth_manager, registry, evm_instance, cfg)));
+    expectForbidden(runAwaitable(io_context, POST_condition(
+        request("/condition", R"({"name":"cond_no_local_source","sol_src":"return true;"})"),
+        {}, {}, auth_manager, registry, evm_instance, cfg)));
+    expectForbidden(runAwaitable(io_context, POST_connector(
+        request("/connector", R"({"name":"conn_no_local_source","dimensions":[{}]})"),
+        {}, {}, auth_manager, registry, evm_instance, cfg)));
+
+    EXPECT_FALSE(std::filesystem::exists(storage_path / "transformations" / "tx_no_local_source.json"));
+    EXPECT_FALSE(std::filesystem::exists(storage_path / "conditions" / "cond_no_local_source.json"));
+    EXPECT_FALSE(std::filesystem::exists(storage_path / "connectors" / "conn_no_local_source.json"));
+}
+
 TEST_F(UnitTest, API_PostCondition_DuplicateAfterRestartReturnsAlreadyRegistered)
 {
     ASSERT_TRUE(std::filesystem::exists(solcPath())) << std::format("Missing Solidity compiler at '{}'", solcPath().string());
@@ -1136,6 +1195,7 @@ TEST_F(UnitTest, API_PostCondition_DuplicateAfterRestartReturnsAlreadyRegistered
 
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     Condition condition;
     condition.set_name("cond_dup_restart");
@@ -1180,7 +1240,7 @@ TEST_F(UnitTest, API_PostCondition_DuplicateAfterRestartReturnsAlreadyRegistered
         const auto body = json::parse(response.getBody(), nullptr, false);
         ASSERT_FALSE(body.is_discarded());
         EXPECT_EQ(body["name"], "cond_dup_restart");
-        EXPECT_EQ(body["owner"], chain::normalizeHex(caller_hex));
+        EXPECT_EQ(body["author"], chain::normalizeHex(caller_hex));
     }
 
     {
@@ -1247,10 +1307,10 @@ TEST_F(UnitTest, API_Simulate_LazilyDeploysConnectorClosureFromDb)
     evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     io_context.run();
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x54));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x54));
 
-    const auto transformation_record = makeTransformationRecord("LazyTx", owner_hex);
-    ConnectorRecord connector_record = makeConnectorRecord("LazyConnector", owner_hex);
+    const auto transformation_record = makeTransformationRecord("LazyTx", author_hex);
+    ConnectorRecord connector_record = makeConnectorRecord("LazyConnector", author_hex);
     addConnectorDimension(connector_record, "", "LazyTx");
 
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformation(makeAddressFromByte(0x31), transformation_record)));
@@ -1268,6 +1328,7 @@ TEST_F(UnitTest, API_Simulate_LazilyDeploysConnectorClosureFromDb)
 
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     auto request = makeExecuteRequest("LazyConnector");
     const auto response = runAwaitable(
@@ -1292,6 +1353,33 @@ TEST_F(UnitTest, API_Simulate_LazilyDeploysConnectorClosureFromDb)
     const auto contains_connector_after = containsConnector(io_context, evm_instance, "LazyConnector");
     ASSERT_TRUE(contains_connector_after.has_value());
     EXPECT_TRUE(*contains_connector_after);
+
+    // Deploying names the address the connector is selected at, which the runner then resolves:
+    // both calls of executeAll run in one EVM step, in order.
+    const auto selected = runAwaitable(io_context,
+        loader::ensureConnectorDeployed(evm_instance, registry, "LazyConnector", storage_path));
+    ASSERT_TRUE(selected.has_value());
+    auto resolve = chain::constructSelector("resolve(uint8,string)");
+    const auto key = pt::abi::encodeTuple({
+        pt::abi::uintComponent(static_cast<unsigned>(pt::EntityKind::CONNECTOR)), pt::abi::stringComponent("LazyConnector")});
+    resolve.insert(resolve.end(), key.begin(), key.end());
+    const auto results = runAwaitable(io_context, evm_instance.executeAll({
+        {.sender = evm_instance.getRunnerAddress(), .recipient = evm_instance.getRegistryAddress(),
+            .input = resolve, .gas_limit = evm::DEFAULT_GAS_LIMIT},
+        {.sender = evm_instance.getRunnerAddress(), .recipient = chain::Address{}, .input = resolve,
+            .gas_limit = evm::DEFAULT_GAS_LIMIT}}));
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_TRUE(results[0].has_value());
+    EXPECT_EQ(chain::readAddressWord(*results[0]), selected);
+    ASSERT_FALSE(results[1].has_value());
+    EXPECT_EQ(results[1].error().kind, chain::ExecuteError::Kind::INVALID_INPUT);
+
+    // The run has the gas cap of POST /execute: under too small a cap it is refused.
+    cfg.execute.max_gas = 5'000;
+    const auto capped = runAwaitable(io_context, POST_simulate(
+        makeExecuteRequest("LazyConnector"), {}, {}, registry, evm_instance, cfg));
+    ASSERT_EQ(capped.getCode(), http::Code::BadRequest) << capped.getBody();
+    EXPECT_NE(capped.getBody().find("gas cap of 5000"), std::string::npos) << capped.getBody();
 }
 
 TEST_F(UnitTest, API_Simulate_BrokenDbDependencyReturnsInvariantError)
@@ -1304,10 +1392,10 @@ TEST_F(UnitTest, API_Simulate_BrokenDbDependencyReturnsInvariantError)
     ASSERT_TRUE(prepareStorageLayout(storage_path));
     const auto db_path = storage_path / "registry.sqlite";
 
-    const chain::Address owner = makeAddressFromByte(0x61);
-    const std::string owner_hex = evmc::hex(owner);
+    const chain::Address author = makeAddressFromByte(0x61);
+    const std::string author_hex = evmc::hex(author);
 
-    ConnectorRecord broken_connector = makeConnectorRecord("BrokenConnector", owner_hex);
+    ConnectorRecord broken_connector = makeConnectorRecord("BrokenConnector", author_hex);
     addConnectorDimension(broken_connector, "", "MissingTx");
 
     {
@@ -1324,6 +1412,7 @@ TEST_F(UnitTest, API_Simulate_BrokenDbDependencyReturnsInvariantError)
 
     config::Config cfg;
     cfg.storage_path = storage_path;
+    cfg.chain_ingestion.use_local_evm_source = true;
 
     auto request = makeExecuteRequest("BrokenConnector");
     const auto response = runAwaitable(
@@ -1371,14 +1460,14 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
     evm::EVM publisher_evm(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     registry::Registry local_registry(io_context);
     evm::EVM local_evm(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
-    registry::Registry chain_registry(io_context);
+    registry::Registry chain_registry(io_context, (root / "registry.sqlite").string());
     evm::EVM chain_evm(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     io_context.run();
 
-    const std::string owner_hex = chain::addressToHex(makeAddressFromByte(0x56));
+    const std::string author_hex = chain::addressToHex(makeAddressFromByte(0x56));
     // This server only accepts a function body, so its own version adds the 7 in the body.
-    const auto transformation_record = makeTransformationRecord("BiasedTx", owner_hex, "return x + 7;");
-    ConnectorRecord connector_record = makeConnectorRecord("ChainConnector", owner_hex);
+    const auto transformation_record = makeTransformationRecord("BiasedTx", author_hex, "return x + 7;");
+    ConnectorRecord connector_record = makeConnectorRecord("ChainConnector", author_hex);
     addConnectorDimension(connector_record, "", "BiasedTx");
 
     ASSERT_TRUE(runAwaitable(io_context, loader::deployTransformation(
@@ -1395,7 +1484,9 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
         "pragma solidity ^0.8.0;\n"
         "import \"transformation/TransformationBase.sol\";\n"
         "contract BiasedTx is TransformationBase{\n"
-        "constructor(bytes32 contentHash_, bytes32 metadataHash_) TransformationBase(\"BiasedTx\",0, contentHash_, metadataHash_){}\n"
+        "constructor(bytes32 contentHash_) TransformationBase(contentHash_){}\n"
+        + pt::entityIdentityFunction(pt::EntityKind::TRANSFORMATION, "BiasedTx") +
+        "function getArgsCount() public pure override returns (uint32){return 0;}\n"
         "uint256 bias = 7;\n"
         "function _runImpl(uint32 x, uint32 [] memory) internal view virtual override returns (uint32){ return x + uint32(bias); }\n"
         "}",
@@ -1404,24 +1495,22 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
     ASSERT_TRUE(biased.has_value()) << biased.error().message;
     loader::PreparedPublication biased_publication = *transformation_publication;
     biased_publication.creation_code = biased->creation_code;
-    biased_publication.runtime_code = biased->runtime_code;
     const auto & content_hash = biased_publication.publication.content_hash;
-    const auto & metadata_hash = biased_publication.publication.metadata_hash;
     biased_publication.creation_code.insert(biased_publication.creation_code.end(), content_hash.bytes, content_hash.bytes + 32);
-    biased_publication.creation_code.insert(biased_publication.creation_code.end(), metadata_hash.bytes, metadata_hash.bytes + 32);
-    const auto publisher_owner = *evmc::from_hex<chain::Address>(owner_hex);
-    auto clear = chain::constructSelector("clear(uint8,string)");
-    const auto clear_args = pt::abi::encodeTuple({pt::abi::uintComponent(1), pt::abi::stringComponent("BiasedTx")});
-    clear.insert(clear.end(), clear_args.begin(), clear_args.end());
-    ASSERT_TRUE(runAwaitable(io_context, publisher_evm.execute(publisher_owner, publisher_evm.getRegistryAddress(),
-        clear, evm::DEFAULT_GAS_LIMIT, 0)));
-    ASSERT_TRUE(runAwaitable(io_context, publisher_evm.execute(publisher_owner, publisher_evm.getRegistryAddress(),
-        pt::encodePublishCall(biased_publication.creation_code, biased_publication.publication), evm::DEFAULT_GAS_LIMIT, 0)));
     const auto connector_publication = runAwaitable(io_context, loader::prepareConnectorPublication(
-        publisher_evm, connector_record, publisher_storage, makeAddressFromByte(0xAB)));
+        publisher_evm, connector_record, publisher_storage));
     ASSERT_TRUE(connector_publication.has_value());
+    const auto published_connector = runAwaitable(io_context, loader::deployConnector(
+        publisher_evm, publisher_registry, connector_record, publisher_storage));
+    ASSERT_TRUE(published_connector);
+    const auto connector_runtime = runAwaitable(io_context, publisher_evm.getCode(*published_connector));
+    const auto clone = pt::decodeConnectorClone(connector_runtime);
+    ASSERT_TRUE(clone);
+    ASSERT_EQ(clone->dependencies.size(), 1u);
+
 
     config::Config cfg;
+    cfg.chain_ingestion.use_local_evm_source = true;
     const auto simulate = [&](registry::Registry & registry, evm::EVM & evm, const std::filesystem::path & storage)
     {
         cfg.storage_path = storage;
@@ -1446,9 +1535,6 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
             .chain_namespace = "eip155:1",
             .registry_address = "0x00000000000000000000000000000000000000ab",
             .content_hash = chain::bytes32ToHex(prepared.publication.content_hash),
-            .metadata_hash = chain::bytes32ToHex(prepared.publication.metadata_hash),
-            .runtime_code_hash = chain::bytes32ToHex(
-                chain::keccakBytes(prepared.runtime_code.data(), prepared.runtime_code.size())),
             .block_hash = "0x" + std::string(64, 'c'),
             .log_index = log_index};
     };
@@ -1462,29 +1548,140 @@ TEST_F(UnitTest, API_Simulate_ReplaysChainEntitiesWithTheirConstructorState)
         chainSource(*connector_publication, 3), connector_address, connector_record)));
     ASSERT_FALSE(runAwaitable(io_context, chain_registry.hasLocalEntity(pt::EntityKind::CONNECTOR, "ChainConnector")));
 
-    // Without creation code an entity's constructor state cannot be reproduced.
+    const std::string source_id = chainSource(*connector_publication, 3).source_id;
     const auto incomplete = simulate(chain_registry, chain_evm, chain_storage);
     EXPECT_EQ(incomplete.getCode(), http::Code::ServiceUnavailable);
-    EXPECT_NE(incomplete.getBody().find("transformation 'BiasedTx': its creation code could not be rebuilt and proven"), std::string::npos)
-        << incomplete.getBody();
+    EXPECT_NE(incomplete.getBody().find("no verified creation code"), std::string::npos);
 
-    const std::string source_id = chainSource(*connector_publication, 3).source_id;
+    std::vector<std::uint8_t> args(connector_runtime.begin() + 45, connector_runtime.end());
+    std::copy_n(transformation_address.bytes, 20, args.begin() + clone->dependencies_offset - 45 + 1);
+    ASSERT_TRUE(runAwaitable(io_context, chain_registry.putChainCreationCode(source_id, connector_address,
+        pt::connectorCloneCode(clone->implementation, args))));
+    const auto missing_dependency = simulate(chain_registry, chain_evm, chain_storage);
+    EXPECT_EQ(missing_dependency.getCode(), http::Code::ServiceUnavailable);
+    EXPECT_NE(missing_dependency.getBody().find("no verified creation code"), std::string::npos);
     ASSERT_TRUE(runAwaitable(io_context, chain_registry.putChainCreationCode(
         source_id, transformation_address, biased_publication.creation_code)));
+    const auto implementation = publisher_evm.connectorContract();
+    ASSERT_TRUE(implementation);
     ASSERT_TRUE(runAwaitable(io_context, chain_registry.putChainCreationCode(
-        source_id, connector_address, connector_publication->creation_code)));
-    const auto missing_artifact = simulate(chain_registry, chain_evm, chain_storage);
-    EXPECT_EQ(missing_artifact.getCode(), http::Code::ServiceUnavailable);
-    EXPECT_NE(missing_artifact.getBody().find("connector artifact"), std::string::npos);
-    ASSERT_TRUE(runAwaitable(io_context, chain_registry.putArtifact(
-        connector_publication->content_hash, connector_publication->artifact_bytes)));
+        source_id, clone->implementation, implementation->creation_code)));
     const auto from_chain = simulate(chain_registry, chain_evm, chain_storage);
     ASSERT_EQ(from_chain.getCode(), http::Code::OK) << from_chain.getBody();
     EXPECT_EQ(from_chain.getBody(), local.getBody());
 
+    // The original pin survives a different version stored under the same name and a restart.
+    auto replacement = chain_transformation;
+    replacement.mutable_transformation()->set_args_count(1);
+    auto replacement_source = chainSource(biased_publication, 4);
+    replacement_source.content_hash = "0x" + std::string(64, 'd');
+    ASSERT_TRUE(runAwaitable(io_context, chain_registry.addTransformationVersion(
+        replacement_source, makeAddressFromByte(0x73), replacement)));
+    registry::Registry reopened(io_context, (root / "registry.sqlite").string());
+    evm::EVM restarted(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
+    io_context.restart();
+    io_context.run();
+    const auto after_restart = simulate(reopened, restarted, chain_storage);
+    ASSERT_EQ(after_restart.getCode(), http::Code::OK) << after_restart.getBody();
+    EXPECT_EQ(after_restart.getBody(), from_chain.getBody());
+
     // Nothing was compiled for the chain entities.
     EXPECT_FALSE(std::filesystem::exists(chain_storage / "transformations" / "build" / "BiasedTx.bin"));
     EXPECT_FALSE(std::filesystem::exists(chain_storage / "connectors" / "build" / "ChainConnector.bin"));
+}
+
+TEST_F(UnitTest, API_Simulate_ReplaysArchivedCompositeBindingsWithoutCurrentDependencies)
+{
+    const auto root = makeTestPath("archived_composite_bindings");
+    PathScope cleanup(root);
+    const auto storage = root / "storage";
+    ASSERT_TRUE(prepareStorageLayout(storage));
+    asio::io_context io;
+    const auto author = makeAddressFromByte(0x57);
+    const auto author_hex = chain::addressToHex(author);
+    const auto db = (root / "registry.sqlite").string();
+    const std::string source_id = "eip155:1:archive";
+    config::Config cfg;
+    cfg.storage_path = storage;
+    cfg.chain_ingestion.use_local_evm_source = true;
+    std::string expected;
+    {
+        registry::Registry registry(io, db);
+        evm::EVM publisher(io, EVMC_SHANGHAI, solcPath(), ptPath());
+        io.run();
+        const auto transform = makeTransformationRecord("ArchiveStep", author_hex, "return x + 1;");
+        const auto condition = makeConditionRecord("ArchiveGate", author_hex, "return true;");
+        const auto tx = runAwaitable(io, loader::deployTransformation(publisher, registry, transform, storage));
+        const auto gate = runAwaitable(io, loader::deployCondition(publisher, registry, condition, storage));
+        ASSERT_TRUE(tx);
+        ASSERT_TRUE(gate);
+        const auto prepared_tx = runAwaitable(io, loader::prepareTransformationPublication(publisher, transform, storage));
+        const auto prepared_gate = runAwaitable(io, loader::prepareConditionPublication(publisher, condition, storage));
+        ASSERT_TRUE(prepared_tx);
+        ASSERT_TRUE(prepared_gate);
+        ASSERT_TRUE(runAwaitable(io, registry.putChainCreationCode(source_id, *tx, prepared_tx->creation_code)));
+        ASSERT_TRUE(runAwaitable(io, registry.putChainCreationCode(source_id, *gate, prepared_gate->creation_code)));
+        ASSERT_TRUE(runAwaitable(io, registry.addTransformation(*tx, transform)));
+        ASSERT_TRUE(runAwaitable(io, registry.addCondition(*gate, condition)));
+
+        auto leaf = makeConnectorRecord("ArchiveLeaf", author_hex);
+        addConnectorDimension(leaf, "", "ArchiveStep");
+        leaf.mutable_connector()->set_condition_name("ArchiveGate");
+        auto replacement = makeConnectorRecord("ArchiveReplacement", author_hex);
+        addConnectorDimension(replacement, "", "ArchiveStep");
+        addConnectorDimension(replacement, "", "ArchiveStep");
+        auto composite = makeConnectorRecord("ArchiveComposite", author_hex);
+        addConnectorDimension(composite, "ArchiveLeaf", "ArchiveStep", {{"0", "ArchiveReplacement"}});
+        auto top = makeConnectorRecord("ArchiveTop", author_hex);
+        addConnectorDimension(top, "ArchiveComposite", "ArchiveStep");
+        addConnectorDimension(top, "ArchiveComposite", "ArchiveStep");
+        for(const auto & record : {leaf, replacement, composite, top})
+        {
+            const auto address = runAwaitable(io, loader::deployConnector(publisher, registry, record, storage));
+            ASSERT_TRUE(address);
+            const auto code = runAwaitable(io, publisher.getCode(*address));
+            const auto clone = pt::decodeConnectorClone(code);
+            ASSERT_TRUE(clone);
+            ASSERT_TRUE(runAwaitable(io, registry.putChainCreationCode(source_id, *address,
+                pt::connectorCloneCode(clone->implementation, std::span<const std::uint8_t>(code).subspan(45)))));
+            const auto implementation = publisher.connectorContract();
+            ASSERT_TRUE(implementation);
+            ASSERT_TRUE(runAwaitable(io, registry.putChainCreationCode(source_id, clone->implementation, implementation->creation_code)));
+            if(record.connector().name() != "ArchiveTop")
+                ASSERT_TRUE(runAwaitable(io, registry.addConnector(*address, record)));
+            else
+            {
+                const auto prepared = runAwaitable(io, loader::prepareConnectorPublication(publisher, record, storage));
+                ASSERT_TRUE(prepared);
+                registry::EntitySource source;
+                source.source_id = source_id;
+                source.content_hash = prepared->content_hash;
+                ASSERT_TRUE(runAwaitable(io, registry.addConnectorVersion(source, *address, record)));
+            }
+        }
+        const auto original = generateParticles(io, publisher, author, publisher.getRunnerAddress(),
+            publisher.getRegistryAddress(), "ArchiveTop", 8, {{0, 0, 0}});
+        ASSERT_TRUE(original);
+        const auto original_json = parse::parseToJson(*original, parse::use_json);
+        ASSERT_TRUE(original_json);
+        expected = original_json->dump();
+        const auto response = runAwaitable(io, POST_simulate(makeExecuteRequest("ArchiveTop"), {}, {}, registry, publisher, cfg));
+        ASSERT_EQ(response.getCode(), http::Code::OK) << response.getBody();
+        EXPECT_EQ(response.getBody(), expected);
+    }
+    // The archive alone answers for the dependencies.
+    ASSERT_TRUE(executeSqlScript(root / "registry.sqlite",
+        "DELETE FROM connectors WHERE source_id='local';"
+        "DELETE FROM format_members WHERE source_id='local';"
+        "DELETE FROM transformations WHERE source_id='local';"
+        "DELETE FROM conditions WHERE source_id='local';"));
+    registry::Registry reopened(io, db);
+    evm::EVM restarted(io, EVMC_SHANGHAI, solcPath(), ptPath());
+    io.restart();
+    io.run();
+    const auto response = runAwaitable(io, POST_simulate(makeExecuteRequest("ArchiveTop"), {}, {}, reopened, restarted, cfg));
+    ASSERT_EQ(response.getCode(), http::Code::OK) << response.getBody();
+    EXPECT_EQ(response.getBody(), expected);
 }
 
 TEST_F(UnitTest, SQLiteRegistryStore_QueryHelpers_PrepareFailureReturnsSafeDefaults)
@@ -1503,13 +1700,10 @@ TEST_F(UnitTest, SQLiteRegistryStore_QueryHelpers_PrepareFailureReturnsSafeDefau
         "DROP TABLE transformations;"
         "DROP TABLE conditions;"
         "DROP TABLE format_members;"
-        "DROP TABLE scalar_labels_by_format;"
-        "DROP TABLE owned_connectors;"
-        "DROP TABLE owned_transformations;"
-        "DROP TABLE owned_conditions;"));
+        "DROP TABLE scalar_labels_by_format;"));
 
     const evmc::bytes32 format_hash{};
-    const chain::Address owner = makeAddressFromByte(0x64);
+    const chain::Address author = makeAddressFromByte(0x64);
 
     EXPECT_FALSE(store.hasConnector("missing"));
     EXPECT_FALSE(store.getConnectorRecordHandle("missing").has_value());
@@ -1528,20 +1722,20 @@ TEST_F(UnitTest, SQLiteRegistryStore_QueryHelpers_PrepareFailureReturnsSafeDefau
     EXPECT_FALSE(store.hasCondition("missing"));
     EXPECT_FALSE(store.getConditionRecordHandle("missing").has_value());
 
-    const auto owned_connectors_page = store.getOwnedConnectorsCursor(owner, std::nullopt, 16);
-    EXPECT_TRUE(owned_connectors_page.entries.empty());
-    EXPECT_FALSE(owned_connectors_page.has_more);
-    EXPECT_FALSE(owned_connectors_page.next_after.has_value());
+    const auto authored_connectors_page = store.getAuthoredConnectorsCursor(author, std::nullopt, 16);
+    EXPECT_TRUE(authored_connectors_page.entries.empty());
+    EXPECT_FALSE(authored_connectors_page.has_more);
+    EXPECT_FALSE(authored_connectors_page.next_after.has_value());
 
-    const auto owned_transformations_page = store.getOwnedTransformationsCursor(owner, std::nullopt, 16);
-    EXPECT_TRUE(owned_transformations_page.entries.empty());
-    EXPECT_FALSE(owned_transformations_page.has_more);
-    EXPECT_FALSE(owned_transformations_page.next_after.has_value());
+    const auto authored_transformations_page = store.getAuthoredTransformationsCursor(author, std::nullopt, 16);
+    EXPECT_TRUE(authored_transformations_page.entries.empty());
+    EXPECT_FALSE(authored_transformations_page.has_more);
+    EXPECT_FALSE(authored_transformations_page.next_after.has_value());
 
-    const auto owned_conditions_page = store.getOwnedConditionsCursor(owner, std::nullopt, 16);
-    EXPECT_TRUE(owned_conditions_page.entries.empty());
-    EXPECT_FALSE(owned_conditions_page.has_more);
-    EXPECT_FALSE(owned_conditions_page.next_after.has_value());
+    const auto authored_conditions_page = store.getAuthoredConditionsCursor(author, std::nullopt, 16);
+    EXPECT_TRUE(authored_conditions_page.entries.empty());
+    EXPECT_FALSE(authored_conditions_page.has_more);
+    EXPECT_FALSE(authored_conditions_page.next_after.has_value());
 }
 
 TEST_F(UnitTest, Loader_StartupImport_DbHitJsonIsNoopAndKeepsFile)
@@ -1559,15 +1753,15 @@ TEST_F(UnitTest, Loader_StartupImport_DbHitJsonIsNoopAndKeepsFile)
     evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     io_context.run();
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x71));
-    const auto db_record = makeTransformationRecord("ImportedTx", owner_hex, "return x;");
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x71));
+    const auto db_record = makeTransformationRecord("ImportedTx", author_hex, "return x;");
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformation(makeAddressFromByte(0x72), db_record)));
 
     const auto contains_before = containsTransformation(io_context, evm_instance, "ImportedTx");
     ASSERT_TRUE(contains_before.has_value());
     EXPECT_FALSE(*contains_before);
 
-    const auto json_record = makeTransformationRecord("ImportedTx", owner_hex, "return x + 99;");
+    const auto json_record = makeTransformationRecord("ImportedTx", author_hex, "return x + 99;");
     const auto json_file_path = storage_path / "transformations" / "ImportedTx.json";
     ASSERT_TRUE(writeJsonRecord(json_file_path, json_record));
 
@@ -1611,15 +1805,15 @@ TEST_F(UnitTest, Loader_StartupImport_DbMissImportsConnectorDependencyChain)
     evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     io_context.run();
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x81));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x81));
 
-    const auto transformation_record = makeTransformationRecord("ImportTx", owner_hex);
-    const auto condition_record = makeConditionRecord("ImportCond", owner_hex, "return true;");
+    const auto transformation_record = makeTransformationRecord("ImportTx", author_hex);
+    const auto condition_record = makeConditionRecord("ImportCond", author_hex, "return true;");
 
-    ConnectorRecord leaf_connector = makeConnectorRecord("ImportLeaf", owner_hex);
+    ConnectorRecord leaf_connector = makeConnectorRecord("ImportLeaf", author_hex);
     addConnectorDimension(leaf_connector, "", "ImportTx");
 
-    ConnectorRecord root_connector = makeConnectorRecord("ImportRoot", owner_hex);
+    ConnectorRecord root_connector = makeConnectorRecord("ImportRoot", author_hex);
     addConnectorDimension(root_connector, "ImportLeaf", "ImportTx");
     root_connector.mutable_connector()->set_condition_name("ImportCond");
 
@@ -1667,8 +1861,8 @@ TEST_F(UnitTest, Loader_StartupImport_UnresolvedDependencySkipsAndDoesNotInsertO
     evm::EVM evm_instance(io_context, EVMC_SHANGHAI, solcPath(), ptPath());
     io_context.run();
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x91));
-    ConnectorRecord broken_connector = makeConnectorRecord("ImportBroken", owner_hex);
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x91));
+    ConnectorRecord broken_connector = makeConnectorRecord("ImportBroken", author_hex);
     addConnectorDimension(broken_connector, "", "MissingImportTx");
     ASSERT_TRUE(writeJsonRecord(storage_path / "connectors" / "ImportBroken.json", broken_connector));
 
@@ -1695,12 +1889,12 @@ TEST_F(UnitTest, Loader_StartupImport_DbCycleDependencyReturnsErrorWithoutCrash)
     ASSERT_TRUE(prepareStorageLayout(storage_path));
     const auto db_path = storage_path / "registry.sqlite";
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA1));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA1));
 
-    ConnectorRecord cycle_a = makeConnectorRecord("ImportCycleA", owner_hex);
+    ConnectorRecord cycle_a = makeConnectorRecord("ImportCycleA", author_hex);
     addConnectorDimension(cycle_a, "ImportCycleB", "");
 
-    ConnectorRecord cycle_b = makeConnectorRecord("ImportCycleB", owner_hex);
+    ConnectorRecord cycle_b = makeConnectorRecord("ImportCycleB", author_hex);
     addConnectorDimension(cycle_b, "ImportCycleA", "");
 
     {
@@ -1711,7 +1905,7 @@ TEST_F(UnitTest, Loader_StartupImport_DbCycleDependencyReturnsErrorWithoutCrash)
         ASSERT_TRUE(store.addConnector(makeAddressFromByte(0xA3), cycle_b, zero_format_hash, empty_labels));
     }
 
-    ConnectorRecord root_connector = makeConnectorRecord("ImportUsesCycle", owner_hex);
+    ConnectorRecord root_connector = makeConnectorRecord("ImportUsesCycle", author_hex);
     addConnectorDimension(root_connector, "ImportCycleA", "");
     ASSERT_TRUE(writeJsonRecord(storage_path / "connectors" / "ImportUsesCycle.json", root_connector));
 

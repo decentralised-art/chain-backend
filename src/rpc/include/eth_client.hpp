@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -141,8 +142,19 @@ namespace dcn::rpc
             // Aborts in-flight requests and fails later ones; used on shutdown.
             void cancel() const;
 
+            // From now on, getCode, call, getStorageAt and estimateGas at "latest" are evaluated
+            // at the highest block passed here, on this client and every copy of it. A
+            // provider that spreads requests over several nodes can otherwise answer from one
+            // that has not reached a block the caller saw mined; that node reports the block
+            // missing, which is retried. Block reads, head reads and fee estimates are left alone.
+            void raiseLatestFloor(std::int64_t block_number) const;
+
         private:
+            // `tag`, or the floor block when `tag` is "latest" and a floor is set.
+            std::string _readTag(std::string_view tag) const;
+
             std::shared_ptr<JsonRpcClient> _client;
+            std::shared_ptr<std::atomic<std::int64_t>> _latest_floor = std::make_shared<std::atomic<std::int64_t>>(0);
     };
 
     // ERC-1967 implementation slot: keccak256("eip1967.proxy.implementation") - 1.

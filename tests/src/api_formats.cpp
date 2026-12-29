@@ -52,30 +52,30 @@ TEST_F(UnitTest, API_Formats_Get_ReturnsPaginatedFormatHashes)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA1));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA1));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x11));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x12));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x11));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x12));
 
     {
-        ConnectorRecord fmt_a = makeConnectorRecord("FMT_A", owner_hex);
+        ConnectorRecord fmt_a = makeConnectorRecord("FMT_A", author_hex);
         addDimension(fmt_a, "TIME");
         addDimension(fmt_a, "PITCH");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0x21), std::move(fmt_a))));
     }
     {
-        ConnectorRecord fmt_b = makeConnectorRecord("FMT_B", owner_hex);
+        ConnectorRecord fmt_b = makeConnectorRecord("FMT_B", author_hex);
         addDimension(fmt_b, "TIME");
         addDimension(fmt_b, "PITCH");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0x22), std::move(fmt_b))));
     }
     {
-        ConnectorRecord fmt_c = makeConnectorRecord("FMT_C", owner_hex);
+        ConnectorRecord fmt_c = makeConnectorRecord("FMT_C", author_hex);
         addDimension(fmt_c, "TIME");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0x23), std::move(fmt_c))));
     }
     {
-        ConnectorRecord fmt_d = makeConnectorRecord("FMT_D", owner_hex);
+        ConnectorRecord fmt_d = makeConnectorRecord("FMT_D", author_hex);
         addDimension(fmt_d, "PITCH");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0x24), std::move(fmt_d))));
     }
@@ -147,17 +147,17 @@ TEST_F(UnitTest, API_Formats_Get_AfterCursorAcceptsTrimmedPrefixedUppercaseHex)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xB1));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x31));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x32));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xB1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x31));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x32));
 
     {
-        ConnectorRecord fmt_a = makeConnectorRecord("FMT_A", owner_hex);
+        ConnectorRecord fmt_a = makeConnectorRecord("FMT_A", author_hex);
         addDimension(fmt_a, "TIME");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0x41), std::move(fmt_a))));
     }
     {
-        ConnectorRecord fmt_b = makeConnectorRecord("FMT_B", owner_hex);
+        ConnectorRecord fmt_b = makeConnectorRecord("FMT_B", author_hex);
         addDimension(fmt_b, "PITCH");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0x42), std::move(fmt_b))));
     }

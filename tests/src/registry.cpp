@@ -21,18 +21,18 @@ namespace
     using dcn::tests::helpers::makeConnectorRecord;
     using dcn::tests::helpers::runAwaitable;
 
-    TransformationRecord makeTransformationRecord(const std::string & name, const std::string & owner_hex)
+    TransformationRecord makeTransformationRecord(const std::string & name, const std::string & author_hex)
     {
         TransformationRecord record;
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         record.mutable_transformation()->set_name(name);
         return record;
     }
 
-    ConditionRecord makeConditionRecord(const std::string & name, const std::string & owner_hex)
+    ConditionRecord makeConditionRecord(const std::string & name, const std::string & author_hex)
     {
         ConditionRecord record;
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         record.mutable_condition()->set_name(name);
         return record;
     }
@@ -144,19 +144,19 @@ TEST_F(UnitTest, Registry_FormatHash_IsOrderIndependentAcrossDimensionOrder)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xF0));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xF0));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x11));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x12));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x11));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x12));
 
     const chain::Address left_address = makeAddressFromByte(0x21);
-    ConnectorRecord left = makeConnectorRecord("LEFT", owner_hex);
+    ConnectorRecord left = makeConnectorRecord("LEFT", author_hex);
     addDimension(left, "TIME");
     addDimension(left, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(left_address, std::move(left))));
 
     const chain::Address right_address = makeAddressFromByte(0x22);
-    ConnectorRecord right = makeConnectorRecord("RIGHT", owner_hex);
+    ConnectorRecord right = makeConnectorRecord("RIGHT", author_hex);
     addDimension(right, "PITCH");
     addDimension(right, "TIME");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(right_address, std::move(right))));
@@ -189,18 +189,18 @@ TEST_F(UnitTest, Registry_FormatHash_IsPathSensitiveAcrossBindingSlots)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xE0));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xE0));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x31));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE2", owner_hex, 0x32, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x31));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE2", author_hex, 0x32, 2));
 
     const chain::Address slot0_address = makeAddressFromByte(0x41);
-    ConnectorRecord slot0 = makeConnectorRecord("BIND_SLOT0", owner_hex);
+    ConnectorRecord slot0 = makeConnectorRecord("BIND_SLOT0", author_hex);
     addDimension(slot0, "BASE2", {{"0", "PITCH"}});
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(slot0_address, std::move(slot0))));
 
     const chain::Address slot1_address = makeAddressFromByte(0x42);
-    ConnectorRecord slot1 = makeConnectorRecord("BIND_SLOT1", owner_hex);
+    ConnectorRecord slot1 = makeConnectorRecord("BIND_SLOT1", author_hex);
     addDimension(slot1, "BASE2", {{"1", "PITCH"}});
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(slot1_address, std::move(slot1))));
 
@@ -229,19 +229,19 @@ TEST_F(UnitTest, Registry_FormatHash_MatchesForSeparateConnectorsWithSameProduce
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xD0));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xD0));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x51));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x52));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x51));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x52));
 
     const chain::Address first_address = makeAddressFromByte(0x61);
-    ConnectorRecord first = makeConnectorRecord("SAME_A", owner_hex);
+    ConnectorRecord first = makeConnectorRecord("SAME_A", author_hex);
     addDimension(first, "TIME");
     addDimension(first, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(first_address, std::move(first))));
 
     const chain::Address second_address = makeAddressFromByte(0x62);
-    ConnectorRecord second = makeConnectorRecord("SAME_B", owner_hex);
+    ConnectorRecord second = makeConnectorRecord("SAME_B", author_hex);
     addDimension(second, "TIME");
     addDimension(second, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(second_address, std::move(second))));
@@ -264,18 +264,18 @@ TEST_F(UnitTest, Registry_FormatHash_RejectsSecondConnectorWithSameName)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xC0));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xC0));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x71));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x72));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x71));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x72));
 
     const chain::Address first_address = makeAddressFromByte(0x73);
-    ConnectorRecord first = makeConnectorRecord("DUP", owner_hex);
+    ConnectorRecord first = makeConnectorRecord("DUP", author_hex);
     addDimension(first, "TIME");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(first_address, std::move(first))));
 
     const chain::Address second_address = makeAddressFromByte(0x74);
-    ConnectorRecord second = makeConnectorRecord("DUP", owner_hex);
+    ConnectorRecord second = makeConnectorRecord("DUP", author_hex);
     addDimension(second, "PITCH");
     EXPECT_FALSE(runAwaitable(io_context, registry.addConnector(second_address, std::move(second))));
 
@@ -291,14 +291,14 @@ TEST_F(UnitTest, Registry_AddConnector_AllowsAddressReuseAcrossDifferentNames)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xC1));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xC1));
 
     const chain::Address reused_address = makeAddressFromByte(0xC2);
-    ConnectorRecord first = makeConnectorRecord("ADDR_A", owner_hex);
+    ConnectorRecord first = makeConnectorRecord("ADDR_A", author_hex);
     addDimension(first, "");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(reused_address, std::move(first))));
 
-    ConnectorRecord second = makeConnectorRecord("ADDR_B", owner_hex);
+    ConnectorRecord second = makeConnectorRecord("ADDR_B", author_hex);
     addDimension(second, "");
     EXPECT_TRUE(runAwaitable(io_context, registry.addConnector(reused_address, std::move(second))));
 
@@ -313,17 +313,17 @@ TEST_F(UnitTest, Registry_FormatHash_IgnoresScalarMultiplicity)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xB0));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xB0));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x81));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x81));
 
     const chain::Address one_address = makeAddressFromByte(0x82);
-    ConnectorRecord one = makeConnectorRecord("ONE_PITCH", owner_hex);
+    ConnectorRecord one = makeConnectorRecord("ONE_PITCH", author_hex);
     addDimension(one, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(one_address, std::move(one))));
 
     const chain::Address two_address = makeAddressFromByte(0x83);
-    ConnectorRecord two = makeConnectorRecord("TWO_PITCH", owner_hex);
+    ConnectorRecord two = makeConnectorRecord("TWO_PITCH", author_hex);
     addDimension(two, "PITCH");
     addDimension(two, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(two_address, std::move(two))));
@@ -356,20 +356,20 @@ TEST_F(UnitTest, Registry_FormatHash_MatchesForSameScalarNamesWhenTailLabelsMatc
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA0));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA0));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x91));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x92));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE2", owner_hex, 0x93, 2));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x91));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x92));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "BASE2", author_hex, 0x93, 2));
 
     const chain::Address direct_address = makeAddressFromByte(0x94);
-    ConnectorRecord direct = makeConnectorRecord("DIRECT", owner_hex);
+    ConnectorRecord direct = makeConnectorRecord("DIRECT", author_hex);
     addDimension(direct, "TIME");
     addDimension(direct, "PITCH");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(direct_address, std::move(direct))));
 
     const chain::Address bound_address = makeAddressFromByte(0x95);
-    ConnectorRecord bound = makeConnectorRecord("BOUND", owner_hex);
+    ConnectorRecord bound = makeConnectorRecord("BOUND", author_hex);
     addDimension(bound, "BASE2", {{"0", "TIME"}, {"1", "PITCH"}});
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(bound_address, std::move(bound))));
 
@@ -396,14 +396,14 @@ TEST_F(UnitTest, Registry_AddConnectorsBatch_AllOrNothingRejectsEntireBatch)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x9A));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x9A));
 
     const chain::Address valid_address = makeAddressFromByte(0x9B);
-    ConnectorRecord valid = makeConnectorRecord("BATCH_VALID_AON", owner_hex);
+    ConnectorRecord valid = makeConnectorRecord("BATCH_VALID_AON", author_hex);
     addDimension(valid, "");
 
     const chain::Address invalid_address = makeAddressFromByte(0x9C);
-    ConnectorRecord invalid = makeConnectorRecord("BATCH_INVALID_AON", owner_hex);
+    ConnectorRecord invalid = makeConnectorRecord("BATCH_INVALID_AON", author_hex);
     // Invalid: zero dimensions.
 
     std::vector<std::pair<chain::Address, ConnectorRecord>> batch;
@@ -419,14 +419,14 @@ TEST_F(UnitTest, Registry_AddConnectorsBatch_PartialModeKeepsValidItems)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x8A));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x8A));
 
     const chain::Address valid_address = makeAddressFromByte(0x8B);
-    ConnectorRecord valid = makeConnectorRecord("BATCH_VALID_PARTIAL", owner_hex);
+    ConnectorRecord valid = makeConnectorRecord("BATCH_VALID_PARTIAL", author_hex);
     addDimension(valid, "");
 
     const chain::Address invalid_address = makeAddressFromByte(0x8C);
-    ConnectorRecord invalid = makeConnectorRecord("BATCH_INVALID_PARTIAL", owner_hex);
+    ConnectorRecord invalid = makeConnectorRecord("BATCH_INVALID_PARTIAL", author_hex);
     // Invalid: zero dimensions.
 
     std::vector<std::pair<chain::Address, ConnectorRecord>> batch;
@@ -443,14 +443,14 @@ TEST_F(UnitTest, Registry_AddConnectorsBatch_ResolvesDependenciesWithinBatchOrde
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x7A));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x7A));
 
     const chain::Address base_address = makeAddressFromByte(0x7B);
-    ConnectorRecord base = makeConnectorRecord("BATCH_BASE", owner_hex);
+    ConnectorRecord base = makeConnectorRecord("BATCH_BASE", author_hex);
     addDimension(base, "");
 
     const chain::Address derived_address = makeAddressFromByte(0x7C);
-    ConnectorRecord derived = makeConnectorRecord("BATCH_DERIVED", owner_hex);
+    ConnectorRecord derived = makeConnectorRecord("BATCH_DERIVED", author_hex);
     addDimension(derived, "BATCH_BASE");
 
     std::vector<std::pair<chain::Address, ConnectorRecord>> batch;
@@ -466,19 +466,19 @@ TEST_F(UnitTest, Registry_AddConnector_IsIdempotentForExactDuplicateAndRejectsPa
 {
     asio::io_context io_context;
     registry::Registry registry(io_context);
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x71));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x71));
     const chain::Address connector_address = makeAddressFromByte(0x72);
 
-    ConnectorRecord first = makeConnectorRecord("IDEMPOTENT_CONNECTOR", owner_hex);
+    ConnectorRecord first = makeConnectorRecord("IDEMPOTENT_CONNECTOR", author_hex);
     addDimension(first, "");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(connector_address, first)));
 
-    ConnectorRecord exact_duplicate = makeConnectorRecord("IDEMPOTENT_CONNECTOR", owner_hex);
+    ConnectorRecord exact_duplicate = makeConnectorRecord("IDEMPOTENT_CONNECTOR", author_hex);
     addDimension(exact_duplicate, "");
     EXPECT_TRUE(runAwaitable(io_context, registry.addConnector(connector_address, exact_duplicate)));
 
-    ConnectorRecord payload_mismatch = makeConnectorRecord("IDEMPOTENT_CONNECTOR", owner_hex);
-    payload_mismatch.set_owner(evmc::hex(makeAddressFromByte(0x73)));
+    ConnectorRecord payload_mismatch = makeConnectorRecord("IDEMPOTENT_CONNECTOR", author_hex);
+    payload_mismatch.set_author(evmc::hex(makeAddressFromByte(0x73)));
     addDimension(payload_mismatch, "");
     EXPECT_FALSE(runAwaitable(io_context, registry.addConnector(connector_address, payload_mismatch)));
 }
@@ -487,16 +487,16 @@ TEST_F(UnitTest, Registry_AddConnector_TreatsStaticRiDifferencesAsEquivalentPayl
 {
     asio::io_context io_context;
     registry::Registry registry(io_context);
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x7C));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x7C));
     const chain::Address connector_address = makeAddressFromByte(0x7D);
 
-    ConnectorRecord first = makeConnectorRecord("STATIC_RI_EQ", owner_hex);
+    ConnectorRecord first = makeConnectorRecord("STATIC_RI_EQ", author_hex);
     addDimension(first, "");
     (*first.mutable_connector()->mutable_static_ri())[0].set_start_point(1);
     (*first.mutable_connector()->mutable_static_ri())[0].set_transformation_shift(2);
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(connector_address, first)));
 
-    ConnectorRecord static_ri_variant = makeConnectorRecord("STATIC_RI_EQ", owner_hex);
+    ConnectorRecord static_ri_variant = makeConnectorRecord("STATIC_RI_EQ", author_hex);
     addDimension(static_ri_variant, "");
     (*static_ri_variant.mutable_connector()->mutable_static_ri())[0].set_start_point(101);
     (*static_ri_variant.mutable_connector()->mutable_static_ri())[0].set_transformation_shift(202);
@@ -508,14 +508,14 @@ TEST_F(UnitTest, Registry_AddConnector_AllowsAddressReuseAcrossNames)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x74));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x74));
     const chain::Address shared_address = makeAddressFromByte(0x75);
 
-    ConnectorRecord first = makeConnectorRecord("ADDR_REUSE_A", owner_hex);
+    ConnectorRecord first = makeConnectorRecord("ADDR_REUSE_A", author_hex);
     addDimension(first, "");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(shared_address, first)));
 
-    ConnectorRecord second = makeConnectorRecord("ADDR_REUSE_B", owner_hex);
+    ConnectorRecord second = makeConnectorRecord("ADDR_REUSE_B", author_hex);
     addDimension(second, "");
     EXPECT_TRUE(runAwaitable(io_context, registry.addConnector(shared_address, second)));
 }
@@ -525,13 +525,13 @@ TEST_F(UnitTest, Registry_AddTransformation_IsIdempotentForExactDuplicateAndReje
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x76));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x76));
     const chain::Address transformation_address = makeAddressFromByte(0x77);
 
-    TransformationRecord first = makeTransformationRecord("IDEMPOTENT_TRANSFORMATION", owner_hex);
+    TransformationRecord first = makeTransformationRecord("IDEMPOTENT_TRANSFORMATION", author_hex);
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformation(transformation_address, first)));
 
-    TransformationRecord exact_duplicate = makeTransformationRecord("IDEMPOTENT_TRANSFORMATION", owner_hex);
+    TransformationRecord exact_duplicate = makeTransformationRecord("IDEMPOTENT_TRANSFORMATION", author_hex);
     EXPECT_TRUE(runAwaitable(io_context, registry.addTransformation(transformation_address, exact_duplicate)));
 
     TransformationRecord payload_mismatch =
@@ -539,7 +539,7 @@ TEST_F(UnitTest, Registry_AddTransformation_IsIdempotentForExactDuplicateAndReje
     EXPECT_FALSE(runAwaitable(io_context, registry.addTransformation(transformation_address, payload_mismatch)));
 
     TransformationRecord different_name_same_address =
-        makeTransformationRecord("IDEMPOTENT_TRANSFORMATION_OTHER", owner_hex);
+        makeTransformationRecord("IDEMPOTENT_TRANSFORMATION_OTHER", author_hex);
     EXPECT_TRUE(runAwaitable(io_context, registry.addTransformation(transformation_address, different_name_same_address)));
 }
 
@@ -548,13 +548,13 @@ TEST_F(UnitTest, Registry_AddCondition_IsIdempotentForExactDuplicateAndRejectsCo
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x79));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x79));
     const chain::Address condition_address = makeAddressFromByte(0x7A);
 
-    ConditionRecord first = makeConditionRecord("IDEMPOTENT_CONDITION", owner_hex);
+    ConditionRecord first = makeConditionRecord("IDEMPOTENT_CONDITION", author_hex);
     ASSERT_TRUE(runAwaitable(io_context, registry.addCondition(condition_address, first)));
 
-    ConditionRecord exact_duplicate = makeConditionRecord("IDEMPOTENT_CONDITION", owner_hex);
+    ConditionRecord exact_duplicate = makeConditionRecord("IDEMPOTENT_CONDITION", author_hex);
     EXPECT_TRUE(runAwaitable(io_context, registry.addCondition(condition_address, exact_duplicate)));
 
     ConditionRecord payload_mismatch =
@@ -562,7 +562,7 @@ TEST_F(UnitTest, Registry_AddCondition_IsIdempotentForExactDuplicateAndRejectsCo
     EXPECT_FALSE(runAwaitable(io_context, registry.addCondition(condition_address, payload_mismatch)));
 
     ConditionRecord different_name_same_address =
-        makeConditionRecord("IDEMPOTENT_CONDITION_OTHER", owner_hex);
+        makeConditionRecord("IDEMPOTENT_CONDITION_OTHER", author_hex);
     EXPECT_TRUE(runAwaitable(io_context, registry.addCondition(condition_address, different_name_same_address)));
 }
 
@@ -572,8 +572,8 @@ TEST_F(UnitTest, Registry_AddTransformation_StripsSolSrcAndKeepsArgsCount)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA1));
-    TransformationRecord record = makeTransformationRecord("RT_TRANSFORM", owner_hex);
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA1));
+    TransformationRecord record = makeTransformationRecord("RT_TRANSFORM", author_hex);
     record.mutable_transformation()->set_sol_src("return x + args[0] + args[2];");
     record.mutable_transformation()->set_args_count(3);
 
@@ -584,7 +584,7 @@ TEST_F(UnitTest, Registry_AddTransformation_StripsSolSrcAndKeepsArgsCount)
     ASSERT_TRUE(*handle);
 
     EXPECT_EQ((*handle)->transformation().name(), "RT_TRANSFORM");
-    EXPECT_EQ((*handle)->owner(), owner_hex);
+    EXPECT_EQ((*handle)->author(), author_hex);
     EXPECT_EQ((*handle)->transformation().args_count(), 3u);
     // sol_src is local-only and must never be mirrored in the registry.
     EXPECT_TRUE((*handle)->transformation().sol_src().empty());
@@ -595,8 +595,8 @@ TEST_F(UnitTest, Registry_AddCondition_StripsSolSrcAndKeepsArgsCount)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xB2));
-    ConditionRecord record = makeConditionRecord("RT_CONDITION", owner_hex);
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xB2));
+    ConditionRecord record = makeConditionRecord("RT_CONDITION", author_hex);
     record.mutable_condition()->set_sol_src("return args[0] > 0;");
     record.mutable_condition()->set_args_count(1);
 
@@ -607,7 +607,7 @@ TEST_F(UnitTest, Registry_AddCondition_StripsSolSrcAndKeepsArgsCount)
     ASSERT_TRUE(*handle);
 
     EXPECT_EQ((*handle)->condition().name(), "RT_CONDITION");
-    EXPECT_EQ((*handle)->owner(), owner_hex);
+    EXPECT_EQ((*handle)->author(), author_hex);
     EXPECT_EQ((*handle)->condition().args_count(), 1u);
     EXPECT_TRUE((*handle)->condition().sol_src().empty());
 }
@@ -616,8 +616,8 @@ TEST_F(UnitTest, SQLiteRegistryStore_Connector_ColumnRoundTrip)
 {
     registry::SQLiteRegistryStore store("");
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xC3));
-    ConnectorRecord record = makeConnectorRecord("RT_CONNECTOR", owner_hex);
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xC3));
+    ConnectorRecord record = makeConnectorRecord("RT_CONNECTOR", author_hex);
     auto * connector = record.mutable_connector();
     connector->set_condition_name("RT_COND");
     connector->add_condition_args(7);
@@ -650,7 +650,7 @@ TEST_F(UnitTest, SQLiteRegistryStore_Connector_ColumnRoundTrip)
     const Connector & out = (*handle)->connector();
 
     EXPECT_EQ(out.name(), "RT_CONNECTOR");
-    EXPECT_EQ((*handle)->owner(), owner_hex);
+    EXPECT_EQ((*handle)->author(), author_hex);
     EXPECT_EQ(out.condition_name(), "RT_COND");
 
     ASSERT_EQ(out.condition_args_size(), 2);

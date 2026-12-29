@@ -77,9 +77,6 @@ namespace
                 std::move(transport), rpc::JsonRpcConfig{.max_attempts = 3, .initial_backoff_ms = 0, .max_backoff_ms = 0}));
     }
 
-    const std::string TRANSFORMATION_ADDED_SIG =
-        "TransformationAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)";
-
     std::string blockHashFor(const std::int64_t block_number, const std::uint8_t variant = 0x10)
     {
         return hexBytes(static_cast<std::uint8_t>((block_number + variant) & 0xFF), 32);
@@ -94,9 +91,8 @@ namespace
             {"transactionIndex", "0x0"},
             {"logIndex", chain::toHexQuantity(log_index)},
             {"address", hexAddress(0xAB)},
-            {"data", encodeSimpleAddedEventDataV2(
-                makeAddressFromByte(0x41), "rpc_tx", makeAddressFromByte(0x44), makeAddressFromByte(0x42), 1)},
-            {"topics", json::array({topicForEvent(TRANSFORMATION_ADDED_SIG)})},
+            {"data", encodePublishedEventData(pt::EntityKind::TRANSFORMATION, "rpc_tx", makeAddressFromByte(0x44))},
+            {"topics", json::array({publishedTopic(), addressTopic(makeAddressFromByte(0x42))})},
             {"removed", false}
         };
     }
@@ -337,6 +333,68 @@ TEST_F(UnitTest, Rpc_JsonRpcClient_RejectsMalformedResponseBody)
 }
 
 // ---- strict quantity / data parsing ----
+
+// A load-balanced provider's node that has not reached a requested block reports it missing;
+// another node can answer the same request.
+TEST_F(UnitTest, Rpc_JsonRpcClient_RetriesANodeThatHasNotReachedTheBlock)
+{
+    asio::io_context io_context;
+
+    std::size_t answered = 0;
+    auto transport = std::make_shared<FakeTransport>([&answered](const json & request)
+    {
+        return ++answered == 1 ? errorBody(request, -32001, "block not found: 0xbdcdce") : okBody(request, "0x60");
+    });
+    rpc::JsonRpcClient client(
+        transport, rpc::JsonRpcConfig{.max_attempts = 3, .initial_backoff_ms = 0, .max_backoff_ms = 0});
+
+    const auto result = runAwaitable(io_context, client.call("eth_getCode", json::array({"0x01", "0xbdcdce"})));
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    EXPECT_EQ(transport->requests.size(), 2u);
+}
+
+// Once a floor is raised, state reads at "latest" name the floor block, on every copy of the
+// client; an explicit tag, and the client's head and block reads, are left as they are.
+TEST_F(UnitTest, Rpc_EthClient_ReadsAtLatestAreMadeAtTheRaisedFloor)
+{
+    asio::io_context io_context;
+
+    auto transport = std::make_shared<FakeTransport>([](const json & request)
+    {
+        const std::string method = request.at("method").get<std::string>();
+        if(method == "eth_estimateGas") return okBody(request, "0x5208");
+        if(method == "eth_blockNumber") return okBody(request, "0x40");
+        return okBody(request, "0x");
+    });
+    const auto client = makeClient(transport);
+    const auto blockParam = [&transport](const std::size_t from_end)
+    {
+        const json & params = transport->requests.back().at("params");
+        return params.size() > from_end ? params.at(params.size() - 1 - from_end) : json();
+    };
+
+    ASSERT_TRUE(runAwaitable(io_context, client->getCode("0x01")).has_value());
+    EXPECT_EQ(blockParam(0), "latest");
+    ASSERT_TRUE(runAwaitable(io_context, client->estimateGas("0x02", std::string_view("0x01"), "0x")).has_value());
+    EXPECT_EQ(transport->requests.back().at("params").size(), 1u);
+
+    const rpc::EthClient copy = *client;
+    copy.raiseLatestFloor(0x33);
+    client->raiseLatestFloor(0x20);   // a floor never goes back
+
+    ASSERT_TRUE(runAwaitable(io_context, client->getCode("0x01")).has_value());
+    EXPECT_EQ(blockParam(0), "0x33");
+    ASSERT_TRUE(runAwaitable(io_context, copy.call("0x01", "0x")).has_value());
+    EXPECT_EQ(blockParam(0), "0x33");
+    ASSERT_TRUE(runAwaitable(io_context, client->getStorageAt("0x01", "0x0")).has_value());
+    EXPECT_EQ(blockParam(0), "0x33");
+    ASSERT_TRUE(runAwaitable(io_context, client->estimateGas("0x02", std::string_view("0x01"), "0x")).has_value());
+    EXPECT_EQ(blockParam(0), "0x33");
+    ASSERT_TRUE(runAwaitable(io_context, client->getCode("0x01", "safe")).has_value());
+    EXPECT_EQ(blockParam(0), "safe");
+    ASSERT_TRUE(runAwaitable(io_context, client->blockNumber()).has_value());
+    EXPECT_TRUE(transport->requests.back().at("params").empty());
+}
 
 TEST_F(UnitTest, Rpc_EthClient_RejectsNonHexQuantities)
 {

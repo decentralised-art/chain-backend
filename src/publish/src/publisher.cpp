@@ -7,8 +7,8 @@
 
 #include "chain.hpp"
 #include "eth_tx.hpp"
+#include "connector.hpp"
 #include "pt_reads.hpp"
-#include "registry_events.hpp"
 
 #include "publisher.hpp"
 #include "error.hpp"
@@ -33,10 +33,6 @@ namespace dcn::publish
                 .tx_hash = std::move(tx_hash)};
         }
 
-        // A publication's CREATE2 address is taken only when its owner publishes a cleared
-        // name again with the same content; each taken address moves to the next salt.
-        constexpr std::uint64_t MAX_SALT_ATTEMPTS = 16;
-
         events::EventType _addedEventType(const pt::EntityKind kind)
         {
             switch(kind)
@@ -46,12 +42,6 @@ namespace dcn::publish
             case pt::EntityKind::CONDITION: return events::EventType::CONDITION_ADDED;
             }
             return events::EventType::TRANSFORMATION_ADDED;
-        }
-
-        const std::string & _zeroHash()
-        {
-            static const std::string zero = chain::bytes32ToHex(evmc::bytes32{});
-            return zero;
         }
 
         // A dry run that fails: a deterministic revert, or a provider fault.
@@ -114,7 +104,7 @@ namespace dcn::publish
     }
 
     asio::awaitable<std::expected<std::optional<PublishResult>, PublishError>> Publisher::findPublished(
-        const pt::Publication & publication) const
+        const pt::Publication & publication, const chain::Address & author) const
     {
         if(_registry_address == chain::Address{})
         {
@@ -131,90 +121,146 @@ namespace dcn::publish
             co_return std::unexpected(PublishError{.kind=PublishError::Kind::CONFLICT,
                 .message=std::format("'{}' already exists on the target registry with a different identity",publication.name)});
         }
+        if(evmc::from_hex<chain::Address>(recorded.author) != author)
+        {
+            co_return std::unexpected(PublishError{.kind=PublishError::Kind::CONFLICT,
+                .message=std::format("'{}' is registered on the target registry by {}, which sent this "
+                    "publication: the name is theirs there; publish under another name",publication.name,recorded.author)});
+        }
         co_return std::optional<PublishResult>{PublishResult{
-            .entity_address=recorded.entity_address,.owner=recorded.owner,.content_hash=expected,.already_published=true}};
+            .entity_address=recorded.entity_address,.author=recorded.author,.content_hash=expected,.already_published=true}};
     }
 
-    asio::awaitable<std::expected<PreparedTransaction, PublishError>> Publisher::prepare(
-        PublicationRequest request,
-        const bool relay) const
+    asio::awaitable<std::expected<Publisher::Build, PublishError>> Publisher::_build(
+        const PublicationRequest & request) const
     {
-        pt::Publication & publication = request.publication;
+        const pt::Publication & publication = request.publication;
 
         if(_registry_address == chain::Address{})
         {
             co_return std::unexpected(_upstream("no registry address is configured"));
         }
-        if(request.creation_code.empty())
+        if(publication.kind == pt::EntityKind::CONNECTOR ? !request.connector : request.creation_code.empty())
         {
-            co_return std::unexpected(_invalid("creation code is empty"));
+            co_return std::unexpected(_invalid(publication.kind == pt::EntityKind::CONNECTOR
+                ? "connector definition is missing" : "creation code is empty"));
         }
         if(!pt::isValidEntityName(publication.name))
         {
             co_return std::unexpected(_invalid("entity name is not a valid identifier"));
         }
 
+        // A connector names its dependencies by their addresses on the target registry, so each
+        // one must already be registered there as the entity the connector was built against.
+        // The registry builds the connector's code from its definition; that code determines
+        // the address, so the build is asked for once.
+        std::vector<std::uint8_t> creation_code = request.creation_code;
+        std::optional<pt::ConnectorDefinition> definition;
         if(publication.kind == pt::EntityKind::CONNECTOR)
         {
-            // A connector binds its dependencies by name on the target registry, so each one
-            // must already be registered there with the content the connector was built against.
+            const auto block = co_await _client->blockByTag("latest");
+            if(!block) co_return std::unexpected(_upstream(block.error().message));
+            if(!*block) co_return std::unexpected(_upstream("latest block is unavailable"));
+            const std::string block_hash = (**block).hash;
             PublishError conflict{
                 .kind = PublishError::Kind::CONFLICT,
                 .message = "Dependencies are missing from, or differ on, the target registry"};
+            pt::DependencyAddresses addresses;
             for(const pt::ArtifactDependency & dependency : request.dependencies)
             {
-                const auto recorded = co_await rpc::readEntityContentHash(
-                    *_client, _manifest.registry, dependency.kind, dependency.name);
-                if(!recorded)
+                const auto entry = co_await rpc::readRegistryEntry(
+                    *_client, _manifest.registry, dependency.kind, dependency.name, block_hash);
+                if(!entry)
                 {
                     co_return std::unexpected(_upstream(std::format(
-                        "dependency lookup for '{}' failed: {}", dependency.name, recorded.error().message)));
+                        "dependency lookup for '{}' failed: {}", dependency.name, entry.error().message)));
                 }
-                if(*recorded == _zeroHash())
+                if(!*entry)
                 {
                     conflict.missing.push_back(dependency.name);
+                    continue;
                 }
-                else if(*recorded != dependency.content_hash)
+                const auto address = evmc::from_hex<chain::Address>((*entry)->entity_address);
+                if(!address || chain::normalizeHex((*entry)->content_hash) != chain::normalizeHex(dependency.content_hash))
                 {
                     conflict.mismatched.push_back(dependency.name);
+                    continue;
                 }
+                addresses.emplace(pt::DependencyKey{dependency.kind, dependency.name}, *address);
             }
             if(!conflict.missing.empty() || !conflict.mismatched.empty())
             {
                 co_return std::unexpected(std::move(conflict));
             }
 
-        }
-
-        const std::string owner_hex = chain::addressToHex(request.owner);
-        std::optional<chain::Address> entity_address;
-        for(std::uint64_t attempt = 0; attempt < MAX_SALT_ATTEMPTS && !entity_address; ++attempt)
-        {
-            publication.salt = evmc::bytes32{attempt};
-            const chain::Address predicted = pt::predictEntityAddress(_registry_address, publication, request.owner, request.creation_code);
-            const auto code = co_await _client->getCode(chain::addressToHex(predicted));
-            if(!code)
+            if(addresses.size() != connectorDependencies(*request.connector).size())
+                co_return std::unexpected(_invalid("connector dependencies are incomplete"));
+            std::map<chain::Address, std::vector<std::uint8_t>> fetched_code;
+            for(const auto & [key, address] : addresses)
             {
-                co_return std::unexpected(_upstream(std::format("cannot read the code at {}: {}",
-                    chain::addressToHex(predicted), code.error().message)));
+                const auto expected = request.dependency_addresses.find(key);
+                if(expected == request.dependency_addresses.end())
+                    co_return std::unexpected(_invalid("verified dependency code is missing"));
+                const auto verified = co_await rpc::verifyEntityCode(*_client, key.first, address,
+                    expected->second, request.dependency_code, block_hash, fetched_code);
+                if(!verified) co_return std::unexpected(_upstream(verified.error().message));
+                if(!*verified) conflict.mismatched.push_back(key.second);
             }
-            if(*code == "0x") entity_address = predicted;
-        }
-        if(!entity_address)
-        {
-            co_return std::unexpected(PublishError{
-                .kind = PublishError::Kind::CONFLICT,
-                .message = std::format("every address this owner can publish '{}' at is taken", publication.name)});
+            if(!conflict.mismatched.empty()) co_return std::unexpected(std::move(conflict));
+
+            auto encoded = encodeConnectorDefinition(*request.connector, addresses);
+            if(!encoded) co_return std::unexpected(_invalid(encoded.error().message));
+            definition = std::move(*encoded);
+
+            const auto implementation_word = co_await _client->callAtBlock(
+                _manifest.registry, chain::bytesToHex(chain::constructSelector("connectorImplementation()")), block_hash);
+            if(!implementation_word)
+            {
+                co_return std::unexpected(_upstream(std::format(
+                    "cannot read the connector implementation: {}", implementation_word.error().message)));
+            }
+            const auto implementation_hex = rpc::addressFromWord(*implementation_word, "connectorImplementation");
+            const auto implementation = implementation_hex
+                ? evmc::from_hex<chain::Address>(*implementation_hex) : std::nullopt;
+            if(!implementation) co_return std::unexpected(_upstream("the registry names no connector implementation"));
+            const auto code_hex = co_await _client->getCodeAtBlock(*implementation_hex, block_hash);
+            if(!code_hex) co_return std::unexpected(_upstream(code_hex.error().message));
+            const auto implementation_code = evmc::from_hex(*code_hex);
+            if(request.connector_implementation_code.empty() || !implementation_code
+               || std::vector<std::uint8_t>(implementation_code->begin(), implementation_code->end()) != request.connector_implementation_code)
+                co_return std::unexpected(_invalid("the connector implementation differs from the local protocol"));
+
+            const auto built = co_await _client->callAtBlock(*implementation_hex, chain::bytesToHex(pt::encodeConnectorBuildCall(
+                _registry_address, request.author, publication, definition->bytes, definition->dependency_names)), block_hash);
+            if(!built) co_return std::unexpected(_estimateFailure(built.error()));
+            const auto built_bytes = evmc::from_hex(*built);
+            const auto args = built_bytes ? pt::decodeConnectorBuildResult(*built_bytes) : std::nullopt;
+            if(!args) co_return std::unexpected(_upstream("the connector implementation returned no clone arguments"));
+            creation_code = pt::connectorCloneCode(*implementation, *args);
         }
 
-        const std::string content_hash = chain::bytes32ToHex(publication.content_hash);
+        std::vector<std::uint8_t> calldata;
+        if(definition) calldata = pt::encodePublishConnectorCall(publication, definition->bytes, definition->dependency_names);
+        else calldata = pt::encodePublishCall(creation_code, publication);
 
-        const auto calldata = pt::encodePublishCall(request.creation_code,publication);
-        const std::string data_hex = chain::bytesToHex(calldata);
+        co_return Build{
+            .calldata = std::move(calldata),
+            .entity_address = pt::predictEntityAddress(_registry_address, publication.kind, publication.name, creation_code)};
+    }
+
+    asio::awaitable<std::expected<PreparedTransaction, PublishError>> Publisher::prepare(
+        PublicationRequest request,
+        const bool relay) const
+    {
+        const auto build = co_await _build(request);
+        if(!build) co_return std::unexpected(build.error());
+
+        const std::string author_hex = chain::addressToHex(request.author);
+        const std::string data_hex = chain::bytesToHex(build->calldata);
 
         // A deterministic revert (name taken, publishing closed, identity mismatch) is
-        // reported now instead of after the owner paid for a failing transaction.
-        const auto estimate = co_await _client->estimateGas(owner_hex, _manifest.registry, data_hex);
+        // reported now instead of after the author paid for a failing transaction.
+        const auto estimate = co_await _client->estimateGas(author_hex, _manifest.registry, data_hex);
         if(!estimate)
         {
             co_return std::unexpected(_estimateFailure(estimate.error()));
@@ -223,13 +269,13 @@ namespace dcn::publish
         std::optional<SigningFields> signing;
         if(relay)
         {
-            // The pending count includes the owner's own unmined transactions, so the
+            // The pending count includes the author's own unmined transactions, so the
             // signed transaction does not collide with one already in the mempool.
-            const auto account_nonce = co_await _client->transactionCount(owner_hex, rpc::BLOCK_TAG_PENDING);
+            const auto account_nonce = co_await _client->transactionCount(author_hex, rpc::BLOCK_TAG_PENDING);
             if(!account_nonce)
             {
                 co_return std::unexpected(_upstream(
-                    std::format("cannot read the owner's account nonce: {}", account_nonce.error().message)));
+                    std::format("cannot read the author's account nonce: {}", account_nonce.error().message)));
             }
             const auto fees = co_await _client->feeEstimate();
             if(!fees)
@@ -243,20 +289,19 @@ namespace dcn::publish
         }
 
         co_return PreparedTransaction{
-            .from = owner_hex,
+            .from = author_hex,
             .to = _manifest.registry,
             .data = data_hex,
             .chain_id = _manifest.chain_id,
             .gas = *estimate + (*estimate * _config.gas_limit_headroom_percent) / 100,
-            .entity_address = chain::addressToHex(*entity_address),
-            .content_hash = content_hash,
-            .salt = chain::bytes32ToHex(publication.salt),
+            .entity_address = chain::addressToHex(build->entity_address),
+            .content_hash = chain::bytes32ToHex(request.publication.content_hash),
             .signing = signing
         };
     }
 
     asio::awaitable<std::expected<std::string, PublishError>> Publisher::send(
-        PublicationClaim claim,
+        PublicationRequest request,
         std::string raw_tx) const
     {
         if(_registry_address == chain::Address{})
@@ -272,13 +317,13 @@ namespace dcn::publish
         const Transaction & transaction = signed_tx->transaction;
         const std::string & tx_hash = signed_tx->tx_hash;
 
-        // The server forwards only the owner's own publication: never someone else's
+        // The server forwards only the author's own publication: never someone else's
         // transaction, and never an arbitrary call it would be relaying for free.
-        if(signed_tx->sender != claim.owner)
+        if(signed_tx->sender != request.author)
         {
             co_return std::unexpected(PublishError{
                 .kind = PublishError::Kind::FORBIDDEN,
-                .message = "the transaction is signed by an account other than the entity owner",
+                .message = "the transaction is signed by an account other than the entity author",
                 .tx_hash = tx_hash});
         }
         if(transaction.chain_id != _manifest.chain_id)
@@ -296,23 +341,25 @@ namespace dcn::publish
             co_return std::unexpected(_invalid("a publication transaction transfers no value", tx_hash));
         }
 
-        // The publication must be the one named in the request.
-        const auto publication = pt::decodePublishCall(transaction.data);
-        if(!publication)
+        // The call must be exactly the one prepare() builds for this publication: the
+        // publication tuple, and the creation code or connector definition, byte for byte.
+        const auto build = co_await _build(request);
+        if(!build)
         {
-            co_return std::unexpected(_invalid("the transaction is not a registry publication call", tx_hash));
+            PublishError error = build.error();
+            error.tx_hash = tx_hash;
+            co_return std::unexpected(std::move(error));
         }
-        if(publication->kind != claim.kind || publication->name != claim.name
-           || chain::normalizeHex(chain::bytes32ToHex(publication->content_hash)) != chain::normalizeHex(claim.content_hash)
-           || chain::normalizeHex(chain::bytes32ToHex(publication->metadata_hash)) != chain::normalizeHex(claim.metadata_hash))
+        if(transaction.data != build->calldata)
         {
-            co_return std::unexpected(_invalid("the transaction publishes something other than the named entity", tx_hash));
+            co_return std::unexpected(_invalid(
+                "the transaction is not the publication this server prepares for the entity; prepare it again", tx_hash));
         }
 
-        // A mined revert still costs the owner gas, so a failing dry run stops here.
-        const std::string owner_hex = chain::addressToHex(claim.owner);
+        // A mined revert still costs the author gas, so a failing dry run stops here.
+        const std::string author_hex = chain::addressToHex(request.author);
         const auto estimate = co_await _client->estimateGas(
-            owner_hex, _manifest.registry, chain::bytesToHex(transaction.data));
+            author_hex, _manifest.registry, chain::bytesToHex(transaction.data));
         if(!estimate)
         {
             co_return std::unexpected(_estimateFailure(estimate.error(), tx_hash));
@@ -356,7 +403,7 @@ namespace dcn::publish
         }
         if(rpc::mentions(error, "insufficient funds"))
         {
-            co_return std::unexpected(_invalid("the owner's account cannot pay for this transaction", tx_hash));
+            co_return std::unexpected(_invalid("the author's account cannot pay for this transaction", tx_hash));
         }
         if(error.kind == rpc::RpcError::Kind::EXECUTION)
         {
@@ -371,7 +418,6 @@ namespace dcn::publish
         const rpc::TransactionReceipt & receipt,
         const PublicationClaim & claim) const
     {
-        const std::string expected_topic = pt::eventTopic(pt::ENTITY_PUBLISHED_SIGNATURE);
         const events::EventType expected_type = _addedEventType(claim.kind);
 
         std::optional<events::DecodedEvent> matched;
@@ -383,7 +429,6 @@ namespace dcn::publish
             // Only the configured registry can register an entity; a log from any other
             // address in the same transaction is not evidence of a registration.
             if(raw->address != _manifest.registry) continue;
-            if(!raw->topics[0] || *raw->topics[0] != expected_topic) continue;
 
             const auto decoded = _decoder.decode(*raw);
             if(!decoded || decoded->event_type != expected_type) continue;
@@ -400,9 +445,8 @@ namespace dcn::publish
             return std::unexpected(_invalid("transaction did not register a publication", receipt.tx_hash));
         }
 
-        if(matched->name != claim.name || matched->owner != chain::addressToHex(claim.owner)
-           || matched->content_hash.value_or("") != claim.content_hash
-           || matched->metadata_hash.value_or("") != claim.metadata_hash)
+        if(matched->name != claim.name || matched->author != chain::addressToHex(claim.author)
+           || matched->content_hash.value_or("") != claim.content_hash)
         {
             return std::unexpected(_invalid("transaction registered a different publication", receipt.tx_hash));
         }
@@ -411,7 +455,7 @@ namespace dcn::publish
             .tx_hash = receipt.tx_hash,
             .entity_address = matched->entity_address,
             .block_number = receipt.block_number,
-            .owner = matched->owner,
+            .author = matched->author,
             .content_hash = claim.content_hash
         };
     }

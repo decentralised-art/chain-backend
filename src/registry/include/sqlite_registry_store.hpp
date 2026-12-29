@@ -26,9 +26,11 @@ namespace dcn::registry
 
             bool hasConnector(const std::string & name) const override;
 
-            std::optional<ConnectorRecordHandle> getConnectorRecordHandle(const std::string & name) const override;
+            std::optional<ConnectorRecordHandle> getConnectorRecordHandle(
+                const std::string & name, bool local_only = false) const override;
 
-            std::optional<evmc::bytes32> getConnectorFormatHash(const std::string & name) const override;
+            std::optional<evmc::bytes32> getConnectorFormatHash(
+                const std::string & name, bool local_only = false) const override;
 
             bool addConnector(
                 const chain::Address & address,
@@ -62,7 +64,7 @@ namespace dcn::registry
             bool hasTransformation(const std::string & name) const override;
 
             std::optional<TransformationRecordHandle> getTransformationRecordHandle(
-                const std::string & name) const override;
+                const std::string & name, bool local_only = false) const override;
 
             bool addTransformation(
                 const chain::Address & address,
@@ -79,7 +81,7 @@ namespace dcn::registry
             bool hasCondition(const std::string & name) const override;
 
             std::optional<ConditionRecordHandle> getConditionRecordHandle(
-                const std::string & name) const override;
+                const std::string & name, bool local_only = false) const override;
 
             bool addCondition(
                 const chain::Address & address,
@@ -92,38 +94,23 @@ namespace dcn::registry
             std::optional<EntityLocation> getEntityLocation(EntityKind kind, const std::string & name) const override;
             bool hasRemoteEntity(EntityKind kind, const std::string & name) const override;
             bool hasLocalEntity(EntityKind kind, const std::string & name) const override;
-            bool removeEntityVersion(EntityKind kind, const std::string & source_id, const std::string & name) override;
-            bool changeEntityOwner(
-                EntityKind kind,
-                const std::string & source_id,
-                const std::string & name,
-                const chain::Address & old_owner,
-                const chain::Address & new_owner) override;
 
             bool putArtifact(const std::string & content_hash, const std::string & bytes) override;
             std::optional<std::string> getArtifact(const std::string & content_hash) const override;
-            bool putRuntimeCode(const std::string & code_hash, const std::vector<std::uint8_t> & code) override;
-            std::optional<std::vector<std::uint8_t>> getRuntimeCode(const std::string & code_hash) const override;
-            bool hasRuntimeCode(const std::string & code_hash) const override;
+            bool putRuntimeCode(const std::string & content_hash, const std::vector<std::uint8_t> & code) override;
+            std::optional<std::vector<std::uint8_t>> getRuntimeCode(const std::string & content_hash) const override;
 
-            bool putChainCreationCode(
+            bool putChainEntity(
                 const std::string & source_id,
                 const chain::Address & entity,
-                const std::vector<std::uint8_t> & code) override;
+                const ChainEntity & archived) override;
+            std::optional<ChainEntity> getChainEntity(
+                const std::string & source_id,
+                const chain::Address & entity) const override;
             std::optional<std::vector<std::uint8_t>> getChainCreationCode(
                 const std::string & source_id,
                 const chain::Address & entity) const override;
             bool hasChainCreationCode(const std::string & source_id, const chain::Address & entity) const override;
-
-            bool putOriginEntity(const std::string & source_id, const OriginEntity & entity) override;
-            std::optional<OriginEntity> getOriginEntity(const std::string & source_id, const chain::Address & address) const override;
-            bool putDependencyPins(
-                const std::string & source_id,
-                const chain::Address & connector,
-                const std::vector<pt::DependencyPin> & pins) override;
-            std::optional<std::vector<pt::DependencyPin>> getDependencyPins(
-                const std::string & source_id,
-                const chain::Address & connector) const override;
 
             bool updateLocalVersionHashes(EntityKind kind, const std::string & name, const EntitySource & source) override;
 
@@ -132,18 +119,18 @@ namespace dcn::registry
                 const std::vector<ConditionBatchItem> & items,
                 bool all_or_nothing = true) override;
 
-            NameCursorPage getOwnedConnectorsCursor(
-                const chain::Address & owner,
+            NameCursorPage getAuthoredConnectorsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const override;
 
-            NameCursorPage getOwnedTransformationsCursor(
-                const chain::Address & owner,
+            NameCursorPage getAuthoredTransformationsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const override;
 
-            NameCursorPage getOwnedConditionsCursor(
-                const chain::Address & owner,
+            NameCursorPage getAuthoredConditionsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const override;
 
@@ -175,7 +162,7 @@ namespace dcn::registry
             bool _insertConnectorRows(
                 const EntitySource & source,
                 const chain::Address & address,
-                const chain::Address & owner,
+                const chain::Address & author,
                 const evmc::bytes32 & format_hash,
                 const ConnectorRecord & record,
                 const std::vector<ScalarLabel> & canonical_scalar_labels) const;
@@ -183,9 +170,9 @@ namespace dcn::registry
             // Reassembles a ConnectorRecord from its explicit columns / child tables.
             std::optional<ConnectorRecord> _readConnectorRecord(const std::string & source_id, const std::string & name) const;
 
-            NameCursorPage _getOwnedCursorFromTable(
+            NameCursorPage _getAuthoredCursorFromTable(
                 const char * table_name,
-                const chain::Address & owner,
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const;
     };

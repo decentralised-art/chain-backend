@@ -37,7 +37,7 @@ namespace dcn::pt
             // Local creation refusals; see StorageAdmission.
             STORAGE_BUSY,
             STORAGE_RATE_LIMITED,
-            STORAGE_OWNER_QUOTA,
+            STORAGE_AUTHOR_QUOTA,
             STORAGE_LIMIT,
             DEFINITION_TOO_LARGE,
             DEFINITION_NOT_SAVED,
@@ -103,7 +103,7 @@ struct std::formatter<dcn::pt::PTDeployError::Kind> : std::formatter<std::string
             case dcn::pt::PTDeployError::Kind::UNKNOWN : return formatter<string>::format("Unknown", ctx);
             case dcn::pt::PTDeployError::Kind::STORAGE_BUSY : return formatter<string>::format("Local entity creation is busy; retry later", ctx);
             case dcn::pt::PTDeployError::Kind::STORAGE_RATE_LIMITED : return formatter<string>::format("Local entity creation rate limit reached; retry later", ctx);
-            case dcn::pt::PTDeployError::Kind::STORAGE_OWNER_QUOTA : return formatter<string>::format("Owner local storage quota exhausted", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_AUTHOR_QUOTA : return formatter<string>::format("Author local storage quota exhausted", ctx);
             case dcn::pt::PTDeployError::Kind::STORAGE_LIMIT : return formatter<string>::format("Local storage capacity exhausted", ctx);
             case dcn::pt::PTDeployError::Kind::DEFINITION_TOO_LARGE : return formatter<string>::format("Definition exceeds the local size limit", ctx);
             case dcn::pt::PTDeployError::Kind::DEFINITION_NOT_SAVED : return formatter<string>::format("Definition could not be saved", ctx);

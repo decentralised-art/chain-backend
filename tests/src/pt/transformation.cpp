@@ -20,7 +20,7 @@ namespace
     {
         TransformationRecord record;
         *record.mutable_transformation() = makeTransformationSample();
-        record.set_owner("0xabc123");
+        record.set_author("0xabc123");
         return record;
     }
 
@@ -35,7 +35,7 @@ namespace
     void expectEqual(const TransformationRecord & lhs, const TransformationRecord & rhs)
     {
         expectEqual(lhs.transformation(), rhs.transformation());
-        EXPECT_EQ(lhs.owner(), rhs.owner());
+        EXPECT_EQ(lhs.author(), rhs.author());
     }
 }
 
@@ -81,7 +81,7 @@ TEST_F(UnitTest, TransformationRecord_ParseFromJson_JsonAndProtobufMatch)
     };
     json json_input = {
         {"transformation", json_transformation},
-        {"owner", "0xabc123"}
+        {"author", "0xabc123"}
     };
 
     auto json_record = parseFromJson<TransformationRecord>(json_input, use_json);
@@ -163,12 +163,25 @@ TEST_F(UnitTest, Transformation_ConstructSolidityCode_UsesConstructorPattern)
     ASSERT_TRUE(solidity_result.has_value());
     const std::string & solidity = solidity_result->code;
 
-    // TransformationBase(name, argc, contentHash, metadataHash) binds the published hashes.
+    // The constructor binds the content hash; kind, name and argument count are code constants.
     EXPECT_NE(solidity.find(
-        "constructor(bytes32 contentHash_, bytes32 metadataHash_) "
-        "TransformationBase(\"transform_add\",1, contentHash_, metadataHash_){}"), std::string::npos);
+        "constructor(bytes32 contentHash_) TransformationBase(contentHash_){}\n"
+        "function identity() external view returns (uint8, uint64, string memory, bytes32){bytes32 h = _contentHash; "
+        "assembly (\"memory-safe\"){let p := mload(0x40) mstore(p, 1) mstore(add(p, 0x20), PT_ENTITY_VERSION) "
+        "mstore(add(p, 0x40), 0x80) mstore(add(p, 0x60), h) mstore(add(p, 0x80), 13) mstore(add(p, 0xa0), 0x7472616e73666f726d5f61646400000000000000000000000000000000000000) return(p, 0xc0)}}\n"
+        "function getArgsCount() public pure override returns (uint32){return 1;}\n"
+        "function _runImpl("), std::string::npos);
     EXPECT_EQ(solidity.find("function initialize(address registryAddr) external initializer"), std::string::npos);
     EXPECT_EQ(solidity.find("__TransformationBase_init"), std::string::npos);
+}
+
+TEST_F(UnitTest, Transformation_EntityIdentityFunction_ReturnsEveryWordOfTheName)
+{
+    // Head: kind, version, the name's offset, the content hash; then the name's length and its words.
+    EXPECT_EQ(pt::entityIdentityFunction(pt::EntityKind::TRANSFORMATION, "a_transformation_name_of_forty_chars_abc"),
+        "function identity() external view returns (uint8, uint64, string memory, bytes32){bytes32 h = _contentHash; "
+        "assembly (\"memory-safe\"){let p := mload(0x40) mstore(p, 1) mstore(add(p, 0x20), PT_ENTITY_VERSION) "
+        "mstore(add(p, 0x40), 0x80) mstore(add(p, 0x60), h) mstore(add(p, 0x80), 40) mstore(add(p, 0xa0), 0x615f7472616e73666f726d6174696f6e5f6e616d655f6f665f666f7274795f63) mstore(add(p, 0xc0), 0x686172735f616263000000000000000000000000000000000000000000000000) return(p, 0xe0)}}\n");
 }
 
 TEST_F(UnitTest, Transformation_ConstructSolidityCode_LocatesTheFunctionBody)
@@ -210,7 +223,7 @@ TEST_F(UnitTest, Transformation_ConstructSolidityCode_TakesArgsCountUpToTheLimit
     transformation.set_args_count(pt::MAX_ENTITY_ARGS_COUNT);
     const auto accepted = constructTransformationSolidityCode(transformation);
     ASSERT_TRUE(accepted.has_value());
-    EXPECT_NE(accepted->code.find(std::format("TransformationBase(\"transform_add\",{}, ", pt::MAX_ENTITY_ARGS_COUNT)), std::string::npos);
+    EXPECT_NE(accepted->code.find(std::format("returns (uint32){{return {};}}", pt::MAX_ENTITY_ARGS_COUNT)), std::string::npos);
 
     transformation.set_args_count(pt::MAX_ENTITY_ARGS_COUNT + 1);
     const auto refused = constructTransformationSolidityCode(transformation);

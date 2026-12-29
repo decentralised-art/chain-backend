@@ -26,20 +26,24 @@ namespace dcn::loader
     /// in the deployment manifest; an artifact records only the sources it compiled.
     std::string ptSourceRevision(const std::filesystem::path & pt_path);
 
-    /// A compiled entity bound to one publication: the creation code the registry factory
-    /// deploys with CREATE2, and the bundle bytes whose hash is the publication's content
-    /// hash. Canonical bundle bytes are retained before publication.
+    /// An entity bound to one publication, and the bundle bytes whose hash is the publication's
+    /// content hash. Canonical bundle bytes are retained before publication.
     struct PreparedPublication
     {
         pt::Publication publication{};
-        // The account that sends the publication and becomes the entity's owner.
-        chain::Address owner{};
+        // The account that sends the publication and becomes the entity's author.
+        chain::Address author{};
+        // A transformation or condition: the creation code the registry deploys with CREATE2.
         std::vector<std::uint8_t> creation_code{};
-        // Code the entity runs once deployed.
-        std::vector<std::uint8_t> runtime_code{};
+        // A connector: its definition, which names dependencies by address and is therefore
+        // encoded against the registry it is published to (encodeConnectorDefinition).
+        std::optional<Connector> connector{};
         std::string artifact_bytes{};
         std::string content_hash{};   // publication.content_hash as hex
         std::vector<pt::ArtifactDependency> dependencies{};         // connectors only
+        pt::DependencyAddresses dependency_addresses;
+        std::map<chain::Address, std::vector<std::uint8_t>> dependency_code;
+        std::vector<std::uint8_t> connector_implementation_code;
     };
 
     /// The definition an entity was created with on this server, including its Solidity
@@ -55,9 +59,7 @@ namespace dcn::loader
         const std::string & name);
 
     /// Rebuilds the publication for a stored entity without deploying it, so it can be
-    /// published to a registry on another chain. `target_registry` is the registry the
-    /// entity will be registered in: it becomes a connector constructor argument, so a
-    /// connector's creation code differs per target while its content hash does not.
+    /// published to a registry on another chain.
     asio::awaitable<std::expected<PreparedPublication, pt::PTDeployError>> prepareTransformationPublication(
         evm::EVM & evm,
         TransformationRecord transformation,
@@ -69,11 +71,10 @@ namespace dcn::loader
     asio::awaitable<std::expected<PreparedPublication, pt::PTDeployError>> prepareConnectorPublication(
         evm::EVM & evm,
         ConnectorRecord connector,
-        const std::filesystem::path & storage_path,
-        const chain::Address & target_registry);
+        const std::filesystem::path & storage_path);
 
     /// Deploys the entity on the local EVM. With `creation_client` it is a creation: admitted
-    /// by localStorageAdmission() for its owner and that client (who asked, see
+    /// by localStorageAdmission() for its author and that client (who asked, see
     /// server::clientKey; empty when no client did), and its definition is saved. With
     /// nullopt, the entity is rebuilt from a definition already stored.
     asio::awaitable<std::expected<chain::Address, pt::PTDeployError>> deployConnector(
@@ -103,9 +104,9 @@ namespace dcn::loader
     /// Deploys the entity on the local EVM for runtime use, together with a connector's
     /// dependencies. A local entity is built from its retained definition. A chain entity is
     /// replayed from the creation code the chain deployed it from, as projected into the
-    /// registry, so its code and constructor state are the chain's; no compiler is involved
-    /// and the chain is not contacted. On failure, `failure` receives the first reason a
-    /// chain entity could not be deployed, naming the entity.
+    /// registry, following archived address pins rather than current dependency names.
+    /// No compiler is involved and the chain is not contacted. On failure, `failure` receives
+    /// the first reason a chain entity could not be deployed, naming the entity.
     asio::awaitable<bool> ensureTransformationDeployed(
         evm::EVM & evm,
         registry::Registry & registry,
@@ -118,7 +119,8 @@ namespace dcn::loader
         const std::string & name,
         const std::filesystem::path & storage_path,
         std::string * failure = nullptr);
-    asio::awaitable<bool> ensureConnectorDeployed(
+    /// Returns the address the connector is selected at for its name in the local registry.
+    asio::awaitable<std::optional<chain::Address>> ensureConnectorDeployed(
         evm::EVM & evm,
         registry::Registry & registry,
         const std::string & name,

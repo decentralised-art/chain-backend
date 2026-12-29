@@ -165,10 +165,10 @@ export async function sendPublication() {
     setBusy(true);
     setStatus('Complete the request in your wallet.');
     try {
-        // The registry accepts the publication only from its owner, who also pays for it.
+        // The registry accepts the publication only from its author, who also pays for it.
         const [account] = await window.ethereum.request({ method: 'eth_requestAccounts' });
         if (!account || account.toLowerCase() !== transaction.from.toLowerCase()) {
-            setStatus(`Switch the wallet to ${transaction.from}, the owner of this entity.`, { isError: true });
+            setStatus(`Switch the wallet to ${transaction.from}, the author of this entity.`, { isError: true });
             return;
         }
 

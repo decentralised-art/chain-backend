@@ -35,7 +35,6 @@ namespace
         return std::filesystem::path(DECENTRALISED_ART_TEST_PT_PATH);
     }
 
-    const std::string TRANSFORMATION_ADDED_SIG = "TransformationAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)";
 
     evm::EVM::EmittedLogRecord makeRecord(
         const std::uint64_t seq,
@@ -51,13 +50,11 @@ namespace
         record.tx_hash = hexBytes(0x22, 32);
         record.log_index = 0;
         record.address = hexAddress(0xAB);
-        record.topics = { topicForEvent(TRANSFORMATION_ADDED_SIG) };
-        record.data_hex = encodeSimpleAddedEventDataV2(
-            makeAddressFromByte(0x41),
+        record.topics = { publishedTopic(), addressTopic(makeAddressFromByte(0x42)) };
+        record.data_hex = encodePublishedEventData(
+            pt::EntityKind::TRANSFORMATION,
             "adapter_tx",
-            makeAddressFromByte(entity_byte),
-            makeAddressFromByte(0x42),
-            1);
+            makeAddressFromByte(entity_byte));
         record.block_time = 1'700'000'000;
         return record;
     }
@@ -161,13 +158,13 @@ TEST_F(UnitTest, Events_LocalEvmSource_SurfacesEmittedLogsWithCursorAndFinality)
 
     registry::Registry registry(io_context);
 
-    const chain::Address owner = makeAddressFromByte(0x71);
-    const std::string owner_hex = evmc::hex(owner);
-    (void)runAwaitable(io_context, evm_instance.addAccount(owner, evm::DEFAULT_GAS_LIMIT));
-    (void)runAwaitable(io_context, evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
+    const chain::Address author = makeAddressFromByte(0x71);
+    const std::string author_hex = evmc::hex(author);
+    (void)runAwaitable(io_context, evm_instance.addAccount(author, evm::DEFAULT_GAS_LIMIT));
+    (void)runAwaitable(io_context, evm_instance.setGas(author, evm::DEFAULT_GAS_LIMIT));
 
     TransformationRecord transformation;
-    transformation.set_owner(owner_hex);
+    transformation.set_author(author_hex);
     transformation.mutable_transformation()->set_name("AdapterTransform");
     transformation.mutable_transformation()->set_sol_src("return x;");
 

@@ -276,7 +276,7 @@ TEST_F(UnitTest, PT_InitialDeployment_ExposesMatchingProtocolIdentity)
         snapshot.registry_protocol_id.begin(),
         snapshot.registry_protocol_id.end(),
         expected_id.bytes));
-    EXPECT_EQ(snapshot.registry_protocol_version, 3u);
+    EXPECT_EQ(snapshot.registry_protocol_version, 1u);
     EXPECT_EQ(snapshot.registry_protocol_version, snapshot.runner_protocol_version);
     EXPECT_FALSE(snapshot.runner_exposes_registry);
 }

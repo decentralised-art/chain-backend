@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include "utils.hpp"
 #include "temporary_directory.hpp"
+#include "publication.hpp"
 
 namespace dcn::evm
 {
@@ -30,6 +31,10 @@ namespace dcn::evm
             if(settings.via_ir)
             {
                 args.emplace_back("--via-ir");
+            }
+            if(!settings.cbor_metadata)
+            {
+                args.emplace_back("--no-cbor-metadata");
             }
             if(settings.optimizer)
             {
@@ -372,49 +377,6 @@ namespace dcn::evm
         _compile_pool.join();
     }
 
-    const std::string_view ORIGIN_REGISTRY_VIEW_SOURCE = R"(// SPDX-License-Identifier: GPL-3.0
-pragma solidity >=0.8.2 <0.9.0;
-
-contract OriginRegistryView
-{
-    address private immutable _owner = msg.sender;
-    mapping(address => address) public replicaOf;
-    mapping(bytes32 => bytes32) private _answers;
-    bytes32[] private _bound;
-
-    modifier onlyOwner()
-    {
-        require(msg.sender == _owner);
-        _;
-    }
-
-    function setReplica(address chainAddress, address replica) external onlyOwner
-    {
-        replicaOf[chainAddress] = replica;
-    }
-
-    // Answers the exact call `call` with the word `answer` until unbindAll.
-    function bind(bytes calldata call, bytes32 answer) external onlyOwner
-    {
-        bytes32 key = keccak256(call);
-        _answers[key] = answer;
-        _bound.push(key);
-    }
-
-    function unbindAll() external onlyOwner
-    {
-        for(uint256 i = 0; i < _bound.length; ++i) delete _answers[_bound[i]];
-        delete _bound;
-    }
-
-    // Any other call is a lookup: the word bound to it, or zero.
-    fallback(bytes calldata call) external returns (bytes memory)
-    {
-        return abi.encode(_answers[keccak256(call)]);
-    }
-}
-)";
-
     chain::Address EVM::getRegistryAddress() const
     {
         return _registry_address;
@@ -425,15 +387,41 @@ contract OriginRegistryView
         return _genesis_address;
     }
 
-    chain::Address EVM::getOriginRegistryViewAddress() const
-    {
-        return _origin_registry_view_address;
-    }
-
     asio::awaitable<evmc::bytes32> EVM::getCodeHash(chain::Address address) noexcept
     {
         co_await async::ensureOnStrand(_strand);
         co_return _storage.get_code_hash(address);
+    }
+
+    asio::awaitable<std::vector<std::uint8_t>> EVM::getCode(chain::Address address) noexcept
+    {
+        co_await async::ensureOnStrand(_strand);
+        std::vector<std::uint8_t> code(_storage.get_code_size(address));
+        _storage.copy_code(address, 0, code.data(), code.size());
+        co_return code;
+    }
+
+    asio::awaitable<std::optional<chain::Address>> EVM::deployReplica(std::vector<std::uint8_t> creation_code)
+    {
+        co_await async::ensureOnStrand(_strand);
+        if(creation_code.empty()) co_return std::nullopt;
+        const auto hash = chain::keccakBytes(creation_code.data(), creation_code.size());
+        if(const auto it = _replicas.find(hash); it != _replicas.end()) co_return it->second;
+        std::istringstream code(chain::bytesToHex(creation_code));
+        const auto deployed = co_await deploy(code, _genesis_address, {}, DEFAULT_GAS_LIMIT, 0);
+        if(!deployed) co_return std::nullopt;
+        co_await async::ensureOnStrand(_strand);
+        _replicas.emplace(hash, *deployed);
+        co_return *deployed;
+    }
+
+    asio::awaitable<bool> EVM::registerReplica(std::uint8_t kind, std::string name, chain::Address entity, chain::Address author)
+    {
+        auto call = chain::constructSelector("registerReplica(uint8,string,address,address)");
+        const auto args = pt::abi::encodeTuple({pt::abi::uintComponent(kind), pt::abi::stringComponent(name),
+            pt::abi::addressComponent(entity), pt::abi::addressComponent(author)});
+        call.insert(call.end(), args.begin(), args.end());
+        co_return (co_await execute(_genesis_address, _registry_address, std::move(call), DEFAULT_GAS_LIMIT, 0)).has_value();
     }
 
     chain::Address EVM::getRunnerAddress() const
@@ -656,7 +644,7 @@ contract OriginRegistryView
 
     std::expected<CompiledContract, CompileError> EVM::connectorContract() const
     {
-        auto compiled = _readCompiledContract(getPTOutPath() / "registry", "ConnectorInstance");
+        auto compiled = _readCompiledContract(getPTOutPath() / "registry", "ConnectorBase");
         if(!compiled) return std::unexpected(CompileError{.kind = CompileError::Kind::FAILED, .message = compiled.error()});
         return std::move(*compiled);
     }
@@ -766,6 +754,50 @@ contract OriginRegistryView
         co_return co_await deploy(file, std::move(sender), std::move(constructor_args),  gas_limit, value);
     }
 
+    std::expected<std::vector<std::uint8_t>, chain::ExecuteError> EVM::_call(const Call & call) noexcept
+    {
+        if(std::ranges::all_of(call.recipient.bytes, [](uint8_t b) { return b == 0; }))
+        {
+            spdlog::error("Cannot create a contract with execute function. Use dedicated deploy method.");
+            return std::unexpected(chain::ExecuteError{
+                .kind = chain::ExecuteError::Kind::INVALID_INPUT,
+                .message = "Cannot create a contract with execute function. Use dedicated deploy method."
+            });
+        }
+
+        evmc_message msg{};
+        msg.gas = static_cast<std::int64_t>(call.gas_limit);
+        msg.kind = EVMC_CALL;
+        msg.sender = call.sender;
+        msg.recipient = call.recipient;
+        msg.input_data = call.input.empty() ? nullptr : call.input.data();
+        msg.input_size = call.input.size();
+
+        evmc_uint256be value256{};
+        for(std::size_t i = 0; i < sizeof(call.value); ++i)
+            value256.bytes[31 - i] = static_cast<std::uint8_t>(call.value >> (8 * i));
+        msg.value = value256;
+
+        evmc::Result result = _storage.call(msg);
+
+        if(result.status_code != EVMC_SUCCESS)
+        {
+            const chain::ExecuteError error
+            {
+                .kind = chain::ExecuteError::Kind::TRANSACTION_REVERTED,
+                .message = evmc_status_code_to_string(result.status_code),
+                .result_bytes = copyResultBytes(result)
+            };
+            spdlog::error(std::format("Failed to execute contract: {}, error: {} {}", result.status_code, error.kind,
+                error.result_bytes.empty() ? std::string("<empty>") : evmc::hex(evmc::bytes_view{error.result_bytes.data(), error.result_bytes.size()})));
+            return std::unexpected(error);
+        }
+
+        spdlog::debug("EVM execution status: {}, gas left: {}, output size: {}",
+            evmc_status_code_to_string(result.status_code), result.gas_left, result.output_size);
+        return copyResultBytes(result);
+    }
+
     asio::awaitable<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>> EVM::execute(
                     chain::Address sender,
                     chain::Address recipient,
@@ -773,66 +805,19 @@ contract OriginRegistryView
                     std::uint64_t gas_limit,
                     std::uint64_t value) noexcept
     {
-        if(std::ranges::all_of(recipient.bytes, [](uint8_t b) { return b == 0; }))
-        {
-            spdlog::error("Cannot create a contract with execute function. Use dedicated deploy method.");
-            co_return std::unexpected(chain::ExecuteError{
-                .kind = chain::ExecuteError::Kind::INVALID_INPUT,
-                .message = "Cannot create a contract with execute function. Use dedicated deploy method."
-            });
-        }
-
-        evmc_message msg{};
-        msg.gas = gas_limit;
-        msg.kind = EVMC_CALL;
-        msg.sender = sender;
-        msg.recipient = recipient;
-
-        if(!input_bytes.empty())
-        {
-            msg.input_data = input_bytes.data();
-            msg.input_size = input_bytes.size();
-        }
-        else
-        {
-            msg.input_data = nullptr;
-            msg.input_size = 0;
-        }
-
-        evmc_uint256be value256{};
-        std::memcpy(&value256.bytes[24], &value, sizeof(value));  // Big endian: last 8 bytes hold the value
-        msg.value = value256;
-
+        const Call call{.sender = sender, .recipient = recipient, .input = std::move(input_bytes), .gas_limit = gas_limit, .value = value};
         co_await async::ensureOnStrand(_strand);
-        evmc::Result result = _storage.call(msg);
-        
-        if (result.status_code != EVMC_SUCCESS)
-        {
-            const chain::ExecuteError error
-            {
-                .kind = chain::ExecuteError::Kind::TRANSACTION_REVERTED,
-                .result_bytes = copyResultBytes(result)
-            };
+        co_return _call(call);
+    }
 
-            std::string output_hex = "<empty>";
-            if(result.output_data != nullptr && result.output_size > 0)
-            {
-                output_hex = evmc::hex(evmc::bytes_view{result.output_data, result.output_size});
-            }
-
-            spdlog::error(std::format("Failed to execute contract: {}, error: {} {}", result.status_code, error.kind, output_hex));
-            co_return std::unexpected(error);
-        }
-
-        // Display result
-        spdlog::info("EVM execution status: {}", evmc_status_code_to_string(result.status_code));
-        spdlog::info("Gas left: {}", result.gas_left);
-
-        if (result.output_data){
-            spdlog::debug("Output size: {}", result.output_size);
-        }
-
-        co_return copyResultBytes(result);
+    asio::awaitable<std::vector<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>>> EVM::executeAll(
+        std::vector<Call> calls) noexcept
+    {
+        co_await async::ensureOnStrand(_strand);
+        std::vector<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>> results;
+        results.reserve(calls.size());
+        for(const Call & call : calls) results.push_back(_call(call));
+        co_return results;
     }
 
     asio::awaitable<std::vector<EVM::EmittedLogRecord>> EVM::getLogsSince(
@@ -870,18 +855,16 @@ contract OriginRegistryView
         }
 
         { // deploy registry implementation + proxy
-            if(co_await compile(
-                    contracts_dir / "registry" / "RegistryBase.sol",
-                    out_dir / "registry",
-                    contracts_dir,
-                    node_modules) == false)
+            // The local registry, compiled with every PT contract it builds on; connectorContract()
+            // reads the connector implementation from this output.
+            if(!co_await compile(_pt_path / "server" / "LocalRegistry.sol", out_dir / "registry", contracts_dir, node_modules))
             {
                 spdlog::error("Failed to compile registry");
                 co_return false;
             }
 
             const auto registry_impl_address_res = co_await deploy(
-                    out_dir / "registry" / "RegistryBase.bin", 
+                    out_dir / "registry" / "LocalRegistry.bin",
                     _genesis_address,
                     {}, 
                     DEFAULT_GAS_LIMIT, 
@@ -905,29 +888,6 @@ contract OriginRegistryView
 
             _registry_address = registry_proxy_address_res.value();
             spdlog::info("Registry proxy address: {}", evmc::hex(_registry_address));
-
-            // The local registry publishes from the start: it imports a chain entity's replica
-            // only when simulation needs one, and that never races a publication.
-            if(!co_await execute(_genesis_address, _registry_address,
-                   chain::constructSelector("openPublishing()"), DEFAULT_GAS_LIMIT, 0))
-            {
-                spdlog::error("Failed to open publishing on the local registry");
-                co_return false;
-            }
-        }
-
-        { // deploy the OriginRegistryView
-            const auto compiled = co_await compileSource(
-                "OriginRegistryView.sol", std::string(ORIGIN_REGISTRY_VIEW_SOURCE), "OriginRegistryView", out_dir / "origin-registry-view");
-            if(!compiled)
-            {
-                spdlog::error("Failed to compile the OriginRegistryView: {}", compiled.error().message);
-                co_return false;
-            }
-            std::istringstream code(evmc::hex(evmc::bytes_view{compiled->creation_code.data(), compiled->creation_code.size()}));
-            const auto view_address = co_await deploy(code, _genesis_address, {}, DEFAULT_GAS_LIMIT, 0);
-            if(!view_address) co_return false;
-            _origin_registry_view_address = *view_address;
         }
 
         { // deploy runner implementation + proxy

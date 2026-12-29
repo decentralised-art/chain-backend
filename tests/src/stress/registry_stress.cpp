@@ -59,21 +59,21 @@ namespace
         return address;
     }
 
-    TransformationRecord makeTransformationRecord(const std::string & name, const std::string & owner_hex)
+    TransformationRecord makeTransformationRecord(const std::string & name, const std::string & author_hex)
     {
         TransformationRecord record;
         record.mutable_transformation()->set_name(name);
         record.mutable_transformation()->set_sol_src("return x;");
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         return record;
     }
 
-    ConditionRecord makeConditionRecord(const std::string & name, const std::string & owner_hex)
+    ConditionRecord makeConditionRecord(const std::string & name, const std::string & author_hex)
     {
         ConditionRecord record;
         record.mutable_condition()->set_name(name);
         record.mutable_condition()->set_sol_src("return true;");
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         return record;
     }
 }
@@ -85,15 +85,15 @@ TEST_F(StressTest, Stress_Registry_LargeFormatBucketCursorPagination)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x11));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x12));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x13));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x11));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x12));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x13));
 
     std::vector<std::pair<chain::Address, ConnectorRecord>> batch;
     batch.reserve(connector_count);
     for(std::size_t i = 0; i < connector_count; ++i)
     {
-        ConnectorRecord record = makeConnectorRecord("STRESS_FMT_" + std::to_string(i), owner_hex);
+        ConnectorRecord record = makeConnectorRecord("STRESS_FMT_" + std::to_string(i), author_hex);
         addDimension(record, "TIME");
         addDimension(record, "PITCH");
         batch.emplace_back(makeAddressFromIndex(10'000 + i), std::move(record));
@@ -147,9 +147,9 @@ TEST_F(StressTest, Stress_Registry_DeepConnectorDependencyChainBatch)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x21));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x21));
     const chain::Address base_address = makeAddressFromIndex(200'001);
-    ConnectorRecord base = makeConnectorRecord("CHAIN_BASE", owner_hex);
+    ConnectorRecord base = makeConnectorRecord("CHAIN_BASE", author_hex);
     addDimension(base, "");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(base_address, std::move(base))));
 
@@ -159,7 +159,7 @@ TEST_F(StressTest, Stress_Registry_DeepConnectorDependencyChainBatch)
     for(std::size_t i = 1; i <= chain_depth; ++i)
     {
         const std::string name = "CHAIN_" + std::to_string(i);
-        ConnectorRecord record = makeConnectorRecord(name, owner_hex);
+        ConnectorRecord record = makeConnectorRecord(name, author_hex);
         addDimension(record, parent_name);
         batch.emplace_back(makeAddressFromIndex(200'001 + i), std::move(record));
         parent_name = name;
@@ -178,7 +178,7 @@ TEST_F(StressTest, Stress_Registry_DeepConnectorDependencyChainBatch)
     EXPECT_TRUE(chain::equalBytes32(*base_hash, *last_hash));
 }
 
-TEST_F(StressTest, Stress_Registry_LargeOwnerCursorForTransformationsAndConditions)
+TEST_F(StressTest, Stress_Registry_LargeAuthorCursorForTransformationsAndConditions)
 {
     const std::size_t transformations_count =
         readEnvSizeOrDefault("DCN_STRESS_TRANSFORMATIONS_COUNT", 4000);
@@ -188,7 +188,7 @@ TEST_F(StressTest, Stress_Registry_LargeOwnerCursorForTransformationsAndConditio
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x31));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x31));
 
     std::vector<std::pair<chain::Address, TransformationRecord>> transformations_batch;
     transformations_batch.reserve(transformations_count);
@@ -196,7 +196,7 @@ TEST_F(StressTest, Stress_Registry_LargeOwnerCursorForTransformationsAndConditio
     {
         transformations_batch.emplace_back(
             makeAddressFromIndex(300'000 + i),
-            makeTransformationRecord("TX_STRESS_" + std::to_string(i), owner_hex));
+            makeTransformationRecord("TX_STRESS_" + std::to_string(i), author_hex));
     }
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformationsBatch(std::move(transformations_batch), true)));
 
@@ -206,19 +206,19 @@ TEST_F(StressTest, Stress_Registry_LargeOwnerCursorForTransformationsAndConditio
     {
         conditions_batch.emplace_back(
             makeAddressFromIndex(400'000 + i),
-            makeConditionRecord("COND_STRESS_" + std::to_string(i), owner_hex));
+            makeConditionRecord("COND_STRESS_" + std::to_string(i), author_hex));
     }
     ASSERT_TRUE(runAwaitable(io_context, registry.addConditionsBatch(std::move(conditions_batch), true)));
 
-    const auto owner_opt = evmc::from_hex<chain::Address>(owner_hex);
-    ASSERT_TRUE(owner_opt.has_value());
-    const chain::Address owner = *owner_opt;
+    const auto author_opt = evmc::from_hex<chain::Address>(author_hex);
+    ASSERT_TRUE(author_opt.has_value());
+    const chain::Address author = *author_opt;
 
     std::optional<registry::NameCursor> tx_after;
     std::size_t tx_seen = 0;
     while(true)
     {
-        const auto page = runAwaitable(io_context, registry.getOwnedTransformationsCursor(owner, tx_after, 193));
+        const auto page = runAwaitable(io_context, registry.getAuthoredTransformationsCursor(author, tx_after, 193));
         tx_seen += page.entries.size();
         if(!page.has_more)
         {
@@ -233,7 +233,7 @@ TEST_F(StressTest, Stress_Registry_LargeOwnerCursorForTransformationsAndConditio
     std::size_t cond_seen = 0;
     while(true)
     {
-        const auto page = runAwaitable(io_context, registry.getOwnedConditionsCursor(owner, cond_after, 193));
+        const auto page = runAwaitable(io_context, registry.getAuthoredConditionsCursor(author, cond_after, 193));
         cond_seen += page.entries.size();
         if(!page.has_more)
         {
@@ -253,15 +253,15 @@ TEST_F(StressTest, DISABLED_Stress_Registry_MillionConnectorsSingleFormat)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x41));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_hex, 0x42));
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", owner_hex, 0x43));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x41));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_hex, 0x42));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "PITCH", author_hex, 0x43));
 
     std::vector<std::pair<chain::Address, ConnectorRecord>> batch;
     batch.reserve(connector_count);
     for(std::size_t i = 0; i < connector_count; ++i)
     {
-        ConnectorRecord record = makeConnectorRecord("HEAVY_FMT_" + std::to_string(i), owner_hex);
+        ConnectorRecord record = makeConnectorRecord("HEAVY_FMT_" + std::to_string(i), author_hex);
         addDimension(record, "TIME");
         addDimension(record, "PITCH");
         batch.emplace_back(makeAddressFromIndex(500'000 + i), std::move(record));
@@ -284,9 +284,9 @@ TEST_F(StressTest, DISABLED_Stress_Registry_DeepConnectorDependencyChain10k)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x51));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x51));
     const chain::Address base_address = makeAddressFromIndex(700'000);
-    ConnectorRecord base = makeConnectorRecord("HEAVY_CHAIN_BASE", owner_hex);
+    ConnectorRecord base = makeConnectorRecord("HEAVY_CHAIN_BASE", author_hex);
     addDimension(base, "");
     ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(base_address, std::move(base))));
 
@@ -296,7 +296,7 @@ TEST_F(StressTest, DISABLED_Stress_Registry_DeepConnectorDependencyChain10k)
     for(std::size_t i = 1; i <= chain_depth; ++i)
     {
         const std::string name = "HEAVY_CHAIN_" + std::to_string(i);
-        ConnectorRecord record = makeConnectorRecord(name, owner_hex);
+        ConnectorRecord record = makeConnectorRecord(name, author_hex);
         addDimension(record, parent_name);
         batch.emplace_back(makeAddressFromIndex(700'000 + i), std::move(record));
         parent_name = name;
@@ -309,7 +309,7 @@ TEST_F(StressTest, DISABLED_Stress_Registry_DeepConnectorDependencyChain10k)
     ASSERT_TRUE(record_handle.has_value());
 }
 
-TEST_F(StressTest, DISABLED_Stress_Registry_MillionOwnerEntriesForTransformationsAndConditions)
+TEST_F(StressTest, DISABLED_Stress_Registry_MillionAuthorEntriesForTransformationsAndConditions)
 {
     const std::size_t transformations_count =
         readEnvSizeOrDefault("DCN_STRESS_HEAVY_TRANSFORMATIONS_COUNT", 1'000'000);
@@ -319,10 +319,10 @@ TEST_F(StressTest, DISABLED_Stress_Registry_MillionOwnerEntriesForTransformation
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0x61));
-    const auto owner_opt = evmc::from_hex<chain::Address>(owner_hex);
-    ASSERT_TRUE(owner_opt.has_value());
-    const chain::Address owner = *owner_opt;
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0x61));
+    const auto author_opt = evmc::from_hex<chain::Address>(author_hex);
+    ASSERT_TRUE(author_opt.has_value());
+    const chain::Address author = *author_opt;
 
     std::vector<std::pair<chain::Address, TransformationRecord>> tx_batch;
     tx_batch.reserve(transformations_count);
@@ -330,7 +330,7 @@ TEST_F(StressTest, DISABLED_Stress_Registry_MillionOwnerEntriesForTransformation
     {
         tx_batch.emplace_back(
             makeAddressFromIndex(800'000 + i),
-            makeTransformationRecord("HEAVY_TX_" + std::to_string(i), owner_hex));
+            makeTransformationRecord("HEAVY_TX_" + std::to_string(i), author_hex));
     }
     ASSERT_TRUE(runAwaitable(io_context, registry.addTransformationsBatch(std::move(tx_batch), true)));
 
@@ -340,7 +340,7 @@ TEST_F(StressTest, DISABLED_Stress_Registry_MillionOwnerEntriesForTransformation
     {
         cond_batch.emplace_back(
             makeAddressFromIndex(1'800'000 + i),
-            makeConditionRecord("HEAVY_COND_" + std::to_string(i), owner_hex));
+            makeConditionRecord("HEAVY_COND_" + std::to_string(i), author_hex));
     }
     ASSERT_TRUE(runAwaitable(io_context, registry.addConditionsBatch(std::move(cond_batch), true)));
 
@@ -348,7 +348,7 @@ TEST_F(StressTest, DISABLED_Stress_Registry_MillionOwnerEntriesForTransformation
     std::size_t tx_seen = 0;
     while(true)
     {
-        const auto page = runAwaitable(io_context, registry.getOwnedTransformationsCursor(owner, tx_after, 2048));
+        const auto page = runAwaitable(io_context, registry.getAuthoredTransformationsCursor(author, tx_after, 2048));
         tx_seen += page.entries.size();
         if(!page.has_more)
         {
@@ -363,7 +363,7 @@ TEST_F(StressTest, DISABLED_Stress_Registry_MillionOwnerEntriesForTransformation
     std::size_t cond_seen = 0;
     while(true)
     {
-        const auto page = runAwaitable(io_context, registry.getOwnedConditionsCursor(owner, cond_after, 2048));
+        const auto page = runAwaitable(io_context, registry.getAuthoredConditionsCursor(author, cond_after, 2048));
         cond_seen += page.entries.size();
         if(!page.has_more)
         {

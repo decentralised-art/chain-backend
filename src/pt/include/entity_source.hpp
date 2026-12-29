@@ -43,10 +43,15 @@ namespace dcn::pt
     /// checkEntityBodyText.
     std::optional<std::string> checkEntityInput(std::uint32_t args_count, std::string_view body);
 
+    /// The `identity` function of a generated transformation or condition named `name`: it returns
+    /// abi.encode(kind, PT_ENTITY_VERSION, name, contentHash) from assembly, with the kind and the
+    /// name's words as literals.
+    std::string entityIdentityFunction(EntityKind kind, std::string_view name);
+
     /// Checks solc's compact syntax tree of `generated` against the template it was generated from:
     /// the template's pragma, import and contract, the contract's template bases and only its
-    /// constructor and designated function, whose body block spans exactly the template's
-    /// braces. The user-written body is then the only user code, inside a view function.
+    /// constructor, its generated `identity` and `getArgsCount`, and its designated function,
+    /// whose body block spans exactly the template's braces. The user-written body is then the only user code, inside a view function.
     /// It must also read no `args[N]`, with N an integer literal, at or past its args_count:
     /// the base contract takes exactly args_count arguments, so such a read always reverts.
     ///

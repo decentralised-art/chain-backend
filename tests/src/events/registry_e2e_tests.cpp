@@ -101,7 +101,7 @@ TEST_F(UnitTest, Events_Registry_E2E_ConnectorAndTransformationMaterializeInBoth
     helpers::runAwaitable(io, evm.addAccount(caller, evm::DEFAULT_GAS_LIMIT));
     helpers::runAwaitable(io, evm.setGas(caller, evm::DEFAULT_GAS_LIMIT));
 
-    const std::string owner_hex = chain::addressToHex(caller);
+    const std::string author_hex = chain::addressToHex(caller);
     const std::string tf_name   = "e2e_scale_tf";
     const std::string conn_name = "e2e_connector";
 
@@ -149,7 +149,7 @@ TEST_F(UnitTest, Events_Registry_E2E_ConnectorAndTransformationMaterializeInBoth
     {
         // -- 1. Deploy transformation -------------------------------------------
         TransformationRecord tf_record;
-        tf_record.set_owner(owner_hex);
+        tf_record.set_author(author_hex);
         tf_record.mutable_transformation()->set_name(tf_name);
         tf_record.mutable_transformation()->set_sol_src("return x * 2;");
 
@@ -166,7 +166,7 @@ TEST_F(UnitTest, Events_Registry_E2E_ConnectorAndTransformationMaterializeInBoth
 
         // -- 2. Deploy connector with transformation dependency -----------------
         ConnectorRecord conn_record;
-        conn_record.set_owner(owner_hex);
+        conn_record.set_author(author_hex);
         conn_record.mutable_connector()->set_name(conn_name);
         auto * dim = conn_record.mutable_connector()->add_dimensions();
         auto * tf_def = dim->add_transformations();

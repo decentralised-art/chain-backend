@@ -21,7 +21,12 @@ namespace dcn::parse
      */
     template<>
     Result<std::vector<Particles>> parseFromJson(json json, use_json_t);
+}
 
-    template<>
-    Result<std::vector<Particles>> decodeBytes(const std::vector<uint8_t> & bytes);
+namespace dcn::pt
+{
+    /// The particles of every scalar from what Runner.genWithPaths returns: `uint32[][]`, one
+    /// array per scalar, and `string[]`, the path of each scalar in the same order. The output
+    /// comes from a node, so every offset and length is checked; the counts must agree.
+    parse::Result<std::vector<Particles>> decodeParticles(const std::vector<std::uint8_t> & output);
 }

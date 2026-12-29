@@ -122,13 +122,11 @@ namespace
         record.tx_hash = hexBytes(0x22, 32);
         record.log_index = 0;
         record.address = hexAddress(0xAB);
-        record.topics = { topicForEvent("TransformationAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)") };
-        record.data_hex = encodeSimpleAddedEventDataV2(
-            makeAddressFromByte(0x41),
+        record.topics = { publishedTopic(), addressTopic(makeAddressFromByte(0x42)) };
+        record.data_hex = encodePublishedEventData(
+            pt::EntityKind::TRANSFORMATION,
             "fake_entity",
-            makeAddressFromByte(0x43),
-            makeAddressFromByte(0x42),
-            2);
+            makeAddressFromByte(0x43));
         record.block_time = 1'700'000'000;
         return record;
     }

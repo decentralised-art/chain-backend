@@ -25,11 +25,11 @@ namespace dcn::tests::helpers
         return address;
     }
 
-    inline ConnectorRecord makeConnectorRecord(const std::string & name, const std::string & owner_hex)
+    inline ConnectorRecord makeConnectorRecord(const std::string & name, const std::string & author_hex)
     {
         ConnectorRecord record;
         record.mutable_connector()->set_name(name);
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         return record;
     }
 
@@ -62,11 +62,11 @@ namespace dcn::tests::helpers
         asio::io_context & io_context,
         registry::Registry & registry,
         const std::string & name,
-        const std::string & owner_hex,
+        const std::string & author_hex,
         std::uint8_t address_byte,
         std::uint32_t dimensions_count = 1)
     {
-        ConnectorRecord record = makeConnectorRecord(name, owner_hex);
+        ConnectorRecord record = makeConnectorRecord(name, author_hex);
         for(std::uint32_t i = 0; i < dimensions_count; ++i)
         {
             addDimension(record, "");

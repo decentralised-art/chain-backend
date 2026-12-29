@@ -16,5 +16,5 @@ message Transformation {
 message TransformationRecord 
 {
   Transformation transformation = 1;
-  string owner = 2;
+  string author = 2;
 }

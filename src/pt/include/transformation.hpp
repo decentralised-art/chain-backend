@@ -33,32 +33,6 @@ namespace dcn
     parse::Result<pt::EntitySolidity> constructTransformationSolidityCode(const Transformation & transformation);
 }
 
-namespace dcn::pt
-{
-    struct TransformationAddedEvent
-    {
-        chain::Address caller{};
-        std::string name;
-        chain::Address transformation_address{};
-        chain::Address owner{};
-        std::uint32_t args_count{};
-        evmc::bytes32 content_hash{};
-        evmc::bytes32 metadata_hash{};
-        evmc::bytes32 runtime_code_hash{};
-    };
-
-    std::optional<TransformationAddedEvent> decodeTransformationAddedEvent(
-        const std::uint8_t* data,
-        std::size_t data_size,
-        const evmc::bytes32 topics[],
-        std::size_t num_topics);
-
-    std::optional<TransformationAddedEvent> decodeTransformationAddedEvent(
-        const std::string & data_hex,
-        const std::vector<std::string> & topics_hex);
-
-}
-
 namespace dcn::parse
 {   
     /**
