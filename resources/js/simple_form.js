@@ -14,6 +14,12 @@ export { copyTextFromElement } from "./utils";
 // --------------------------------------------------------------------------
 // Transformation
 // --------------------------------------------------------------------------
+// Omitted when blank, so the server's "args_count is required" message surfaces.
+function readArgsCount(id) {
+    const value = document.getElementById(id).value.trim();
+    return value === '' ? undefined : Number(value);
+}
+
 export async function getTransformation() {
     const name = document.getElementById('in_transformationName').value.trim();
 
@@ -42,7 +48,7 @@ export function updateTransformationPreview() {
     syncTransformationFormAvailability();
     const name = document.getElementById('in_transformationName').value.trim();
     const sol_src = document.getElementById('POST_transformationCode').value.trim();
-    const obj = { name, sol_src };
+    const obj = { name, args_count: readArgsCount('in_transformationArgsCount'), sol_src };
     document.getElementById('POST_transformationRequestBody').textContent = JSON.stringify(obj, null, 2);
 }
 
@@ -59,6 +65,7 @@ export function populateStructuredTransformation(jsonOrObject) {
 
     nameInput.value = data.name || '';
     codeInput.value = data.sol_src || '';
+    document.getElementById('in_transformationArgsCount').value = data.args_count ?? '';
 
     updateTransformationPreview(); // trigger live preview rendering
 }
@@ -66,6 +73,7 @@ export function populateStructuredTransformation(jsonOrObject) {
 export async function sendStructuredTransformation() {
     const name = document.getElementById('in_transformationName').value.trim();
     const sol_src = document.getElementById('POST_transformationCode').value.trim();
+    const args_count = readArgsCount('in_transformationArgsCount');
 
     const responseCodeDiv = document.getElementById('transformationResponseCode');
     const responseBodyDiv = document.getElementById('transformationResponseBody');
@@ -81,7 +89,7 @@ export async function sendStructuredTransformation() {
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ name, sol_src }),
+            body: JSON.stringify({ name, args_count, sol_src }),
         });
         const text = await res.text();
         responseCodeDiv.textContent = res.status;
@@ -123,7 +131,7 @@ export function updateConditionPreview() {
     syncConditionFormAvailability();
     const name = document.getElementById('in_conditionName').value.trim();
     const sol_src = document.getElementById('POST_conditionCode').value.trim();
-    const obj = { name, sol_src };
+    const obj = { name, args_count: readArgsCount('in_conditionArgsCount'), sol_src };
     document.getElementById('POST_conditionRequestBody').textContent = JSON.stringify(obj, null, 2);
 }
 
@@ -140,6 +148,7 @@ export function populateStructuredCondition(jsonOrObject) {
 
     nameInput.value = data.name || '';
     codeInput.value = data.sol_src || '';
+    document.getElementById('in_conditionArgsCount').value = data.args_count ?? '';
 
     updateConditionPreview(); // trigger live preview rendering
 }
@@ -147,6 +156,7 @@ export function populateStructuredCondition(jsonOrObject) {
 export async function sendStructuredCondition() {
     const name = document.getElementById('in_conditionName').value.trim();
     const sol_src = document.getElementById('POST_conditionCode').value.trim();
+    const args_count = readArgsCount('in_conditionArgsCount');
 
     const responseCodeDiv = document.getElementById('conditionResponseCode');
     const responseBodyDiv = document.getElementById('conditionResponseBody');
@@ -162,7 +172,7 @@ export async function sendStructuredCondition() {
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ name, sol_src }),
+            body: JSON.stringify({ name, args_count, sol_src }),
         });
         const text = await res.text();
         responseCodeDiv.textContent = res.status;
@@ -2698,6 +2708,9 @@ async function fetchFormatResourcesPage(resetPagination) {
             }).join('')
             : '(none)';
 
+        const totalDiv = document.getElementById('formatTotalConnectors');
+        if (totalDiv) totalDiv.textContent = `Total connectors: ${data.total_connectors ?? '?'}`;
+
         const formatCursor = normalizeCursorObject(data.cursor);
 
         formatHasMore = formatCursor.hasMore;
@@ -2719,6 +2732,45 @@ async function fetchFormatResourcesPage(resetPagination) {
 
 export async function fetchFormatResources() {
     return fetchFormatResourcesPage(true);
+}
+
+// Registry-wide lists (GET /accounts, GET /formats), paged by the cursor each response returns.
+const registryListNext = { accounts: null, formats: null };
+
+export async function fetchRegistryList(kind, reset) {
+    const out = document.getElementById(`${kind}ListBody`);
+    const limit = Number.parseInt(document.getElementById(`${kind}ListLimit`).value, 10);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 256) {
+        alert('Limit must be between 1 and 256.');
+        return;
+    }
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (!reset && registryListNext[kind]) params.set('after', registryListNext[kind]);
+    try {
+        const res = await fetch(apiUrl(`/${kind}?${params}`));
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+        registryListNext[kind] = res.ok && data.cursor?.has_more ? normalizeCursorToken(data.cursor.next_after) : null;
+    } catch (error) {
+        out.textContent = `❌ ${error.message}`;
+        registryListNext[kind] = null;
+    }
+    document.getElementById(`btn_next_${kind}`).disabled = !registryListNext[kind];
+}
+
+export async function fetchArtifact() {
+    const out = document.getElementById('artifactBody');
+    const hash = document.getElementById('artifactHashInput').value.trim();
+    if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) {
+        out.textContent = '❌ Content hash must be 0x followed by 64 hex digits.';
+        return;
+    }
+    try {
+        const res = await fetch(apiUrl(`/artifact/${hash}`));
+        out.textContent = res.ok ? formatJSON(await res.text()) : `❌ HTTP ${res.status}`;
+    } catch (error) {
+        out.textContent = `❌ ${error.message}`;
+    }
 }
 
 scheduleSimpleFormInitialization();
@@ -2821,17 +2873,19 @@ export async function fetchHistoryEvents() {
         return;
     }
 
-    const params = [`limit=${limit}`];
+    const params = new URLSearchParams({ limit: String(limit) });
     const before = beforeInput ? decodeQueryField(beforeInput.value.trim()) : '';
     const type = typeInput ? decodeQueryField(typeInput.value.trim()) : '';
-    if (before) params.push(`before=${before}`);
-    if (type) params.push(`type=${type}`);
+    const unfinalized = document.getElementById('eventsHistoryUnfinalizedInput')?.value ?? '';
+    if (before) params.set('before', before);
+    if (type) params.set('type', type);
+    if (unfinalized) params.set('include_unfinalized', unfinalized);
 
     resetHistoryPagination();
     if (listDiv) listDiv.textContent = 'Loading...';
 
     try {
-        const res = await fetch(apiUrl(`/feed?${params.join('&')}`));
+        const res = await fetch(apiUrl(`/feed?${params}`));
         const data = await res.json();
         if (!res.ok) {
             throw new Error(typeof data?.message === 'string' ? data.message : `HTTP ${res.status}`);

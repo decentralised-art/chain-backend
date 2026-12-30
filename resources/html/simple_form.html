@@ -57,6 +57,8 @@
             connectEventsFeed,
             disconnectEventsFeed,
             fetchHistoryEvents,
+            fetchRegistryList,
+            fetchArtifact,
             nextHistoryPage,
 
             updateExecuteActionAvailability,
@@ -91,12 +93,14 @@
 
         document.getElementById('in_transformationName').addEventListener('input', updateTransformationPreview);
         document.getElementById('POST_transformationCode').addEventListener('input', updateTransformationPreview);
+        document.getElementById('in_transformationArgsCount').addEventListener('input', updateTransformationPreview);
         document.getElementById('btn_sendStructuredTransformation').addEventListener('click', sendStructuredTransformation);
         document.getElementById('btn_getTransformation').addEventListener('click', getTransformation);
         document.getElementById('btn_transformationCopyRequest').addEventListener('click', () => copyTextFromElement('POST_transformationRequestBody'));
 
         document.getElementById('in_conditionName').addEventListener('input', updateConditionPreview);
         document.getElementById('POST_conditionCode').addEventListener('input', updateConditionPreview);
+        document.getElementById('in_conditionArgsCount').addEventListener('input', updateConditionPreview);
         document.getElementById('btn_sendStructuredCondition').addEventListener('click', sendStructuredCondition);
         document.getElementById('btn_getCondition').addEventListener('click', getCondition);
         document.getElementById('btn_conditionCopyRequest').addEventListener('click', () => copyTextFromElement('POST_conditionRequestBody'));
@@ -126,6 +130,11 @@
         document.getElementById('btn_fetchAccountData').addEventListener('click', fetchAccountResources);
         document.getElementById('btn_prevAccountPage').addEventListener('click', prevPage);
         document.getElementById('btn_nextAccountPage').addEventListener('click', nextPage);
+        document.getElementById('btn_load_accounts').addEventListener('click', () => fetchRegistryList('accounts', true));
+        document.getElementById('btn_next_accounts').addEventListener('click', () => fetchRegistryList('accounts', false));
+        document.getElementById('btn_load_formats').addEventListener('click', () => fetchRegistryList('formats', true));
+        document.getElementById('btn_next_formats').addEventListener('click', () => fetchRegistryList('formats', false));
+        document.getElementById('btn_fetchArtifact').addEventListener('click', fetchArtifact);
         document.getElementById('btn_fetchFormatData').addEventListener('click', fetchFormatResources);
         document.getElementById('btn_prevFormatPage').addEventListener('click', prevFormatPage);
         document.getElementById('btn_nextFormatPage').addEventListener('click', nextFormatPage);
@@ -273,7 +282,7 @@
                             <div class="form-row">
                                 <div class="form-field">
                                     <label>Particle count</label>
-                                    <input id="executeN" type="number" placeholder="5">
+                                    <input id="executeN" type="number" placeholder="5" min="1" max="65536" step="1">
                                 </div>
                             </div>
 
@@ -387,6 +396,9 @@
                             <label>Name</label>
                             <input type="text" id="in_transformationName" placeholder="add">
 
+                            <label>Argument count (0-64)</label>
+                            <input type="number" id="in_transformationArgsCount" min="0" max="64" step="1" placeholder="1">
+
                             <label>Solidity code</label>
                             <div class="request-body inline-code-fragment">function run(uint32 x, uint32 [] calldata args) view external returns (uint32){</div>
                             <textarea id="POST_transformationCode" placeholder="return x + args[0];"></textarea>
@@ -429,6 +441,9 @@
                         <div class="tab-column tab-column-code-editor">
                             <label>Name</label>
                             <input type="text" id="in_conditionName" placeholder="is_active">
+
+                            <label>Argument count (0-64)</label>
+                            <input type="number" id="in_conditionArgsCount" min="0" max="64" step="1" placeholder="1">
 
                             <label>Solidity code</label>
                             <div class="request-body inline-code-fragment">function check(int32 [] calldata args) view external returns (bool){</div>
@@ -575,6 +590,7 @@
                                     <input type="text" id="formatHashInput" placeholder="17aebb0abec53c6d719a0aea78182f16acd4ffb4fb9fdce652ef61a5e486c04f">
 
                                     <button id="btn_fetchFormatData" class="action-button">Fetch format data</button>
+                                    <div id="formatTotalConnectors"></div>
 
                                     <div class="page-controls">
                                         <button id="btn_prevFormatPage">⬅ Prev</button>
@@ -594,6 +610,63 @@
                                             <div id="formatConnectorsList" class="response-body">Waiting...</div>
                                         </div>
                                     </div>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section class="explore-section">
+                            <div class="group-head">
+                                <h2>All Accounts</h2>
+                                <p>List every account known to the registry</p>
+                            </div>
+                            <div class="tab-grid">
+                                <div class="tab-column">
+                                    <label>Limit</label>
+                                    <input type="number" id="accountsListLimit" value="20" min="1" max="256">
+                                    <div class="button-row">
+                                        <button id="btn_load_accounts" class="action-button">Load</button>
+                                        <button id="btn_next_accounts" class="action-button" disabled>Next page</button>
+                                    </div>
+                                </div>
+                                <div class="tab-column">
+                                    <pre id="accountsListBody" class="response-body">Waiting...</pre>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section class="explore-section">
+                            <div class="group-head">
+                                <h2>All Formats</h2>
+                                <p>List every known connector format hash</p>
+                            </div>
+                            <div class="tab-grid">
+                                <div class="tab-column">
+                                    <label>Limit</label>
+                                    <input type="number" id="formatsListLimit" value="20" min="1" max="256">
+                                    <div class="button-row">
+                                        <button id="btn_load_formats" class="action-button">Load</button>
+                                        <button id="btn_next_formats" class="action-button" disabled>Next page</button>
+                                    </div>
+                                </div>
+                                <div class="tab-column">
+                                    <pre id="formatsListBody" class="response-body">Waiting...</pre>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section class="explore-section">
+                            <div class="group-head">
+                                <h2>Artifact</h2>
+                                <p>Retrieve the canonical artifact for a content hash</p>
+                            </div>
+                            <div class="tab-grid">
+                                <div class="tab-column">
+                                    <label>Content hash</label>
+                                    <input type="text" id="artifactHashInput" placeholder="0x...">
+                                    <button id="btn_fetchArtifact" class="action-button">Fetch artifact</button>
+                                </div>
+                                <div class="tab-column">
+                                    <pre id="artifactBody" class="response-body">Waiting...</pre>
                                 </div>
                             </div>
                         </section>
@@ -650,6 +723,13 @@
                                         <option value="transformation_added"></option>
                                         <option value="condition_added"></option>
                                     </datalist>
+
+                                    <label>Unfinalized events</label>
+                                    <select id="eventsHistoryUnfinalizedInput">
+                                        <option value="">Include (default)</option>
+                                        <option value="1">Include (1)</option>
+                                        <option value="0">Finalized only (0)</option>
+                                    </select>
 
                                     <div class="button-row">
                                         <button id="btn_fetchHistoryEvents" class="action-button">Fetch history</button>
