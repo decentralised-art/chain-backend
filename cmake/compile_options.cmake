@@ -119,6 +119,11 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     message(STATUS "GCC version: ${CMAKE_CXX_COMPILER_VERSION}")
 
     add_compile_options(
+        # GCC false positives on asio coroutine frames (aligned_alloc vs. operator delete,
+        # structured bindings across co_await); still reported as warnings.
+        -Wno-error=maybe-uninitialized
+        -Wno-error=mismatched-new-delete
+
         # Debug config
         "$<$<CONFIG:Debug>:-O0>"
         "$<$<CONFIG:Debug>:-g3>"
