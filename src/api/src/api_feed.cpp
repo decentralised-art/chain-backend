@@ -264,11 +264,12 @@ namespace dcn
 
     asio::awaitable<void> GET_feedStream(
         asio::ip::tcp::socket & sock,
-        const http::Request &,
+        const http::Request & request,
         std::vector<server::RouteArg> route_args,
         server::QueryArgsList query_args,
         std::chrono::steady_clock::time_point & deadline,
-        feed::IFeedRepository & feed_repo)
+        feed::IFeedRepository & feed_repo,
+        server::StreamAdmission & admission)
     {
         const auto refreshDeadline = [&deadline]()
         {
@@ -305,6 +306,17 @@ namespace dcn
                 co_return;
             }
             stream_query.limit = *limit_res;
+        }
+
+        auto lease = admission.acquire(request.getClient());
+        if(!lease)
+        {
+            const auto status = lease.error() == server::StreamAdmission::Rejection::PEER_LIMIT
+                ? http::Code::TooManyRequests : http::Code::ServiceUnavailable;
+            co_await writeRaw(sock, std::format(
+                "HTTP/1.1 {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n"
+                "Retry-After: 1\r\nContent-Length: 0\r\n\r\n", status));
+            co_return;
         }
 
         // Response head — no Content-Length (body is unbounded). X-Accel-Buffering: no
@@ -376,12 +388,6 @@ namespace dcn
             live_query.since_seq = last_seq;
             live_query.limit = STREAM_LIVE_LIMIT;
             const feed::StreamPage live_page = feed_repo.getStreamPage(live_query);
-
-            spdlog::debug("SSE feed/stream poll: since_seq={} returned deltas={} page_last_seq={} min_available={}",
-                last_seq,
-                live_page.deltas.size(),
-                live_page.last_seq.has_value() ? *live_page.last_seq : -1,
-                live_page.min_available_seq);
 
             if(!live_page.deltas.empty())
             {

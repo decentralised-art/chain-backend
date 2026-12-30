@@ -12,13 +12,16 @@
 #include <string>
 
 #include <evmc/hex.hpp>
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
 
 #include "sqlite/statement.hpp"
+#include "sqlite/column.hpp"
 #include "sqlite/exec.hpp"
 
 #include "sqlite_registry_store.hpp"
+#include "artifact.hpp"
 #include "format_hash.hpp"
 #include "hex.hpp"
 
@@ -48,6 +51,51 @@ namespace dcn::registry
         static int bindBytes32(sqlite3_stmt * stmt, int index, const evmc::bytes32 & value)
         {
             return sqlite3_bind_blob(stmt, index, value.bytes, static_cast<int>(BYTES32_SIZE), SQLITE_TRANSIENT);
+        }
+
+        // A connector's scalar entries as stored in chain_creation_code: JSON with the hash entries as
+        // [scalar_hash, path_hash] and the display entries as [scalar, path_hash, tail_id].
+        std::string encodeScalarEntries(const chain::ResolvedScalarEntries & entries)
+        {
+            nlohmann::json hashes = nlohmann::json::array();
+            for(const auto & entry : entries.hash_entries)
+            {
+                hashes.push_back(nlohmann::json::array({chain::bytes32ToHex(entry.scalar_hash), chain::bytes32ToHex(entry.path_hash)}));
+            }
+            nlohmann::json display = nlohmann::json::array();
+            for(const auto & label : entries.display_entries)
+            {
+                display.push_back(nlohmann::json::array({label.scalar, chain::bytes32ToHex(label.path_hash), label.tail_id}));
+            }
+            return nlohmann::json{{"hash", std::move(hashes)}, {"display", std::move(display)}}.dump();
+        }
+
+        // nullptr when `text` is not what encodeScalarEntries writes.
+        std::shared_ptr<const chain::ResolvedScalarEntries> decodeScalarEntries(const std::string & text)
+        {
+            try
+            {
+                const auto value = nlohmann::json::parse(text);
+                chain::ResolvedScalarEntries out;
+                for(const auto & entry : value.at("hash"))
+                {
+                    const auto scalar_hash = evmc::from_hex<evmc::bytes32>(entry.at(0).get<std::string>());
+                    const auto path_hash = evmc::from_hex<evmc::bytes32>(entry.at(1).get<std::string>());
+                    if(!scalar_hash || !path_hash || entry.size() != 2) return nullptr;
+                    out.hash_entries.push_back({*scalar_hash, *path_hash});
+                }
+                for(const auto & label : value.at("display"))
+                {
+                    const auto path_hash = evmc::from_hex<evmc::bytes32>(label.at(1).get<std::string>());
+                    if(!path_hash || label.size() != 3) return nullptr;
+                    out.display_entries.push_back({label.at(0).get<std::string>(), *path_hash, label.at(2).get<std::uint32_t>()});
+                }
+                return std::make_shared<const chain::ResolvedScalarEntries>(std::move(out));
+            }
+            catch(const nlohmann::json::exception &)
+            {
+                return nullptr;
+            }
         }
 
         static std::optional<evmc::bytes32> columnBytes32(sqlite3_stmt * stmt, int index)
@@ -85,17 +133,6 @@ namespace dcn::registry
             case EntityKind::CONNECTOR: return "connectors";
             case EntityKind::TRANSFORMATION: return "transformations";
             case EntityKind::CONDITION: return "conditions";
-            }
-            std::terminate();
-        }
-
-        static const char * ownedTable(const EntityKind kind)
-        {
-            switch(kind)
-            {
-            case EntityKind::CONNECTOR: return "owned_connectors";
-            case EntityKind::TRANSFORMATION: return "owned_transformations";
-            case EntityKind::CONDITION: return "owned_conditions";
             }
             std::terminate();
         }
@@ -176,14 +213,11 @@ namespace dcn::registry
                 "registry_address TEXT NOT NULL DEFAULT '0x0',"
                 "entity_address BLOB NOT NULL DEFAULT (zeroblob(20)),"
                 "name TEXT NOT NULL,"
-                "owner BLOB NOT NULL,"
+                "author BLOB NOT NULL,"
                 "format_hash BLOB NOT NULL,"
                 "condition_name TEXT NOT NULL,"
                 "content_hash TEXT NOT NULL DEFAULT '',"
-                "metadata_hash TEXT NOT NULL DEFAULT '',"
-                "runtime_code_hash TEXT NOT NULL DEFAULT '',"
                 "definition_conflict INTEGER NOT NULL DEFAULT 0,"
-                "active INTEGER NOT NULL DEFAULT 1,"
                 "origin_block_hash TEXT NOT NULL DEFAULT '',"
                 "origin_log_index INTEGER NOT NULL DEFAULT 0,"
                 "created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))"
@@ -246,11 +280,10 @@ namespace dcn::registry
                 "CREATE TABLE IF NOT EXISTS transformations ("
                 "source_id TEXT NOT NULL DEFAULT 'local', chain_namespace TEXT NOT NULL DEFAULT 'local', chain_id INTEGER NOT NULL DEFAULT 1,"
                 "registry_address TEXT NOT NULL DEFAULT '0x0', entity_address BLOB NOT NULL DEFAULT (zeroblob(20)), name TEXT NOT NULL,"
-                "owner BLOB NOT NULL,"
+                "author BLOB NOT NULL,"
                 "args_count INTEGER NOT NULL,"
-                "content_hash TEXT NOT NULL DEFAULT '', metadata_hash TEXT NOT NULL DEFAULT '',"
-                "runtime_code_hash TEXT NOT NULL DEFAULT '',"
-                "definition_conflict INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,"
+                "content_hash TEXT NOT NULL DEFAULT '',"
+                "definition_conflict INTEGER NOT NULL DEFAULT 0,"
                 "origin_block_hash TEXT NOT NULL DEFAULT '', origin_log_index INTEGER NOT NULL DEFAULT 0,"
                 "created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))"
                 ",PRIMARY KEY(source_id, name)"
@@ -259,11 +292,10 @@ namespace dcn::registry
                 "CREATE TABLE IF NOT EXISTS conditions ("
                 "source_id TEXT NOT NULL DEFAULT 'local', chain_namespace TEXT NOT NULL DEFAULT 'local', chain_id INTEGER NOT NULL DEFAULT 1,"
                 "registry_address TEXT NOT NULL DEFAULT '0x0', entity_address BLOB NOT NULL DEFAULT (zeroblob(20)), name TEXT NOT NULL,"
-                "owner BLOB NOT NULL,"
+                "author BLOB NOT NULL,"
                 "args_count INTEGER NOT NULL,"
-                "content_hash TEXT NOT NULL DEFAULT '', metadata_hash TEXT NOT NULL DEFAULT '',"
-                "runtime_code_hash TEXT NOT NULL DEFAULT '',"
-                "definition_conflict INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,"
+                "content_hash TEXT NOT NULL DEFAULT '',"
+                "definition_conflict INTEGER NOT NULL DEFAULT 0,"
                 "origin_block_hash TEXT NOT NULL DEFAULT '', origin_log_index INTEGER NOT NULL DEFAULT 0,"
                 "created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))"
                 ",PRIMARY KEY(source_id, name)"
@@ -283,35 +315,17 @@ namespace dcn::registry
                 "tail_id INTEGER NOT NULL,"
                 "PRIMARY KEY(format_hash, scalar, path_hash, tail_id)"
                 ");") &&
-            _exec(
-                "CREATE TABLE IF NOT EXISTS owned_connectors ("
-                "source_id TEXT NOT NULL DEFAULT 'local',"
-                "owner BLOB NOT NULL,"
-                "name TEXT NOT NULL,"
-                "PRIMARY KEY(source_id, owner, name)"
-                ");") &&
-            _exec(
-                "CREATE TABLE IF NOT EXISTS owned_transformations ("
-                "source_id TEXT NOT NULL DEFAULT 'local',"
-                "owner BLOB NOT NULL,"
-                "name TEXT NOT NULL,"
-                "PRIMARY KEY(source_id, owner, name)"
-                ");") &&
-            _exec(
-                "CREATE TABLE IF NOT EXISTS owned_conditions ("
-                "source_id TEXT NOT NULL DEFAULT 'local',"
-                "owner BLOB NOT NULL,"
-                "name TEXT NOT NULL,"
-                "PRIMARY KEY(source_id, owner, name)"
-                ");") &&
             _exec("CREATE INDEX IF NOT EXISTS idx_format_members_format_name ON format_members(format_hash, name);") &&
+            _exec("CREATE INDEX IF NOT EXISTS idx_format_members_source_name ON format_members(source_id, name);") &&
             _exec("CREATE INDEX IF NOT EXISTS idx_scalar_labels_format ON scalar_labels_by_format(format_hash);") &&
-            _exec("CREATE INDEX IF NOT EXISTS idx_owned_connectors_owner_name ON owned_connectors(owner, name);") &&
-            _exec("CREATE INDEX IF NOT EXISTS idx_owned_transformations_owner_name ON owned_transformations(owner, name);") &&
-            _exec("CREATE INDEX IF NOT EXISTS idx_owned_conditions_owner_name ON owned_conditions(owner, name);") &&
+            _exec("CREATE INDEX IF NOT EXISTS idx_connectors_author_name ON connectors(author, name);") &&
+            _exec("CREATE INDEX IF NOT EXISTS idx_transformations_author_name ON transformations(author, name);") &&
+            _exec("CREATE INDEX IF NOT EXISTS idx_conditions_author_name ON conditions(author, name);") &&
+            _exec(
+                "CREATE TABLE IF NOT EXISTS artifacts (content_hash TEXT PRIMARY KEY, bytes BLOB NOT NULL);") &&
             _exec(
                 "CREATE TABLE IF NOT EXISTS runtime_code ("
-                "code_hash TEXT PRIMARY KEY,"
+                "content_hash TEXT PRIMARY KEY,"
                 "code BLOB NOT NULL"
                 ");") &&
             _exec(
@@ -319,6 +333,8 @@ namespace dcn::registry
                 "source_id TEXT NOT NULL,"
                 "entity_address BLOB NOT NULL,"
                 "code BLOB NOT NULL,"
+                "content_hash TEXT NOT NULL DEFAULT '',"
+                "scalars TEXT,"
                 "PRIMARY KEY(source_id, entity_address)"
                 ");");
 
@@ -346,8 +362,7 @@ namespace dcn::registry
         // writable by event projection and become visible when selected again.
         if(!_exec("CREATE TEMP TABLE registry_source(singleton INTEGER PRIMARY KEY CHECK(singleton=1), source_id TEXT);")
            || !_exec("INSERT INTO registry_source(singleton,source_id) VALUES(1,NULL);")) return false;
-        for(const char * table : {"connectors", "transformations", "conditions", "format_members",
-                                 "owned_connectors", "owned_transformations", "owned_conditions"})
+        for(const char * table : {"connectors", "transformations", "conditions", "format_members"})
         {
             if(!_exec(std::format(
                 "CREATE TEMP VIEW selected_{} AS SELECT * FROM main.{} WHERE source_id='local' "
@@ -418,7 +433,7 @@ namespace dcn::registry
     bool SQLiteRegistryStore::_insertConnectorRows(
         const EntitySource & source,
         const chain::Address & address,
-        const chain::Address & owner,
+        const chain::Address & author,
         const evmc::bytes32 & format_hash,
         const ConnectorRecord & record,
         const std::vector<ScalarLabel> & canonical_scalar_labels) const
@@ -436,12 +451,11 @@ namespace dcn::registry
                 "connector_transformation_def_args",
                 "connector_condition_args",
                 "connector_static_ri",
-                "format_members",
-                "owned_connectors"})
+                "format_members"})
         {
             const std::string_view table_name(table);
             const char * name_column =
-                (table_name == "connectors" || table_name == "format_members" || table_name == "owned_connectors")
+                (table_name == "connectors" || table_name == "format_members")
                     ? "name"
                     : "connector_name";
             storage::sqlite::Statement del(
@@ -459,24 +473,22 @@ namespace dcn::registry
         {
             storage::sqlite::Statement insert_connector(
                 _db,
-                "INSERT INTO connectors(source_id, chain_namespace, chain_id, registry_address, entity_address, name, owner, "
-                "format_hash, condition_name, content_hash, metadata_hash, runtime_code_hash, definition_conflict, origin_block_hash, origin_log_index) "
-                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);");
+                "INSERT INTO connectors(source_id, chain_namespace, chain_id, registry_address, entity_address, name, author, "
+                "format_hash, condition_name, content_hash, definition_conflict, origin_block_hash, origin_log_index) "
+                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);");
             sqlite3_bind_text(insert_connector.get(), 1, source.source_id.c_str(), static_cast<int>(source.source_id.size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(insert_connector.get(), 2, source.chain_namespace.c_str(), static_cast<int>(source.chain_namespace.size()), SQLITE_TRANSIENT);
             sqlite3_bind_int64(insert_connector.get(), 3, static_cast<sqlite3_int64>(source.chain_id));
             sqlite3_bind_text(insert_connector.get(), 4, source.registry_address.c_str(), static_cast<int>(source.registry_address.size()), SQLITE_TRANSIENT);
             bindAddress(insert_connector.get(), 5, address);
             sqlite3_bind_text(insert_connector.get(), 6, connector_name.c_str(), static_cast<int>(connector_name.size()), SQLITE_TRANSIENT);
-            bindAddress(insert_connector.get(), 7, owner);
+            bindAddress(insert_connector.get(), 7, author);
             bindBytes32(insert_connector.get(), 8, format_hash);
             sqlite3_bind_text(insert_connector.get(), 9, connector.condition_name().c_str(), static_cast<int>(connector.condition_name().size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(insert_connector.get(), 10, source.content_hash.c_str(), static_cast<int>(source.content_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_connector.get(), 11, source.metadata_hash.c_str(), static_cast<int>(source.metadata_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_connector.get(), 12, source.runtime_code_hash.c_str(), static_cast<int>(source.runtime_code_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int(insert_connector.get(), 13, source.definition_conflict ? 1 : 0);
-            sqlite3_bind_text(insert_connector.get(), 14, source.block_hash.c_str(), static_cast<int>(source.block_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int64(insert_connector.get(), 15, source.log_index);
+            sqlite3_bind_int(insert_connector.get(), 11, source.definition_conflict ? 1 : 0);
+            sqlite3_bind_text(insert_connector.get(), 12, source.block_hash.c_str(), static_cast<int>(source.block_hash.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(insert_connector.get(), 13, source.log_index);
             if(insert_connector.step() != SQLITE_DONE)
             {
                 spdlog::error("SQLite insert connectors failed for `{}`", connector_name);
@@ -514,20 +526,6 @@ namespace dcn::registry
                     spdlog::error("SQLite insert scalar_labels_by_format failed for `{}`", connector_name);
                     return false;
                 }
-            }
-        }
-
-        {
-            storage::sqlite::Statement insert_owned(
-                _db,
-                "INSERT OR REPLACE INTO owned_connectors(owner, name, source_id) VALUES(?1, ?2, ?3);");
-            bindAddress(insert_owned.get(), 1, owner);
-            sqlite3_bind_text(insert_owned.get(), 2, connector_name.c_str(), static_cast<int>(connector_name.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_owned.get(), 3, source.source_id.c_str(), static_cast<int>(source.source_id.size()), SQLITE_TRANSIENT);
-            if(insert_owned.step() != SQLITE_DONE)
-            {
-                spdlog::error("SQLite insert owned_connectors failed for `{}`", connector_name);
-                return false;
             }
         }
 
@@ -661,7 +659,7 @@ namespace dcn::registry
         connector->set_name(name);
 
         {
-            storage::sqlite::Statement stmt(_db, "SELECT owner, condition_name FROM connectors WHERE source_id=?1 AND name=?2 AND active=1;");
+            storage::sqlite::Statement stmt(_db, "SELECT author, condition_name FROM connectors WHERE source_id=?1 AND name=?2;");
             sqlite3_bind_text(stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(stmt.get(), 2, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
             if(stmt.step() != SQLITE_ROW)
@@ -669,13 +667,13 @@ namespace dcn::registry
                 return std::nullopt;
             }
 
-            const auto owner = columnAddress(stmt.get(), 0);
-            if(!owner)
+            const auto author = columnAddress(stmt.get(), 0);
+            if(!author)
             {
-                spdlog::error("SQLite connector `{}` has invalid owner column", name);
+                spdlog::error("SQLite connector `{}` has invalid author column", name);
                 return std::nullopt;
             }
-            record.set_owner(evmc::hex(*owner));
+            record.set_author(evmc::hex(*author));
 
             const unsigned char * condition_name = sqlite3_column_text(stmt.get(), 1);
             if(condition_name != nullptr)
@@ -782,7 +780,7 @@ namespace dcn::registry
             
             spdlog::debug("SQLite::hasConnector('{}'): prepare (db={})", name, static_cast<const void *>(_db));
             
-            storage::sqlite::Statement stmt(_db, "SELECT 1 FROM selected_connectors WHERE name=?1 AND active=1 LIMIT 1;");
+            storage::sqlite::Statement stmt(_db, "SELECT 1 FROM selected_connectors WHERE name=?1 LIMIT 1;");
             const int bind_rc = sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
             
             spdlog::debug("SQLite::hasConnector('{}'): bind rc={}", name, bind_rc);
@@ -805,7 +803,8 @@ namespace dcn::registry
         }
     }
 
-    std::optional<ConnectorRecordHandle> SQLiteRegistryStore::getConnectorRecordHandle(const std::string & name) const
+    std::optional<ConnectorRecordHandle> SQLiteRegistryStore::getConnectorRecordHandle(
+        const std::string & name, const bool local_only) const
     {
         try
         {
@@ -813,9 +812,10 @@ namespace dcn::registry
             
             storage::sqlite::Statement source_stmt(
                 _db,
-                "SELECT source_id FROM selected_connectors WHERE name=?1 AND active=1 "
+                "SELECT source_id FROM selected_connectors WHERE name=?1 AND (?2=0 OR source_id='local') "
                 "ORDER BY CASE WHEN source_id='local' THEN 1 ELSE 0 END, source_id LIMIT 1;");
             sqlite3_bind_text(source_stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int(source_stmt.get(), 2, local_only ? 1 : 0);
             if(source_stmt.step() != SQLITE_ROW) return std::nullopt;
             const std::string source_id = reinterpret_cast<const char*>(sqlite3_column_text(source_stmt.get(), 0));
             auto record_opt = _readConnectorRecord(source_id, name);
@@ -835,15 +835,17 @@ namespace dcn::registry
         }
     }
 
-    std::optional<evmc::bytes32> SQLiteRegistryStore::getConnectorFormatHash(const std::string & name) const
+    std::optional<evmc::bytes32> SQLiteRegistryStore::getConnectorFormatHash(
+        const std::string & name, const bool local_only) const
     {
         try
         {
             storage::sqlite::Statement stmt(
                 _db,
-                "SELECT format_hash FROM selected_connectors WHERE name=?1 AND active=1 "
+                "SELECT format_hash FROM selected_connectors WHERE name=?1 AND (?2=0 OR source_id='local') "
                 "ORDER BY CASE WHEN source_id='local' THEN 1 ELSE 0 END, source_id LIMIT 1;");
             sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int(stmt.get(), 2, local_only ? 1 : 0);
             if(stmt.step() != SQLITE_ROW)
             {
                 return std::nullopt;
@@ -873,8 +875,8 @@ namespace dcn::registry
         storage::sqlite::Statement stmt(
             _db,
             std::format(
-                "SELECT source_id,chain_namespace,chain_id,registry_address,entity_address,content_hash,metadata_hash,runtime_code_hash,definition_conflict,origin_block_hash,origin_log_index,active "
-                "FROM selected_{} WHERE name=?1 AND active=1 "
+                "SELECT source_id,chain_namespace,chain_id,registry_address,entity_address,content_hash,definition_conflict,origin_block_hash,origin_log_index "
+                "FROM selected_{} WHERE name=?1 "
                 "ORDER BY CASE WHEN source_id='local' THEN 1 ELSE 0 END, source_id LIMIT 1;",
                 entityTable(kind)).c_str());
         sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
@@ -890,12 +892,9 @@ namespace dcn::registry
         location.source.registry_address = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 3));
         location.address = *address;
         location.source.content_hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 5));
-        location.source.metadata_hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 6));
-        location.source.runtime_code_hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 7));
-        location.source.definition_conflict = sqlite3_column_int(stmt.get(), 8) != 0;
-        location.source.block_hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 9));
-        location.source.log_index = sqlite3_column_int64(stmt.get(), 10);
-        location.active = sqlite3_column_int(stmt.get(), 11) != 0;
+        location.source.definition_conflict = sqlite3_column_int(stmt.get(), 6) != 0;
+        location.source.block_hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 7));
+        location.source.log_index = sqlite3_column_int64(stmt.get(), 8);
         return location;
     }
 
@@ -903,7 +902,7 @@ namespace dcn::registry
     {
         storage::sqlite::Statement stmt(
             _db,
-            std::format("SELECT 1 FROM selected_{} WHERE name=?1 AND source_id<>'local' AND active=1 LIMIT 1;", entityTable(kind)).c_str());
+            std::format("SELECT 1 FROM selected_{} WHERE name=?1 AND source_id<>'local' LIMIT 1;", entityTable(kind)).c_str());
         sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
         return stmt.step() == SQLITE_ROW;
     }
@@ -912,140 +911,81 @@ namespace dcn::registry
     {
         storage::sqlite::Statement stmt(
             _db,
-            std::format("SELECT 1 FROM {} WHERE name=?1 AND source_id='local' AND active=1 LIMIT 1;", entityTable(kind)).c_str());
+            std::format("SELECT 1 FROM {} WHERE name=?1 AND source_id='local' LIMIT 1;", entityTable(kind)).c_str());
         sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
         return stmt.step() == SQLITE_ROW;
     }
 
-    bool SQLiteRegistryStore::removeEntityVersion(
-        const EntityKind kind,
-        const std::string & source_id,
-        const std::string & name)
+    bool SQLiteRegistryStore::putArtifact(const std::string & content_hash, const std::string & bytes)
     {
-        if(!_beginTransaction()) return false;
+        if(pt::artifactContentHash(bytes) != content_hash || !pt::decodeArtifactBundle(bytes)) return false;
         try
         {
-            storage::sqlite::Statement owner_stmt(
-                _db,
-                std::format("SELECT owner FROM {} WHERE source_id=?1 AND name=?2 AND active=1;", entityTable(kind)).c_str());
-            sqlite3_bind_text(owner_stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(owner_stmt.get(), 2, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-            if(owner_stmt.step() != SQLITE_ROW)
-            {
-                _rollbackTransaction();
-                return true;
-            }
-            const auto owner = columnAddress(owner_stmt.get(), 0);
-            if(!owner) throw std::runtime_error("invalid entity owner");
-
-            storage::sqlite::Statement update_stmt(
-                _db,
-                std::format("UPDATE {} SET active=0 WHERE source_id=?1 AND name=?2;", entityTable(kind)).c_str());
-            sqlite3_bind_text(update_stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(update_stmt.get(), 2, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-            if(update_stmt.step() != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(_db));
-
-            storage::sqlite::Statement owned_stmt(
-                _db,
-                std::format("DELETE FROM {} WHERE source_id=?1 AND owner=?2 AND name=?3;", ownedTable(kind)).c_str());
-            sqlite3_bind_text(owned_stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
-            bindAddress(owned_stmt.get(), 2, *owner);
-            sqlite3_bind_text(owned_stmt.get(), 3, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-            if(owned_stmt.step() != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(_db));
-
-            if(kind == EntityKind::CONNECTOR)
-            {
-                storage::sqlite::Statement format_stmt(
-                    _db,
-                    "DELETE FROM format_members WHERE source_id=?1 AND name=?2;");
-                sqlite3_bind_text(format_stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
-                sqlite3_bind_text(format_stmt.get(), 2, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-                if(format_stmt.step() != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(_db));
-            }
-            if(!_commitTransaction()) throw std::runtime_error("commit failed");
-            return true;
+            storage::sqlite::Statement stmt(_db, "INSERT OR IGNORE INTO artifacts(content_hash,bytes) VALUES(?1,?2);");
+            sqlite3_bind_text(stmt.get(), 1, content_hash.c_str(), static_cast<int>(content_hash.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_blob(stmt.get(), 2, bytes.data(), toSqliteInt(bytes.size()), SQLITE_TRANSIENT);
+            return stmt.step() == SQLITE_DONE;
         }
-        catch(...)
+        catch(const std::exception & error)
         {
-            _rollbackTransaction();
+            spdlog::error("Artifact insert failed: {}", error.what());
             return false;
         }
     }
 
-    bool SQLiteRegistryStore::changeEntityOwner(
-        const EntityKind kind,
-        const std::string & source_id,
-        const std::string & name,
-        const chain::Address & old_owner,
-        const chain::Address & new_owner)
+    std::optional<std::string> SQLiteRegistryStore::getArtifact(const std::string & content_hash) const
     {
-        if(!_beginTransaction()) return false;
         try
         {
-            storage::sqlite::Statement update_stmt(
-                _db,
-                std::format("UPDATE {} SET owner=?1 WHERE source_id=?2 AND name=?3 AND owner=?4 AND active=1;", entityTable(kind)).c_str());
-            bindAddress(update_stmt.get(), 1, new_owner);
-            sqlite3_bind_text(update_stmt.get(), 2, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(update_stmt.get(), 3, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-            bindAddress(update_stmt.get(), 4, old_owner);
-            if(update_stmt.step() != SQLITE_DONE || sqlite3_changes(_db) != 1) throw std::runtime_error("owner mismatch");
-
-            storage::sqlite::Statement delete_owned(
-                _db,
-                std::format("DELETE FROM {} WHERE source_id=?1 AND owner=?2 AND name=?3;", ownedTable(kind)).c_str());
-            sqlite3_bind_text(delete_owned.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
-            bindAddress(delete_owned.get(), 2, old_owner);
-            sqlite3_bind_text(delete_owned.get(), 3, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-            if(delete_owned.step() != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(_db));
-
-            storage::sqlite::Statement insert_owned(
-                _db,
-                std::format("INSERT INTO {}(source_id,owner,name) VALUES(?1,?2,?3);", ownedTable(kind)).c_str());
-            sqlite3_bind_text(insert_owned.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
-            bindAddress(insert_owned.get(), 2, new_owner);
-            sqlite3_bind_text(insert_owned.get(), 3, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-            if(insert_owned.step() != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(_db));
-
-            if(!_commitTransaction()) throw std::runtime_error("commit failed");
-            return true;
+            storage::sqlite::Statement stmt(_db, "SELECT bytes FROM artifacts WHERE content_hash=?1;");
+            sqlite3_bind_text(stmt.get(), 1, content_hash.c_str(), static_cast<int>(content_hash.size()), SQLITE_TRANSIENT);
+            if(stmt.step() != SQLITE_ROW) return std::nullopt;
+            const auto * data = static_cast<const char *>(sqlite3_column_blob(stmt.get(), 0));
+            const int size = sqlite3_column_bytes(stmt.get(), 0);
+            if(!data || size <= 0) return std::nullopt;
+            std::string bytes(data, static_cast<std::size_t>(size));
+            if(pt::artifactContentHash(bytes) != content_hash || !pt::decodeArtifactBundle(bytes)) return std::nullopt;
+            return bytes;
         }
-        catch(...)
+        catch(const std::exception & error)
         {
-            _rollbackTransaction();
-            return false;
+            spdlog::error("Artifact read failed: {}", error.what());
+            return std::nullopt;
         }
     }
 
-    bool SQLiteRegistryStore::putRuntimeCode(const std::string & code_hash, const std::vector<std::uint8_t> & code)
+    bool SQLiteRegistryStore::putRuntimeCode(const std::string & content_hash, const std::vector<std::uint8_t> & code)
     {
-        if(code.empty() || chain::bytes32ToHex(chain::keccakBytes(code.data(), code.size())) != code_hash)
+        if(code.empty())
         {
-            spdlog::error("Runtime code does not hash to {}", code_hash);
+            spdlog::error("Empty runtime code for {}", content_hash);
             return false;
         }
 
         try
         {
             storage::sqlite::Statement stmt(
-                _db, "INSERT OR IGNORE INTO runtime_code(code_hash, code) VALUES(?1, ?2);");
-            sqlite3_bind_text(stmt.get(), 1, code_hash.c_str(), static_cast<int>(code_hash.size()), SQLITE_TRANSIENT);
+                _db, "INSERT OR IGNORE INTO runtime_code(content_hash, code) VALUES(?1, ?2);");
+            sqlite3_bind_text(stmt.get(), 1, content_hash.c_str(), static_cast<int>(content_hash.size()), SQLITE_TRANSIENT);
             sqlite3_bind_blob(stmt.get(), 2, code.data(), toSqliteInt(code.size()), SQLITE_TRANSIENT);
-            return stmt.step() == SQLITE_DONE;
+            if(stmt.step() != SQLITE_DONE) return false;
+            if(sqlite3_changes(_db) != 0 || getRuntimeCode(content_hash) == code) return true;
+            spdlog::error("Conflicting runtime code for {}", content_hash);
+            return false;
         }
         catch(const std::exception & error)
         {
-            spdlog::error("SQLite runtime code insert failed for {}: {}", code_hash, error.what());
+            spdlog::error("SQLite runtime code insert failed for {}: {}", content_hash, error.what());
             return false;
         }
     }
 
-    std::optional<std::vector<std::uint8_t>> SQLiteRegistryStore::getRuntimeCode(const std::string & code_hash) const
+    std::optional<std::vector<std::uint8_t>> SQLiteRegistryStore::getRuntimeCode(const std::string & content_hash) const
     {
         try
         {
-            storage::sqlite::Statement stmt(_db, "SELECT code FROM runtime_code WHERE code_hash=?1;");
-            sqlite3_bind_text(stmt.get(), 1, code_hash.c_str(), static_cast<int>(code_hash.size()), SQLITE_TRANSIENT);
+            storage::sqlite::Statement stmt(_db, "SELECT code FROM runtime_code WHERE content_hash=?1;");
+            sqlite3_bind_text(stmt.get(), 1, content_hash.c_str(), static_cast<int>(content_hash.size()), SQLITE_TRANSIENT);
             if(stmt.step() != SQLITE_ROW) return std::nullopt;
 
             const auto * blob = static_cast<const std::uint8_t *>(sqlite3_column_blob(stmt.get(), 0));
@@ -1055,7 +995,7 @@ namespace dcn::registry
         }
         catch(const std::exception & error)
         {
-            spdlog::error("SQLite runtime code read failed for {}: {}", code_hash, error.what());
+            spdlog::error("SQLite runtime code read failed for {}: {}", content_hash, error.what());
             return std::nullopt;
         }
     }
@@ -1065,21 +1005,18 @@ namespace dcn::registry
         const std::string & name,
         const EntitySource & source)
     {
-        // An event without hashes says nothing about the code.
+        // An event without a content hash says nothing about the code.
         if(source.content_hash.empty()) return true;
         try
         {
             storage::sqlite::Statement stmt(
                 _db,
                 std::format(
-                    "UPDATE {} SET content_hash=?2,metadata_hash=?3,runtime_code_hash=?4 "
-                    "WHERE source_id='local' AND name=?1 AND active=1 "
-                    "AND (content_hash<>?2 OR metadata_hash<>?3 OR runtime_code_hash<>?4);",
+                    "UPDATE {} SET content_hash=?2 "
+                    "WHERE source_id='local' AND name=?1 AND content_hash<>?2;",
                     entityTable(kind)).c_str());
             sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(stmt.get(), 2, source.content_hash.c_str(), static_cast<int>(source.content_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt.get(), 3, source.metadata_hash.c_str(), static_cast<int>(source.metadata_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt.get(), 4, source.runtime_code_hash.c_str(), static_cast<int>(source.runtime_code_hash.size()), SQLITE_TRANSIENT);
             return stmt.step() == SQLITE_DONE;
         }
         catch(const std::exception & error)
@@ -1089,25 +1026,66 @@ namespace dcn::registry
         }
     }
 
-    bool SQLiteRegistryStore::putChainCreationCode(
+    bool SQLiteRegistryStore::putChainEntity(
         const std::string & source_id,
         const chain::Address & entity,
-        const std::vector<std::uint8_t> & code)
+        const ChainEntity & archived)
     {
-        if(code.empty()) return false;
+        if(archived.creation_code.empty()) return false;
         try
         {
             storage::sqlite::Statement stmt(
-                _db, "INSERT OR REPLACE INTO chain_creation_code(source_id, entity_address, code) VALUES(?1, ?2, ?3);");
+                _db,
+                "INSERT OR REPLACE INTO chain_creation_code(source_id, entity_address, code, content_hash, scalars) "
+                "VALUES(?1, ?2, ?3, ?4, ?5);");
             sqlite3_bind_text(stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
             bindAddress(stmt.get(), 2, entity);
-            sqlite3_bind_blob(stmt.get(), 3, code.data(), toSqliteInt(code.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_blob(stmt.get(), 3, archived.creation_code.data(), toSqliteInt(archived.creation_code.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt.get(), 4, archived.content_hash.c_str(), static_cast<int>(archived.content_hash.size()), SQLITE_TRANSIENT);
+            const std::string scalars = archived.scalars ? encodeScalarEntries(*archived.scalars) : std::string{};
+            if(archived.scalars) sqlite3_bind_text(stmt.get(), 5, scalars.c_str(), static_cast<int>(scalars.size()), SQLITE_TRANSIENT);
+            else sqlite3_bind_null(stmt.get(), 5);
             return stmt.step() == SQLITE_DONE;
         }
         catch(const std::exception & error)
         {
-            spdlog::error("SQLite creation code insert failed for {}: {}", chain::addressToHex(entity), error.what());
+            spdlog::error("SQLite chain entity insert failed for {}: {}", chain::addressToHex(entity), error.what());
             return false;
+        }
+    }
+
+    std::optional<ChainEntity> SQLiteRegistryStore::getChainEntity(
+        const std::string & source_id,
+        const chain::Address & entity) const
+    {
+        try
+        {
+            storage::sqlite::Statement stmt(
+                _db, "SELECT code, content_hash, scalars FROM chain_creation_code WHERE source_id=?1 AND entity_address=?2;");
+            sqlite3_bind_text(stmt.get(), 1, source_id.c_str(), static_cast<int>(source_id.size()), SQLITE_TRANSIENT);
+            bindAddress(stmt.get(), 2, entity);
+            if(stmt.step() != SQLITE_ROW) return std::nullopt;
+
+            const auto * blob = static_cast<const std::uint8_t *>(sqlite3_column_blob(stmt.get(), 0));
+            const int size = sqlite3_column_bytes(stmt.get(), 0);
+            const auto * content_hash = reinterpret_cast<const char *>(sqlite3_column_text(stmt.get(), 1));
+            if(blob == nullptr || size <= 0 || content_hash == nullptr) return std::nullopt;
+            ChainEntity out{.creation_code = std::vector<std::uint8_t>(blob, blob + size), .content_hash = content_hash, .scalars = {}};
+            if(const auto scalars = storage::sqlite::columnTextOptional(stmt.get(), 2))
+            {
+                out.scalars = decodeScalarEntries(*scalars);
+                if(!out.scalars)
+                {
+                    spdlog::error("Stored scalar entries of {} are malformed", chain::addressToHex(entity));
+                    return std::nullopt;
+                }
+            }
+            return out;
+        }
+        catch(const std::exception & error)
+        {
+            spdlog::error("SQLite chain entity read failed for {}: {}", chain::addressToHex(entity), error.what());
+            return std::nullopt;
         }
     }
 
@@ -1152,21 +1130,6 @@ namespace dcn::registry
         }
     }
 
-    bool SQLiteRegistryStore::hasRuntimeCode(const std::string & code_hash) const
-    {
-        try
-        {
-            storage::sqlite::Statement stmt(_db, "SELECT 1 FROM runtime_code WHERE code_hash=?1;");
-            sqlite3_bind_text(stmt.get(), 1, code_hash.c_str(), static_cast<int>(code_hash.size()), SQLITE_TRANSIENT);
-            return stmt.step() == SQLITE_ROW;
-        }
-        catch(const std::exception & error)
-        {
-            spdlog::error("SQLite runtime code lookup failed for {}: {}", code_hash, error.what());
-            return false;
-        }
-    }
-
     bool SQLiteRegistryStore::addConnectorVersion(
         const EntitySource & source,
         const chain::Address & address,
@@ -1175,10 +1138,10 @@ namespace dcn::registry
         const std::vector<ScalarLabel> & canonical_scalar_labels)
     {
         const std::string & connector_name = record.connector().name();
-        const auto owner_opt = evmc::from_hex<chain::Address>(record.owner());
-        if(!owner_opt)
+        const auto author_opt = evmc::from_hex<chain::Address>(record.author());
+        if(!author_opt)
         {
-            spdlog::error("Failed to parse connector owner for `{}`", connector_name);
+            spdlog::error("Failed to parse connector author for `{}`", connector_name);
             return false;
         }
 
@@ -1206,7 +1169,7 @@ namespace dcn::registry
 
         try
         {
-            if(!_insertConnectorRows(source, address, *owner_opt, format_hash, record, canonical_scalar_labels))
+            if(!_insertConnectorRows(source, address, *author_opt, format_hash, record, canonical_scalar_labels))
             {
                 rollback_with_log("insert connector rows");
                 return false;
@@ -1279,23 +1242,23 @@ namespace dcn::registry
                     return false;
                 };
 
-                const auto owner_opt = evmc::from_hex<chain::Address>(item.record.owner());
-                if(!owner_opt)
+                const auto author_opt = evmc::from_hex<chain::Address>(item.record.author());
+                if(!author_opt)
                 {
                     all_ok = false;
                     if(all_or_nothing)
                     {
-                        rollback_batch_with_log("invalid owner");
+                        rollback_batch_with_log("invalid author");
                         return false;
                     }
-                    (void)fail_item("invalid owner");
+                    (void)fail_item("invalid author");
                     ++failed_count;
                     continue;
                 }
 
                 bool item_ok = true;
 
-                if(!_insertConnectorRows(EntitySource{}, chain::Address{}, *owner_opt, item.format_hash, item.record, item.canonical_scalar_labels))
+                if(!_insertConnectorRows(EntitySource{}, chain::Address{}, *author_opt, item.format_hash, item.record, item.canonical_scalar_labels))
                 {
                     item_ok = fail_item("insert connector rows");
                 }
@@ -1577,7 +1540,7 @@ namespace dcn::registry
             
             spdlog::debug("SQLite::hasTransformation('{}'): prepare (db={})", name, static_cast<const void *>(_db));
             
-            storage::sqlite::Statement stmt(_db, "SELECT 1 FROM selected_transformations WHERE name=?1 AND active=1 LIMIT 1;");
+            storage::sqlite::Statement stmt(_db, "SELECT 1 FROM selected_transformations WHERE name=?1 LIMIT 1;");
             const int bind_rc = sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
             
             spdlog::debug("SQLite::hasTransformation('{}'): bind rc={}", name, bind_rc);
@@ -1600,7 +1563,8 @@ namespace dcn::registry
         }
     }
 
-    std::optional<TransformationRecordHandle> SQLiteRegistryStore::getTransformationRecordHandle(const std::string & name) const
+    std::optional<TransformationRecordHandle> SQLiteRegistryStore::getTransformationRecordHandle(
+        const std::string & name, const bool local_only) const
     {
         try
         {
@@ -1609,9 +1573,10 @@ namespace dcn::registry
             
             storage::sqlite::Statement stmt(
                 _db,
-                "SELECT owner, args_count FROM selected_transformations WHERE name=?1 AND active=1 "
+                "SELECT author, args_count FROM selected_transformations WHERE name=?1 AND (?2=0 OR source_id='local') "
                 "ORDER BY CASE WHEN source_id='local' THEN 1 ELSE 0 END, source_id LIMIT 1;");
             sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int(stmt.get(), 2, local_only ? 1 : 0);
 
             spdlog::debug("SQLite::getTransformationRecordHandle('{}'): bound name", name);
 
@@ -1624,10 +1589,10 @@ namespace dcn::registry
                 return std::nullopt;
             }
 
-            const auto owner = columnAddress(stmt.get(), 0);
-            if(!owner)
+            const auto author = columnAddress(stmt.get(), 0);
+            if(!author)
             {
-                spdlog::error("SQLite transformation `{}` has invalid owner column", name);
+                spdlog::error("SQLite transformation `{}` has invalid author column", name);
                 return std::nullopt;
             }
 
@@ -1635,7 +1600,7 @@ namespace dcn::registry
             Transformation * transformation = record.mutable_transformation();
             transformation->set_name(name);
             transformation->set_args_count(static_cast<std::uint32_t>(sqlite3_column_int64(stmt.get(), 1)));
-            record.set_owner(evmc::hex(*owner));
+            record.set_author(evmc::hex(*author));
 
             spdlog::debug("SQLite::getTransformationRecordHandle('{}'): reassembled record", name);
             return std::make_shared<TransformationRecord>(std::move(record));
@@ -1658,10 +1623,10 @@ namespace dcn::registry
         const TransformationRecord & record)
     {
         const std::string & transformation_name = record.transformation().name();
-        const auto owner_opt = evmc::from_hex<chain::Address>(record.owner());
-        if(!owner_opt)
+        const auto author_opt = evmc::from_hex<chain::Address>(record.author());
+        if(!author_opt)
         {
-            spdlog::error("Failed to parse transformation owner for `{}`", transformation_name);
+            spdlog::error("Failed to parse transformation author for `{}`", transformation_name);
             return false;
         }
 
@@ -1685,52 +1650,29 @@ namespace dcn::registry
         {
             storage::sqlite::Statement insert_entity(
                 _db,
-                "INSERT INTO transformations(source_id,chain_namespace,chain_id,registry_address,entity_address,name,owner,args_count,content_hash,metadata_hash,runtime_code_hash,definition_conflict,origin_block_hash,origin_log_index) "
-                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) "
+                "INSERT INTO transformations(source_id,chain_namespace,chain_id,registry_address,entity_address,name,author,args_count,content_hash,definition_conflict,origin_block_hash,origin_log_index) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) "
                 "ON CONFLICT(source_id,name) DO UPDATE SET "
                 "chain_namespace=excluded.chain_namespace, chain_id=excluded.chain_id, "
                 "registry_address=excluded.registry_address, entity_address=excluded.entity_address, "
-                "owner=excluded.owner, args_count=excluded.args_count, "
-                "content_hash=excluded.content_hash, metadata_hash=excluded.metadata_hash, runtime_code_hash=excluded.runtime_code_hash, definition_conflict=excluded.definition_conflict, "
-                "origin_block_hash=excluded.origin_block_hash, origin_log_index=excluded.origin_log_index, "
-                "active=1;");
+                "author=excluded.author, args_count=excluded.args_count, "
+                "content_hash=excluded.content_hash, definition_conflict=excluded.definition_conflict, "
+                "origin_block_hash=excluded.origin_block_hash, origin_log_index=excluded.origin_log_index;");
             sqlite3_bind_text(insert_entity.get(), 1, source.source_id.c_str(), static_cast<int>(source.source_id.size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(insert_entity.get(), 2, source.chain_namespace.c_str(), static_cast<int>(source.chain_namespace.size()), SQLITE_TRANSIENT);
             sqlite3_bind_int64(insert_entity.get(), 3, static_cast<sqlite3_int64>(source.chain_id));
             sqlite3_bind_text(insert_entity.get(), 4, source.registry_address.c_str(), static_cast<int>(source.registry_address.size()), SQLITE_TRANSIENT);
             bindAddress(insert_entity.get(), 5, address);
             sqlite3_bind_text(insert_entity.get(), 6, transformation_name.c_str(), static_cast<int>(transformation_name.size()), SQLITE_TRANSIENT);
-            bindAddress(insert_entity.get(), 7, *owner_opt);
+            bindAddress(insert_entity.get(), 7, *author_opt);
             sqlite3_bind_int64(insert_entity.get(), 8, static_cast<sqlite3_int64>(record.transformation().args_count()));
             sqlite3_bind_text(insert_entity.get(), 9, source.content_hash.c_str(), static_cast<int>(source.content_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_entity.get(), 10, source.metadata_hash.c_str(), static_cast<int>(source.metadata_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_entity.get(), 11, source.runtime_code_hash.c_str(), static_cast<int>(source.runtime_code_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int(insert_entity.get(), 12, source.definition_conflict ? 1 : 0);
-            sqlite3_bind_text(insert_entity.get(), 13, source.block_hash.c_str(), static_cast<int>(source.block_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int64(insert_entity.get(), 14, source.log_index);
+            sqlite3_bind_int(insert_entity.get(), 10, source.definition_conflict ? 1 : 0);
+            sqlite3_bind_text(insert_entity.get(), 11, source.block_hash.c_str(), static_cast<int>(source.block_hash.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(insert_entity.get(), 12, source.log_index);
             if(insert_entity.step() != SQLITE_DONE)
             {
                 rollback_with_log("insert transformations");
-                return false;
-            }
-
-            // A re-projected version may carry another owner; its old index row goes first.
-            storage::sqlite::Statement delete_owned(_db, "DELETE FROM owned_transformations WHERE source_id=?1 AND name=?2;");
-            sqlite3_bind_text(delete_owned.get(), 1, source.source_id.c_str(), static_cast<int>(source.source_id.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(delete_owned.get(), 2, transformation_name.c_str(), static_cast<int>(transformation_name.size()), SQLITE_TRANSIENT);
-            if(delete_owned.step() != SQLITE_DONE)
-            {
-                rollback_with_log("delete owned_transformations");
-                return false;
-            }
-
-            storage::sqlite::Statement insert_owned(_db, "INSERT OR REPLACE INTO owned_transformations(owner, name, source_id) VALUES(?1, ?2, ?3);");
-            bindAddress(insert_owned.get(), 1, *owner_opt);
-            sqlite3_bind_text(insert_owned.get(), 2, transformation_name.c_str(), static_cast<int>(transformation_name.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_owned.get(), 3, source.source_id.c_str(), static_cast<int>(source.source_id.size()), SQLITE_TRANSIENT);
-            if(insert_owned.step() != SQLITE_DONE)
-            {
-                rollback_with_log("insert owned_transformations");
                 return false;
             }
         }
@@ -1774,8 +1716,7 @@ namespace dcn::registry
 
         try
         {
-            storage::sqlite::Statement insert_entity(_db, "INSERT INTO transformations(name, owner, args_count) VALUES(?1, ?2, ?3);");
-            storage::sqlite::Statement insert_owned(_db, "INSERT OR REPLACE INTO owned_transformations(owner, name) VALUES(?1, ?2);");
+            storage::sqlite::Statement insert_entity(_db, "INSERT INTO transformations(name, author, args_count) VALUES(?1, ?2, ?3);");
             for(const TransformationBatchItem & item : items)
             {
                 const bool use_savepoint = !all_or_nothing;
@@ -1807,16 +1748,16 @@ namespace dcn::registry
                     return false;
                 };
 
-                const auto owner_opt = evmc::from_hex<chain::Address>(item.record.owner());
-                if(!owner_opt)
+                const auto author_opt = evmc::from_hex<chain::Address>(item.record.author());
+                if(!author_opt)
                 {
                     all_ok = false;
                     if(all_or_nothing)
                     {
-                        rollback_batch_with_log("invalid owner");
+                        rollback_batch_with_log("invalid author");
                         return false;
                     }
-                    (void)fail_item("invalid owner");
+                    (void)fail_item("invalid author");
                     ++failed_count;
                     continue;
                 }
@@ -1825,22 +1766,11 @@ namespace dcn::registry
 
                 insert_entity.reset();
                 sqlite3_bind_text(insert_entity.get(), 1, item.record.transformation().name().c_str(), static_cast<int>(item.record.transformation().name().size()), SQLITE_TRANSIENT);
-                bindAddress(insert_entity.get(), 2, *owner_opt);
+                bindAddress(insert_entity.get(), 2, *author_opt);
                 sqlite3_bind_int64(insert_entity.get(), 3, static_cast<sqlite3_int64>(item.record.transformation().args_count()));
                 if(insert_entity.step() != SQLITE_DONE)
                 {
                     item_ok = fail_item("insert transformations");
-                }
-
-                if(item_ok)
-                {
-                    insert_owned.reset();
-                    bindAddress(insert_owned.get(), 1, *owner_opt);
-                    sqlite3_bind_text(insert_owned.get(), 2, item.record.transformation().name().c_str(), static_cast<int>(item.record.transformation().name().size()), SQLITE_TRANSIENT);
-                    if(insert_owned.step() != SQLITE_DONE)
-                    {
-                        item_ok = fail_item("insert owned_transformations");
-                    }
                 }
 
                 if(item_ok && savepoint_active)
@@ -1900,7 +1830,7 @@ namespace dcn::registry
             
             spdlog::debug("SQLite::hasCondition('{}'): prepare (db={})", name, static_cast<const void *>(_db));
             
-            storage::sqlite::Statement stmt(_db, "SELECT 1 FROM selected_conditions WHERE name=?1 AND active=1 LIMIT 1;");
+            storage::sqlite::Statement stmt(_db, "SELECT 1 FROM selected_conditions WHERE name=?1 LIMIT 1;");
             const int bind_rc = sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
             
             spdlog::debug("SQLite::hasCondition('{}'): bind rc={}", name, bind_rc);
@@ -1923,7 +1853,8 @@ namespace dcn::registry
         }
     }
 
-    std::optional<ConditionRecordHandle> SQLiteRegistryStore::getConditionRecordHandle(const std::string & name) const
+    std::optional<ConditionRecordHandle> SQLiteRegistryStore::getConditionRecordHandle(
+        const std::string & name, const bool local_only) const
     {
         try
         {
@@ -1932,9 +1863,10 @@ namespace dcn::registry
             
             storage::sqlite::Statement stmt(
                 _db,
-                "SELECT owner, args_count FROM selected_conditions WHERE name=?1 AND active=1 "
+                "SELECT author, args_count FROM selected_conditions WHERE name=?1 AND (?2=0 OR source_id='local') "
                 "ORDER BY CASE WHEN source_id='local' THEN 1 ELSE 0 END, source_id LIMIT 1;");
             sqlite3_bind_text(stmt.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int(stmt.get(), 2, local_only ? 1 : 0);
 
             spdlog::debug("SQLite::getConditionRecordHandle('{}'): bound name", name);
 
@@ -1947,10 +1879,10 @@ namespace dcn::registry
                 return std::nullopt;
             }
 
-            const auto owner = columnAddress(stmt.get(), 0);
-            if(!owner)
+            const auto author = columnAddress(stmt.get(), 0);
+            if(!author)
             {
-                spdlog::error("SQLite condition `{}` has invalid owner column", name);
+                spdlog::error("SQLite condition `{}` has invalid author column", name);
                 return std::nullopt;
             }
 
@@ -1958,7 +1890,7 @@ namespace dcn::registry
             Condition * condition = record.mutable_condition();
             condition->set_name(name);
             condition->set_args_count(static_cast<std::uint32_t>(sqlite3_column_int64(stmt.get(), 1)));
-            record.set_owner(evmc::hex(*owner));
+            record.set_author(evmc::hex(*author));
 
             spdlog::debug("SQLite::getConditionRecordHandle('{}'): reassembled record", name);
             return std::make_shared<ConditionRecord>(std::move(record));
@@ -1981,10 +1913,10 @@ namespace dcn::registry
         const ConditionRecord & record)
     {
         const std::string & condition_name = record.condition().name();
-        const auto owner_opt = evmc::from_hex<chain::Address>(record.owner());
-        if(!owner_opt)
+        const auto author_opt = evmc::from_hex<chain::Address>(record.author());
+        if(!author_opt)
         {
-            spdlog::error("Failed to parse condition owner for `{}`", condition_name);
+            spdlog::error("Failed to parse condition author for `{}`", condition_name);
             return false;
         }
 
@@ -2008,52 +1940,29 @@ namespace dcn::registry
         {
             storage::sqlite::Statement insert_entity(
                 _db,
-                "INSERT INTO conditions(source_id,chain_namespace,chain_id,registry_address,entity_address,name,owner,args_count,content_hash,metadata_hash,runtime_code_hash,definition_conflict,origin_block_hash,origin_log_index) "
-                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) "
+                "INSERT INTO conditions(source_id,chain_namespace,chain_id,registry_address,entity_address,name,author,args_count,content_hash,definition_conflict,origin_block_hash,origin_log_index) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) "
                 "ON CONFLICT(source_id,name) DO UPDATE SET "
                 "chain_namespace=excluded.chain_namespace, chain_id=excluded.chain_id, "
                 "registry_address=excluded.registry_address, entity_address=excluded.entity_address, "
-                "owner=excluded.owner, args_count=excluded.args_count, "
-                "content_hash=excluded.content_hash, metadata_hash=excluded.metadata_hash, runtime_code_hash=excluded.runtime_code_hash, definition_conflict=excluded.definition_conflict, "
-                "origin_block_hash=excluded.origin_block_hash, origin_log_index=excluded.origin_log_index, "
-                "active=1;");
+                "author=excluded.author, args_count=excluded.args_count, "
+                "content_hash=excluded.content_hash, definition_conflict=excluded.definition_conflict, "
+                "origin_block_hash=excluded.origin_block_hash, origin_log_index=excluded.origin_log_index;");
             sqlite3_bind_text(insert_entity.get(), 1, source.source_id.c_str(), static_cast<int>(source.source_id.size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(insert_entity.get(), 2, source.chain_namespace.c_str(), static_cast<int>(source.chain_namespace.size()), SQLITE_TRANSIENT);
             sqlite3_bind_int64(insert_entity.get(), 3, static_cast<sqlite3_int64>(source.chain_id));
             sqlite3_bind_text(insert_entity.get(), 4, source.registry_address.c_str(), static_cast<int>(source.registry_address.size()), SQLITE_TRANSIENT);
             bindAddress(insert_entity.get(), 5, address);
             sqlite3_bind_text(insert_entity.get(), 6, condition_name.c_str(), static_cast<int>(condition_name.size()), SQLITE_TRANSIENT);
-            bindAddress(insert_entity.get(), 7, *owner_opt);
+            bindAddress(insert_entity.get(), 7, *author_opt);
             sqlite3_bind_int64(insert_entity.get(), 8, static_cast<sqlite3_int64>(record.condition().args_count()));
             sqlite3_bind_text(insert_entity.get(), 9, source.content_hash.c_str(), static_cast<int>(source.content_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_entity.get(), 10, source.metadata_hash.c_str(), static_cast<int>(source.metadata_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_entity.get(), 11, source.runtime_code_hash.c_str(), static_cast<int>(source.runtime_code_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int(insert_entity.get(), 12, source.definition_conflict ? 1 : 0);
-            sqlite3_bind_text(insert_entity.get(), 13, source.block_hash.c_str(), static_cast<int>(source.block_hash.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int64(insert_entity.get(), 14, source.log_index);
+            sqlite3_bind_int(insert_entity.get(), 10, source.definition_conflict ? 1 : 0);
+            sqlite3_bind_text(insert_entity.get(), 11, source.block_hash.c_str(), static_cast<int>(source.block_hash.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(insert_entity.get(), 12, source.log_index);
             if(insert_entity.step() != SQLITE_DONE)
             {
                 rollback_with_log("insert conditions");
-                return false;
-            }
-
-            // A re-projected version may carry another owner; its old index row goes first.
-            storage::sqlite::Statement delete_owned(_db, "DELETE FROM owned_conditions WHERE source_id=?1 AND name=?2;");
-            sqlite3_bind_text(delete_owned.get(), 1, source.source_id.c_str(), static_cast<int>(source.source_id.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(delete_owned.get(), 2, condition_name.c_str(), static_cast<int>(condition_name.size()), SQLITE_TRANSIENT);
-            if(delete_owned.step() != SQLITE_DONE)
-            {
-                rollback_with_log("delete owned_conditions");
-                return false;
-            }
-
-            storage::sqlite::Statement insert_owned(_db, "INSERT OR REPLACE INTO owned_conditions(owner, name, source_id) VALUES(?1, ?2, ?3);");
-            bindAddress(insert_owned.get(), 1, *owner_opt);
-            sqlite3_bind_text(insert_owned.get(), 2, condition_name.c_str(), static_cast<int>(condition_name.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(insert_owned.get(), 3, source.source_id.c_str(), static_cast<int>(source.source_id.size()), SQLITE_TRANSIENT);
-            if(insert_owned.step() != SQLITE_DONE)
-            {
-                rollback_with_log("insert owned_conditions");
                 return false;
             }
         }
@@ -2097,8 +2006,7 @@ namespace dcn::registry
 
         try
         {
-            storage::sqlite::Statement insert_entity(_db, "INSERT INTO conditions(name, owner, args_count) VALUES(?1, ?2, ?3);");
-            storage::sqlite::Statement insert_owned(_db, "INSERT OR REPLACE INTO owned_conditions(owner, name) VALUES(?1, ?2);");
+            storage::sqlite::Statement insert_entity(_db, "INSERT INTO conditions(name, author, args_count) VALUES(?1, ?2, ?3);");
             for(const ConditionBatchItem & item : items)
             {
                 const bool use_savepoint = !all_or_nothing;
@@ -2130,16 +2038,16 @@ namespace dcn::registry
                     return false;
                 };
 
-                const auto owner_opt = evmc::from_hex<chain::Address>(item.record.owner());
-                if(!owner_opt)
+                const auto author_opt = evmc::from_hex<chain::Address>(item.record.author());
+                if(!author_opt)
                 {
                     all_ok = false;
                     if(all_or_nothing)
                     {
-                        rollback_batch_with_log("invalid owner");
+                        rollback_batch_with_log("invalid author");
                         return false;
                     }
-                    (void)fail_item("invalid owner");
+                    (void)fail_item("invalid author");
                     ++failed_count;
                     continue;
                 }
@@ -2148,22 +2056,11 @@ namespace dcn::registry
 
                 insert_entity.reset();
                 sqlite3_bind_text(insert_entity.get(), 1, item.record.condition().name().c_str(), static_cast<int>(item.record.condition().name().size()), SQLITE_TRANSIENT);
-                bindAddress(insert_entity.get(), 2, *owner_opt);
+                bindAddress(insert_entity.get(), 2, *author_opt);
                 sqlite3_bind_int64(insert_entity.get(), 3, static_cast<sqlite3_int64>(item.record.condition().args_count()));
                 if(insert_entity.step() != SQLITE_DONE)
                 {
                     item_ok = fail_item("insert conditions");
-                }
-
-                if(item_ok)
-                {
-                    insert_owned.reset();
-                    bindAddress(insert_owned.get(), 1, *owner_opt);
-                    sqlite3_bind_text(insert_owned.get(), 2, item.record.condition().name().c_str(), static_cast<int>(item.record.condition().name().size()), SQLITE_TRANSIENT);
-                    if(insert_owned.step() != SQLITE_DONE)
-                    {
-                        item_ok = fail_item("insert owned_conditions");
-                    }
                 }
 
                 if(item_ok && savepoint_active)
@@ -2211,9 +2108,9 @@ namespace dcn::registry
         return all_ok;
     }
 
-    NameCursorPage SQLiteRegistryStore::_getOwnedCursorFromTable(
+    NameCursorPage SQLiteRegistryStore::_getAuthoredCursorFromTable(
         const char * table_name,
-        const chain::Address & owner,
+        const chain::Address & author,
         const std::optional<NameCursor> & after,
         std::size_t limit) const
     {
@@ -2230,9 +2127,9 @@ namespace dcn::registry
             {
                 const std::string sql =
                     std::string("SELECT name FROM selected_") + table_name +
-                    " WHERE owner = ?1 AND name > ?2 ORDER BY name ASC LIMIT ?3;";
+                    " WHERE author = ?1 AND name > ?2 ORDER BY name ASC LIMIT ?3;";
                 storage::sqlite::Statement stmt(_db, sql.c_str());
-                bindAddress(stmt.get(), 1, owner);
+                bindAddress(stmt.get(), 1, author);
                 sqlite3_bind_text(stmt.get(), 2, after->c_str(), static_cast<int>(after->size()), SQLITE_TRANSIENT);
                 sqlite3_bind_int(stmt.get(), 3, toSqliteInt(query_limit));
 
@@ -2249,9 +2146,9 @@ namespace dcn::registry
             {
                 const std::string sql =
                     std::string("SELECT name FROM selected_") + table_name +
-                    " WHERE owner = ?1 ORDER BY name ASC LIMIT ?2;";
+                    " WHERE author = ?1 ORDER BY name ASC LIMIT ?2;";
                 storage::sqlite::Statement stmt(_db, sql.c_str());
-                bindAddress(stmt.get(), 1, owner);
+                bindAddress(stmt.get(), 1, author);
                 sqlite3_bind_int(stmt.get(), 2, toSqliteInt(query_limit));
                 for(int rc = stmt.step(); rc == SQLITE_ROW; rc = stmt.step())
                 {
@@ -2277,9 +2174,9 @@ namespace dcn::registry
         catch(const std::exception & e)
         {
             spdlog::error(
-                "SQLite owned cursor query failed for table={} owner={} after={} limit={}: {}",
+                "SQLite authored cursor query failed for table={} author={} after={} limit={}: {}",
                 table_name,
-                evmc::hex(owner),
+                evmc::hex(author),
                 after.value_or("<none>"),
                 limit,
                 e.what());
@@ -2289,19 +2186,19 @@ namespace dcn::registry
         return page;
     }
 
-    NameCursorPage SQLiteRegistryStore::getOwnedConnectorsCursor(const chain::Address & owner, const std::optional<NameCursor> & after, std::size_t limit) const
+    NameCursorPage SQLiteRegistryStore::getAuthoredConnectorsCursor(const chain::Address & author, const std::optional<NameCursor> & after, std::size_t limit) const
     {
-        return _getOwnedCursorFromTable("owned_connectors", owner, after, limit);
+        return _getAuthoredCursorFromTable("connectors", author, after, limit);
     }
 
-    NameCursorPage SQLiteRegistryStore::getOwnedTransformationsCursor(const chain::Address & owner, const std::optional<NameCursor> & after, std::size_t limit) const
+    NameCursorPage SQLiteRegistryStore::getAuthoredTransformationsCursor(const chain::Address & author, const std::optional<NameCursor> & after, std::size_t limit) const
     {
-        return _getOwnedCursorFromTable("owned_transformations", owner, after, limit);
+        return _getAuthoredCursorFromTable("transformations", author, after, limit);
     }
 
-    NameCursorPage SQLiteRegistryStore::getOwnedConditionsCursor(const chain::Address & owner, const std::optional<NameCursor> & after, std::size_t limit) const
+    NameCursorPage SQLiteRegistryStore::getAuthoredConditionsCursor(const chain::Address & author, const std::optional<NameCursor> & after, std::size_t limit) const
     {
-        return _getOwnedCursorFromTable("owned_conditions", owner, after, limit);
+        return _getAuthoredCursorFromTable("conditions", author, after, limit);
     }
 
     std::size_t SQLiteRegistryStore::getAccountsCount() const
@@ -2311,12 +2208,12 @@ namespace dcn::registry
             storage::sqlite::Statement stmt(
                 _db,
                 "SELECT COUNT(*) FROM ("
-                "SELECT owner FROM selected_owned_connectors "
+                "SELECT author FROM selected_connectors "
                 "UNION "
-                "SELECT owner FROM selected_owned_transformations "
+                "SELECT author FROM selected_transformations "
                 "UNION "
-                "SELECT owner FROM selected_owned_conditions"
-                ") AS all_owners;");
+                "SELECT author FROM selected_conditions"
+                ") AS all_authors;");
             if(stmt.step() != SQLITE_ROW)
             {
                 return 0;
@@ -2347,22 +2244,22 @@ namespace dcn::registry
             {
                 storage::sqlite::Statement stmt(
                     _db,
-                    "SELECT owner FROM ("
-                    "SELECT owner FROM selected_owned_connectors "
+                    "SELECT author FROM ("
+                    "SELECT author FROM selected_connectors "
                     "UNION "
-                    "SELECT owner FROM selected_owned_transformations "
+                    "SELECT author FROM selected_transformations "
                     "UNION "
-                    "SELECT owner FROM selected_owned_conditions"
-                    ") AS all_owners "
-                    "WHERE owner > ?1 ORDER BY owner ASC LIMIT ?2;");
+                    "SELECT author FROM selected_conditions"
+                    ") AS all_authors "
+                    "WHERE author > ?1 ORDER BY author ASC LIMIT ?2;");
                 bindAddress(stmt.get(), 1, *after);
                 sqlite3_bind_int(stmt.get(), 2, toSqliteInt(query_limit));
                 for(int rc = stmt.step(); rc == SQLITE_ROW; rc = stmt.step())
                 {
-                    const auto owner = columnAddress(stmt.get(), 0);
-                    if(owner.has_value())
+                    const auto author = columnAddress(stmt.get(), 0);
+                    if(author.has_value())
                     {
-                        page.entries.emplace_back(evmc::hex(*owner));
+                        page.entries.emplace_back(evmc::hex(*author));
                     }
                 }
             }
@@ -2370,21 +2267,21 @@ namespace dcn::registry
             {
                 storage::sqlite::Statement stmt(
                     _db,
-                    "SELECT owner FROM ("
-                    "SELECT owner FROM selected_owned_connectors "
+                    "SELECT author FROM ("
+                    "SELECT author FROM selected_connectors "
                     "UNION "
-                    "SELECT owner FROM selected_owned_transformations "
+                    "SELECT author FROM selected_transformations "
                     "UNION "
-                    "SELECT owner FROM selected_owned_conditions"
-                    ") AS all_owners "
-                    "ORDER BY owner ASC LIMIT ?1;");
+                    "SELECT author FROM selected_conditions"
+                    ") AS all_authors "
+                    "ORDER BY author ASC LIMIT ?1;");
                 sqlite3_bind_int(stmt.get(), 1, toSqliteInt(query_limit));
                 for(int rc = stmt.step(); rc == SQLITE_ROW; rc = stmt.step())
                 {
-                    const auto owner = columnAddress(stmt.get(), 0);
-                    if(owner.has_value())
+                    const auto author = columnAddress(stmt.get(), 0);
+                    if(author.has_value())
                     {
-                        page.entries.emplace_back(evmc::hex(*owner));
+                        page.entries.emplace_back(evmc::hex(*author));
                     }
                 }
             }

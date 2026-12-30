@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <format>
+#include <string>
 #include <vector>
 
 #include "chain.hpp"
@@ -31,12 +33,23 @@ namespace dcn::pt
             CONDITION_ARGUMENTS_MISMATCH,
             CONDITION_MISSING,
 
-            REGISTRY_ERROR,
+
+            // Local creation refusals; see StorageAdmission.
+            STORAGE_BUSY,
+            STORAGE_RATE_LIMITED,
+            STORAGE_AUTHOR_QUOTA,
+            STORAGE_LIMIT,
+            DEFINITION_TOO_LARGE,
+            DEFINITION_NOT_SAVED,
+
+            // A transformation or condition whose code reaches outside its function body.
+            CODE_OUTSIDE_BODY,
 
         } kind = Kind::UNKNOWN;
 
         evmc_bytes32 a{};  // first bytes32 (or zero)
-        uint32_t code{};   // for RegistryError
+        std::chrono::seconds retry_after{};  // for STORAGE_BUSY and STORAGE_RATE_LIMITED
+        std::string message{};  // what a client can fix, for INVALID_INPUT and CODE_OUTSIDE_BODY
     };
 
     struct PTExecuteError
@@ -47,11 +60,14 @@ namespace dcn::pt
             CONDITION_NOT_MET,
             RUNNING_INSTANCE_DUPLICATE,
             RUNNING_INSTANCE_NOT_SORTED,
-            RUNNING_INSTANCE_STATIC_OVERRIDE
+            RUNNING_INSTANCE_STATIC_OVERRIDE,
+            CONNECTOR_MISSING,
+            INVALID_INPUT
 
         } kind = Kind::UNKNOWN;
 
         evmc_bytes32 a{};  // first bytes32 (or zero)
+        std::string message{};
     };
 
 }
@@ -83,9 +99,15 @@ struct std::formatter<dcn::pt::PTDeployError::Kind> : std::formatter<std::string
             case dcn::pt::PTDeployError::Kind::CONDITION_ALREADY_REGISTERED : return formatter<string>::format("Condition already registered", ctx);
             case dcn::pt::PTDeployError::Kind::CONDITION_ARGUMENTS_MISMATCH : return formatter<string>::format("Condition arguments mismatch", ctx);
             case dcn::pt::PTDeployError::Kind::CONDITION_MISSING : return formatter<string>::format("Condition missing", ctx);
-            case dcn::pt::PTDeployError::Kind::REGISTRY_ERROR : return formatter<string>::format("Registry error", ctx);
 
             case dcn::pt::PTDeployError::Kind::UNKNOWN : return formatter<string>::format("Unknown", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_BUSY : return formatter<string>::format("Local entity creation is busy; retry later", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_RATE_LIMITED : return formatter<string>::format("Local entity creation rate limit reached; retry later", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_AUTHOR_QUOTA : return formatter<string>::format("Author local storage quota exhausted", ctx);
+            case dcn::pt::PTDeployError::Kind::STORAGE_LIMIT : return formatter<string>::format("Local storage capacity exhausted", ctx);
+            case dcn::pt::PTDeployError::Kind::DEFINITION_TOO_LARGE : return formatter<string>::format("Definition exceeds the local size limit", ctx);
+            case dcn::pt::PTDeployError::Kind::DEFINITION_NOT_SAVED : return formatter<string>::format("Definition could not be saved", ctx);
+            case dcn::pt::PTDeployError::Kind::CODE_OUTSIDE_BODY : return formatter<string>::format("Code outside the function body", ctx);
         }
         return formatter<string>::format("Unknown", ctx);
     }
@@ -100,6 +122,8 @@ struct std::formatter<dcn::pt::PTExecuteError::Kind> : std::formatter<std::strin
             case dcn::pt::PTExecuteError::Kind::RUNNING_INSTANCE_DUPLICATE : return formatter<string>::format("Running instance duplicate", ctx);
             case dcn::pt::PTExecuteError::Kind::RUNNING_INSTANCE_NOT_SORTED : return formatter<string>::format("Running instance not sorted", ctx);
             case dcn::pt::PTExecuteError::Kind::RUNNING_INSTANCE_STATIC_OVERRIDE : return formatter<string>::format("Running instance static override", ctx);
+            case dcn::pt::PTExecuteError::Kind::CONNECTOR_MISSING : return formatter<string>::format("Connector not found", ctx);
+            case dcn::pt::PTExecuteError::Kind::INVALID_INPUT : return formatter<string>::format("Invalid input", ctx);
 
             case dcn::pt::PTExecuteError::Kind::UNKNOWN : return formatter<string>::format("Unknown", ctx);
         }

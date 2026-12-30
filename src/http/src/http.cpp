@@ -95,6 +95,17 @@ namespace dcn::http
         return _path;
     }
 
+    Request& Request::setClient(std::string client)
+    {
+        _client = std::move(client);
+        return *this;
+    }
+
+    const std::string & Request::getClient() const
+    {
+        return _client;
+    }
+
     Response& Response::setCode(Code code)
     {
         _code = code;

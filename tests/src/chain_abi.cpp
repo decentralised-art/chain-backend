@@ -44,14 +44,13 @@ TEST_F(UnitTest, Chain_AbiReaders_RefuseOffsetsThatWouldWrapAround)
     EXPECT_FALSE(chain::decodeAbiStringArray(array.data(), array.size(), 0).has_value());
 }
 
+// Runner.genWithPaths returns the values and the path of each scalar in one order, so the
+// particles pair them by position.
 TEST_F(UnitTest, Pt_DecodeParticles_RoundTripsRunnerOutput)
 {
-    const auto bytes = bytesOf(encodeParticlesResult({
-        {"/Root:0", {1, 2, 3}},
-        {"/Root:1/Child:0", {}},
-        {"/Root:2", {4294967295u}}}));
-
-    const auto particles = parse::decodeBytes<std::vector<Particles>>(bytes);
+    const auto particles = pt::decodeParticles(bytesOf(encodeGenWithPathsResult(
+        {{1, 2, 3}, {}, {4294967295u}},
+        {"/Root:0", "/Root:1/Child:0", "/Root:2"})));
     ASSERT_TRUE(particles.has_value());
     ASSERT_EQ(particles->size(), 3u);
     EXPECT_EQ(particles->at(0).path(), "/Root:0");
@@ -64,8 +63,8 @@ TEST_F(UnitTest, Pt_DecodeParticles_RoundTripsRunnerOutput)
 
 TEST_F(UnitTest, Pt_ParticlesJson_KeepsTheFullUint32Range)
 {
-    const auto particles = parse::decodeBytes<std::vector<Particles>>(bytesOf(encodeParticlesResult({
-        {"/Root:0", {0u, 2147483647u, 2147483648u, 4294967295u}}})));
+    const auto particles = pt::decodeParticles(bytesOf(encodeGenWithPathsResult(
+        {{0u, 2147483647u, 2147483648u, 4294967295u}}, {"/Root:0"})));
     ASSERT_TRUE(particles.has_value());
 
     const auto body = parse::parseToJson(*particles, parse::use_json);
@@ -75,33 +74,50 @@ TEST_F(UnitTest, Pt_ParticlesJson_KeepsTheFullUint32Range)
 
 TEST_F(UnitTest, Pt_DecodeParticles_RefusesMalformedRunnerOutputWithoutReadingPastIt)
 {
-    const auto valid = bytesOf(encodeParticlesResult({{"/Root:0", {1, 2, 3}}}));
+    // 32 bytes, so the path fills its last word and every truncation cuts into it.
+    const std::string path = "/" + std::string(29, 'R') + ":0";
+    const auto valid = bytesOf(encodeGenWithPathsResult({{1, 2, 3}}, {path}));
+    ASSERT_TRUE(pt::decodeParticles(valid).has_value());
 
     // Every truncation of a valid encoding is refused.
     for(std::size_t size = 0; size < valid.size(); size += 7)
     {
         const std::vector<std::uint8_t> truncated(valid.begin(), valid.begin() + static_cast<std::ptrdiff_t>(size));
-        EXPECT_FALSE(parse::decodeBytes<std::vector<Particles>>(truncated).has_value()) << size;
+        EXPECT_FALSE(pt::decodeParticles(truncated).has_value()) << size;
     }
 
+    // As many paths as scalars, or the pairing is wrong.
+    EXPECT_FALSE(pt::decodeParticles(bytesOf(encodeGenWithPathsResult({{1, 2, 3}}, {path, path}))).has_value());
+    EXPECT_FALSE(pt::decodeParticles(bytesOf(encodeGenWithPathsResult({{1}, {2}}, {path}))).has_value());
+
+    // The paths, which follow the values in `valid`.
+    const auto paths_offset = chain::readWordAsSizeT(valid.data(), valid.size(), 32);
+    ASSERT_TRUE(paths_offset.has_value());
+    const std::vector<std::uint8_t> paths(valid.begin() + static_cast<std::ptrdiff_t>(*paths_offset), valid.end());
+    const auto withValues = [&paths](std::vector<std::uint8_t> values)
+    {
+        // Heads: the values at 64, the paths right after them.
+        std::vector<std::uint8_t> out = word(64);
+        const auto head = word(64 + values.size());
+        out.insert(out.end(), head.begin(), head.end());
+        out.insert(out.end(), values.begin(), values.end());
+        out.insert(out.end(), paths.begin(), paths.end());
+        return out;
+    };
     // A count far larger than the buffer could hold.
-    std::vector<std::uint8_t> huge_count = word(32);
-    const auto count = word(1ull << 40);
-    huge_count.insert(huge_count.end(), count.begin(), count.end());
-    EXPECT_FALSE(parse::decodeBytes<std::vector<Particles>>(huge_count).has_value());
+    EXPECT_FALSE(pt::decodeParticles(withValues(word(1ull << 40))).has_value());
 
     // An element offset pointing outside the buffer.
-    std::vector<std::uint8_t> bad_element = word(32);
-    for(const auto & part : {word(1), word(std::numeric_limits<std::uint64_t>::max() - 64)})
-    {
-        bad_element.insert(bad_element.end(), part.begin(), part.end());
-    }
-    EXPECT_FALSE(parse::decodeBytes<std::vector<Particles>>(bad_element).has_value());
+    std::vector<std::uint8_t> bad_element = word(1);
+    const auto distant = word(std::numeric_limits<std::uint64_t>::max() - 64);
+    bad_element.insert(bad_element.end(), distant.begin(), distant.end());
+    EXPECT_FALSE(pt::decodeParticles(withValues(bad_element)).has_value());
 
-    // A value that does not fit the uint32 the runner returns.
-    auto oversized = bytesOf(encodeParticlesResult({{"/Root:0", {1}}}));
-    oversized[oversized.size() - 5] = 0x01;
-    EXPECT_FALSE(parse::decodeBytes<std::vector<Particles>>(oversized).has_value());
+    // A value that does not fit the uint32 the runner returns: the last value word of the
+    // values, which end where the paths begin.
+    auto oversized = valid;
+    oversized[*paths_offset - 5] = 0x01;
+    EXPECT_FALSE(pt::decodeParticles(oversized).has_value());
 }
 
 TEST_F(UnitTest, Chain_ReadUint64Word_RejectsOverflowAndShortInput)

@@ -115,9 +115,9 @@ namespace dcn
 
         // The deployed runtime bytecode; null in the response until the registry holds it.
         Condition condition = (*condition_record_res)->condition();
-        if(location && !location->source.runtime_code_hash.empty())
+        if(location && !location->source.content_hash.empty())
         {
-            const auto runtime_code = co_await registry.getRuntimeCode(location->source.runtime_code_hash);
+            const auto runtime_code = co_await registry.getRuntimeCode(location->source.content_hash);
             if(runtime_code) condition.set_runtime_code(chain::bytesToHex(*runtime_code));
         }
 
@@ -133,7 +133,7 @@ namespace dcn
             co_return response;
         }
 
-        (*json_res)["owner"] = (*condition_record_res)->owner();
+        (*json_res)["author"] = (*condition_record_res)->author();
         // A local simulation entity has no chain address; the response keeps the 0x0 sentinel.
         (*json_res)["address"] = (location && location->address != chain::Address{})
             ? chain::addressToHex(location->address)
@@ -154,6 +154,18 @@ namespace dcn
                 .setHeader(http::Header::AccessControlAllowOrigin, "*")
                 .setHeader(http::Header::ContentType, "application/json")
                 .setHeader(http::Header::Connection, "close");
+
+        // A created entity reaches the registry only through the in-process EVM's event source,
+        // so without it the entity would never become readable.
+        if(!config.chain_ingestion.use_local_evm_source)
+        {
+            response.setCode(http::Code::Forbidden)
+                .setBodyWithContentLength(json {
+                    {"message", "Entity creation is disabled on this server"}
+                }.dump());
+
+            co_return response;
+        }
 
         if(!args.empty())
         {
@@ -204,43 +216,36 @@ namespace dcn
             co_return response;
         }
 
+        if(const auto refused = entityCodeRefusal(request.getBody(), condition.args_count(), condition.sol_src()))
+        {
+            response.setCode(http::Code::BadRequest)
+                .setBodyWithContentLength(json {
+                    {"message", std::format("Failed to parse condition: {}", *refused)}
+                }.dump());
+
+            co_return response;
+        }
+
         if(auto refused = co_await admitLocalEntityName(registry, chain, pt::EntityKind::CONDITION, condition.name()))
         {
             co_return std::move(*refused);
         }
 
         ConditionRecord condition_record;
-        condition_record.set_owner(chain::addressToHex(address));
+        condition_record.set_author(chain::addressToHex(address));
         *condition_record.mutable_condition() = std::move(condition);
 
-        // args_count is chain-derivable from the source (matches the value registered on chain).
-        // Record it so the saved JSON artifact and the response carry it explicitly.
-        const auto args_count_res = countConditionArgs(condition_record.condition().sol_src());
-        if(!args_count_res)
-        {
-            response.setCode(http::Code::BadRequest)
-                .setBodyWithContentLength(json {
-                    {"message", std::format("Failed to parse condition: {}", args_count_res.error().message)}
-                }.dump());
-
-            co_return response;
-        }
-        condition_record.mutable_condition()->set_args_count(*args_count_res);
-
-        const auto deploy_res = co_await loader::deployCondition(evm, registry, condition_record, config.storage_path);
+        const auto deploy_res = co_await loader::deployCondition(
+            evm, registry, condition_record, config.storage_path, request.getClient());
         if(!deploy_res)
         {
-            response.setCode(http::Code::BadRequest)
-                .setBodyWithContentLength(json {
-                    {"message", std::format("Failed to deploy condition. Error: {}", deploy_res.error().kind)}
-                }.dump());
-
+            setDeployFailure(response, "condition", deploy_res.error());
             co_return response;
         }
 
         json json_output;
         json_output["name"] = condition_record.condition().name();
-        json_output["owner"] = condition_record.owner();
+        json_output["author"] = condition_record.author();
         json_output["address"] = "0x0";
         json_output["args_count"] = condition_record.condition().args_count();
 

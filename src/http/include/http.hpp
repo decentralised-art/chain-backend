@@ -147,9 +147,23 @@ namespace dcn::http
              */
             const URL & getPath() const;
 
+            /**
+             * @brief Sets who sent the request, as the server identifies the client of its
+             * connection for per-client limits.
+             * @param[in] client The client key.
+             */
+            Request& setClient(std::string client);
+
+            /**
+             * @brief Gets who sent the request; empty when it did not arrive over a connection.
+             * @return The client key.
+             */
+            const std::string & getClient() const;
+
         private:
             Method _method;
             URL _path;
+            std::string _client;
     };
 
     class Response : public MessageBase
@@ -202,7 +216,7 @@ template <>
 struct std::formatter<dcn::http::Response> : std::formatter<std::string> {
   auto format(const dcn::http::Response & res, format_context& ctx) const {
     return formatter<string>::format(
-      std::format("{} {}\n{}\r\n{}", res.getVersion(), res.getCode(), res.getHeaders(), res.getBody()), ctx);
+      std::format("{} {}\r\n{}\r\n{}", res.getVersion(), res.getCode(), res.getHeaders(), res.getBody()), ctx);
   }
 };
 
@@ -211,6 +225,6 @@ struct std::formatter<dcn::http::Request> : std::formatter<std::string> {
 
   auto format(const dcn::http::Request & req, format_context& ctx) const {
     return formatter<string>::format(
-      std::format("{} {} {}\n{}\r\n{}", req.getVersion(), req.getMethod(), req.getPath(), req.getHeaders(), req.getBody()), ctx);
+      std::format("{} {} {}\r\n{}\r\n{}", req.getVersion(), req.getMethod(), req.getPath(), req.getHeaders(), req.getBody()), ctx);
   }
 };

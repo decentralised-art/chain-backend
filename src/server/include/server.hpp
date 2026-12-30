@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstddef>
 #include <optional>
+#include <string>
+#include <vector>
 using namespace std::chrono_literals;
 
 #include "native.h"
@@ -40,6 +42,16 @@ namespace dcn::server
         bool headers_complete,
         std::size_t content_length,
         std::size_t max_body_size);
+
+    /**
+     * @brief The key a client is counted under by per-client limits: the socket peer, or the
+     * single X-Real-IP value when the socket peer is one of `trusted_proxies`. IPv6 clients
+     * share a key per /64, the smallest block an ISP assigns.
+     */
+    std::string clientKey(
+        asio::ip::address peer,
+        const std::vector<std::string> & real_ip,
+        const std::vector<asio::ip::address> & trusted_proxies);
 
     /**
      * @brief Type representing a route handler function.
@@ -155,6 +167,12 @@ namespace dcn::server
             void setMaxBodySize(std::size_t max_body_size);
 
             /**
+             * @brief Set the proxies whose X-Real-IP header names the client of a request;
+             * the header is ignored from any other peer. See clientKey.
+             */
+            void setTrustedProxies(std::vector<asio::ip::address> trusted_proxies);
+
+            /**
              * @brief Closes the server gracefully.
              * 
              * This function sets the `_close` flag to true, signaling the server to stop
@@ -184,8 +202,12 @@ namespace dcn::server
              * 
              * @param sock The TCP socket to read data from.
              * @param deadline The time point by which the read operation should complete.
+             * @param peer The socket peer, from which each request's client is resolved.
              */
-            asio::awaitable<void> readData(asio::ip::tcp::socket & sock, std::chrono::steady_clock::time_point & deadline);
+            asio::awaitable<void> readData(
+                asio::ip::tcp::socket & sock,
+                std::chrono::steady_clock::time_point & deadline,
+                asio::ip::address peer);
 
             /**
              * @brief Asynchronously writes data to a TCP socket.
@@ -210,5 +232,6 @@ namespace dcn::server
 
             std::chrono::milliseconds _idle_interval;
             std::size_t _max_body_size = DEFAULT_MAX_BODY_SIZE;
+            std::vector<asio::ip::address> _trusted_proxies;
     };
 }

@@ -57,7 +57,7 @@ namespace dcn::feed
     static std::string _compactFeedPayloadJson(
         const std::string& event_type,
         const std::string& name,
-        const std::string& owner)
+        const std::string& author)
     {
         std::string type;
 
@@ -81,7 +81,7 @@ namespace dcn::feed
         json payload{
             {"type", type},
             {"name", name},
-            {"owner", owner}
+            {"author", author}
         };
 
         return parse::dumpJsonLossy(payload);
@@ -1571,7 +1571,7 @@ namespace dcn::feed
             const std::optional<std::int64_t>& block_time = row.block_time;
             const std::string& event_type = row.event_type;
             const std::string& name = row.name;
-            const std::string& owner = row.owner;
+            const std::string& author = row.author;
             const std::string& state = row.state;
 
             const bool logical_feed_identity = _usesLogicalFeedIdentity(event_type);
@@ -1634,7 +1634,7 @@ namespace dcn::feed
                       .feed_id = feed_id
                   });
 
-            const std::string payload_json = _compactFeedPayloadJson(event_type, name, owner);
+            const std::string payload_json = _compactFeedPayloadJson(event_type, name, author);
 
             const bool materially_changed =
                 !existed ||

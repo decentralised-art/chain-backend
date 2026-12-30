@@ -12,6 +12,7 @@ add_module(NAME "Registry"
         "${PROJECT_PREFIX}::Storage"
         "${PROJECT_PREFIX}::Events"
         "${PROJECT_PREFIX}::Rpc"
+        "${PROJECT_PREFIX}::EVM"
 
         spdlog::spdlog
         asio
@@ -19,5 +20,6 @@ add_module(NAME "Registry"
         absl::flat_hash_map
         evmc
         sqlite3
+        evmone
         nlohmann_json
 )

@@ -4,43 +4,24 @@
 #include "crypto.hpp"
 
 #include "transformation.hpp"
+#include "entity_source.hpp"
 #include "solidity_identifier.hpp"
 
 namespace dcn
 {
-    parse::Result<std::uint32_t> countTransformationArgs(const std::string & sol_src)
-    {
-        const auto argc = pt::countUsedArgs(sol_src);
-        if(!argc)
-        {
-            spdlog::error("Transformation args index overflows uint32_t argc computation");
-            return std::unexpected(parse::ParseError{
-                parse::ParseError::Kind::INVALID_VALUE,
-                "Transformation args index must be less than uint32_t max"});
-        }
-        return *argc;
-    }
-
-    parse::Result<std::string> constructTransformationSolidityCode(const Transformation & transformation)
+    parse::Result<pt::EntitySolidity> constructTransformationSolidityCode(const Transformation & transformation)
     {
         /* ------------- EXAMPLE -------------
-        // SPDX-License-Identifier: GPL-3.0
-
-        pragma solidity >=0.8.2 <0.9.0;
-
-        import "../TransformationBase.sol";
-
-        contract Add is TransformationBase
-        {
-            constructor(bytes32 contentHash_, bytes32 metadataHash_)
-                TransformationBase("Add", 1, contentHash_, metadataHash_)
-            {}
-
-            function run(uint32 x, uint32 [] calldata args) view external returns (uint32)
-            {
-                require(args.length == this.getArgsCount(), "wrong number of arguments");
-                return x + args[0];
-            }
+        //SPDX-License-Identifier: MIT
+        pragma solidity ^0.8.0;
+        import "transformation/TransformationBase.sol";
+        contract Add is TransformationBase{
+        constructor(bytes32 contentHash_) TransformationBase(contentHash_){}
+        function identity() external view returns (uint8, uint64, string memory, bytes32){bytes32 h = _contentHash; assembly ("memory-safe"){let p := mload(0x40) mstore(p, 1) mstore(add(p, 0x20), PT_ENTITY_VERSION) mstore(add(p, 0x40), 0x80) mstore(add(p, 0x60), h) mstore(add(p, 0x80), 3) mstore(add(p, 0xa0), 0x4164640000000000000000000000000000000000000000000000000000000000) return(p, 0xc0)}}
+        function getArgsCount() public pure override returns (uint32){return 1;}
+        function _runImpl(uint32 x, uint32 [] memory args) internal view virtual override returns (uint32){
+        return x + args[0];
+        }
         }
         */
 
@@ -51,103 +32,30 @@ namespace dcn
                 parse::ParseError::Kind::INVALID_VALUE,
                 std::format("Transformation `{}` has invalid Solidity identifier name", transformation.name())});
         }
-
-        const auto argc_res = countTransformationArgs(transformation.sol_src());
-        if(!argc_res)
+        if(const auto refused = pt::checkEntityInput(transformation.args_count(), transformation.sol_src()))
         {
-            return std::unexpected(argc_res.error());
+            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, *refused});
         }
-        const std::uint32_t argc = *argc_res;
 
-        return  "//SPDX-License-Identifier: MIT\n"
+        // The user-written body is the only text not written here; checkEntityContract later
+        // proves on the compiled syntax tree that it stayed inside the function body.
+        pt::EntitySolidity generated;
+        generated.args_count = transformation.args_count();
+        generated.code = "//SPDX-License-Identifier: MIT\n"
                 "pragma solidity ^0.8.0;\n"
                 "import \"transformation/TransformationBase.sol\";\n"
                 "contract " + transformation.name() + " is TransformationBase{\n"
-                "constructor(bytes32 contentHash_, bytes32 metadataHash_) TransformationBase(\""
-                + transformation.name() + "\"," + std::to_string(argc) + ", contentHash_, metadataHash_){}\n"
-                "function _runImpl(uint32 x, uint32 [] memory args) internal view virtual override returns (uint32){\n"
-                + transformation.sol_src() + "\n}"
-                "\n}";
-    }
-}
-
-namespace dcn::pt
-{
-    std::optional<TransformationAddedEvent> decodeTransformationAddedEvent(
-        const std::uint8_t* data,
-        std::size_t data_size,
-        const evmc::bytes32 topics[],
-        std::size_t num_topics)
-    {
-        if(data == nullptr || topics == nullptr || num_topics < 1 || data_size < 32 * 8)
-        {
-            return std::nullopt;
-        }
-
-        const evmc::bytes32 expected_topic = chain::constructEventTopic(
-            "TransformationAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)");
-
-        if(topics[0] != expected_topic)
-        {
-            return std::nullopt;
-        }
-
-        const auto caller = chain::readAddressWord(data, data_size, 0);
-        const auto name_offset = chain::readWordAsSizeT(data, data_size, 32);
-        const auto transformation_address = chain::readAddressWord(data, data_size, 64);
-        const auto owner = chain::readAddressWord(data, data_size, 96);
-        const auto args_count = chain::readUint32Word(data, data_size, 128);
-        if(!caller || !name_offset || !transformation_address || !owner || !args_count)
-        {
-            return std::nullopt;
-        }
-
-        evmc::bytes32 content_hash{};
-        evmc::bytes32 metadata_hash{};
-        evmc::bytes32 runtime_code_hash{};
-        std::memcpy(content_hash.bytes, data + 160, 32);
-        std::memcpy(metadata_hash.bytes, data + 192, 32);
-        std::memcpy(runtime_code_hash.bytes, data + 224, 32);
-
-        const auto name = chain::decodeAbiString(data, data_size, *name_offset);
-        if(!name)
-        {
-            return std::nullopt;
-        }
-
-        return TransformationAddedEvent{
-            .caller = *caller,
-            .name = *name,
-            .transformation_address = *transformation_address,
-            .owner = *owner,
-            .args_count = *args_count,
-            .content_hash = content_hash,
-            .metadata_hash = metadata_hash,
-            .runtime_code_hash = runtime_code_hash
-        };
-    }
-
-    std::optional<TransformationAddedEvent> decodeTransformationAddedEvent(
-        const std::string & data_hex,
-        const std::vector<std::string> & topics_hex)
-    {
-        const auto data_bytes = evmc::from_hex(data_hex);
-        if(!data_bytes)
-        {
-            return std::nullopt;
-        }
-
-        const auto topic_words = chain::decodeTopicWords(topics_hex);
-        if(!topic_words)
-        {
-            return std::nullopt;
-        }
-
-        return decodeTransformationAddedEvent(
-            data_bytes->data(),
-            data_bytes->size(),
-            topic_words->data(),
-            topic_words->size());
+                "constructor(bytes32 contentHash_) TransformationBase(contentHash_){}\n"
+                + pt::entityIdentityFunction(pt::EntityKind::TRANSFORMATION, transformation.name()) +
+                "function getArgsCount() public pure override returns (uint32){return "
+                + std::to_string(transformation.args_count()) + ";}\n"
+                "function _runImpl(uint32 x, uint32 [] memory args) internal view virtual override returns (uint32){\n";
+        generated.block_begin = generated.code.size() - 2;
+        generated.body_begin = generated.code.size();
+        generated.code += transformation.sol_src() + "\n}";
+        generated.block_end = generated.code.size();
+        generated.code += "\n}";
+        return generated;
     }
 }
 
@@ -228,7 +136,7 @@ namespace dcn::parse
         if(!transformation_result) return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "invalid transformation"});
 
         json_obj["transformation"] = std::move(*transformation_result);
-        json_obj["owner"] = transformation_record.owner();
+        json_obj["author"] = transformation_record.author();
         return json_obj;
     }
 
@@ -262,10 +170,10 @@ namespace dcn::parse
 
         *transformation_record.mutable_transformation() = std::move(*transformation);
 
-        if (json_obj.contains("owner") == false)
-            return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "invalid owner"});
+        if (json_obj.contains("author") == false)
+            return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "invalid author"});
         
-        transformation_record.set_owner(json_obj["owner"].get<std::string>());
+        transformation_record.set_author(json_obj["author"].get<std::string>());
 
         return transformation_record;
     }

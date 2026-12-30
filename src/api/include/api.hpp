@@ -7,6 +7,7 @@
 #include "utils.hpp"
 #include "config.hpp"
 #include "route.hpp"
+#include "stream_admission.hpp"
 #include "parser.hpp"
 #include "pt.hpp"
 #include "auth.hpp"
@@ -48,7 +49,7 @@ namespace dcn
     /**
      * @brief Admits the name of a new local entity, or answers why not.
      *
-     * The name must be a valid identifier and must not be owned by a chain registry:
+     * The name must be a valid identifier and must not be authored by a chain registry:
      * the projected registry is asked first, then the live registry at `latest`, so
      * projector lag cannot admit a name the chain already owns. A live check that
      * cannot complete refuses the name.
@@ -60,6 +61,35 @@ namespace dcn
         const ChainAccess * chain,
         pt::EntityKind kind,
         const std::string & name);
+
+    /**
+     * @brief The status a failed build or deployment of an entity is answered with.
+     *
+     * Local storage refusals carry their own status: busy 503 and rate limited 429; author
+     * quota 403; oversized definition 413; capacity exhausted 507. An unsaved definition and
+     * an UNKNOWN failure are the server's: 500. Every other failure is the request's: 400.
+     */
+    http::Code deployFailureCode(const pt::PTDeployError & error);
+
+    /**
+     * @brief "<failed>. Error: <kind>", followed by the error's message when it has one.
+     */
+    std::string deployFailureMessage(std::string_view failed, const pt::PTDeployError & error);
+
+    /**
+     * @brief Answers a failed local deployment of `entity` (e.g. "condition") with
+     * deployFailureCode, and Retry-After when the error carries one.
+     */
+    void setDeployFailure(http::Response & response, std::string_view entity, const pt::PTDeployError & error);
+
+    /**
+     * @brief Why a transformation or condition request cannot be compiled, or nullopt.
+     *
+     * The request body must state `args_count`, the number of arguments its function body
+     * reads, and `args_count` with `sol_src` must pass pt::checkEntityInput.
+     */
+    std::optional<std::string> entityCodeRefusal(
+        const std::string & request_body, std::uint32_t args_count, std::string_view sol_src);
 
 
     /**
@@ -258,7 +288,7 @@ namespace dcn
     /**
      * @brief Handles a GET request to /accounts?limit=<uint>&after=<~string>
      *
-     * Returns a paginated list of all unique account owners.
+     * Returns a paginated list of all unique account authors.
      *
      * @param request The incoming HTTP request
      * @param route_args Route arguments
@@ -315,7 +345,8 @@ namespace dcn
         std::vector<server::RouteArg> route_args,
         server::QueryArgsList query_args,
         std::chrono::steady_clock::time_point & deadline,
-        feed::IFeedRepository & feed_repo);
+        feed::IFeedRepository & feed_repo,
+        server::StreamAdmission & admission);
 
 
     /**
@@ -356,6 +387,8 @@ namespace dcn
 
     /**
      * @brief Handle a POST request to /connectors
+     *
+     * 403 when the server runs without the in-process EVM event source (`--chain-local-source`).
      *
      * @param request The incoming HTTP request
      * @param route_args Route arguments
@@ -410,6 +443,7 @@ namespace dcn
      * @brief Handles POST requests for the transformation endpoint.
      *
      * Verifies the access token, then adds a new transformation to the registry.
+     * 403 when the server runs without the in-process EVM event source (`--chain-local-source`).
      *
      * @param request The incoming HTTP request
      * @param route_args Route arguments
@@ -467,6 +501,7 @@ namespace dcn
      * @brief Handles POST requests for the condition endpoint.
      *
      * Verifies the access token, then adds a new condition to the registry.
+     * 403 when the server runs without the in-process EVM event source (`--chain-local-source`).
      *
      * @param request The incoming HTTP request
      * @param route_args Route arguments
@@ -489,11 +524,12 @@ namespace dcn
      * @brief Handles POST /publish/<kind>/prepare, kind = transformation | condition | connector.
      *
      * Body {"name", "relay"?}. Rebuilds the caller's own local entity from its retained definition
-     * and answers 200 with the unsigned registry transaction the owner's wallet sends; the
-     * owner pays for it. With "relay": true the answer also
+     * and answers 200 with the unsigned registry transaction the author's wallet sends; the
+     * author pays for it. With "relay": true the answer also
      * carries `signing` (account nonce, fees, type, value), which makes the transaction
      * signable offline for POST /publish/<kind>/send. Answers 200 with status
-     * "published" when the registry already holds this exact publication, and 409 with
+     * "published" when the registry already holds this exact publication sent by the caller,
+     * 409 when another account sent it and so holds the name, and 409 with
      * `missing`/`mismatched` names when a connector dependency is absent from, or
      * different on, the target registry. Dependencies are never published recursively.
      *
@@ -506,30 +542,41 @@ namespace dcn
         auth::AuthManager & auth_manager,
         evm::EVM & evm,
         const publish::Publisher * publisher,
-        const config::Config & config);
+        const config::Config & config,
+        registry::Registry & registry);
+
+    asio::awaitable<http::Response> GET_artifact(
+        const http::Request & request, std::vector<server::RouteArg> args,
+        server::QueryArgsList query_args, registry::Registry & registry);
 
     /**
-     * @brief Handles POST /publish/<kind>/send: broadcasts a publication the owner signed offline.
+     * @brief Handles POST /publish/<kind>/send: broadcasts a publication the author signed offline.
      *
      * Body {"name", "content_hash", "raw_tx"}, raw_tx being the signed type-2 transaction
-     * built from a relay /prepare answer. The server checks that the owner signed it, that
-     * it publishes exactly this entity on the configured registry, and that a dry run
-     * does not revert, then forwards it through its own provider; the owner pays for it.
+     * built from a relay /prepare answer. The server rebuilds the publication from the
+     * caller's local definition as /prepare does, checks that the author signed it, that its
+     * calldata is exactly that publication on the configured registry, and that a dry run
+     * does not revert, then forwards it through its own provider; the author pays for it.
      * 202 {"status": "pending", "tx_hash"} once broadcast or already known to the
      * provider; confirm it with POST /publish/<kind>. 403 when another account signed it,
-     * 409 when its account nonce is already used.
+     * 404 when no local definition exists, 409 when its account nonce is already used or
+     * the local definition no longer has `content_hash`.
      *
+     * @param evm The local EVM the publication is rebuilt with
      * @param publisher Publisher bound to the configured deployment, or null when disabled
+     * @param config Where local definitions are stored
      */
     asio::awaitable<http::Response> POST_publishSend(
         const http::Request & request,
         std::vector<server::RouteArg> route_args,
         server::QueryArgsList query_args,
         auth::AuthManager & auth_manager,
-        const publish::Publisher * publisher);
+        evm::EVM & evm,
+        const publish::Publisher * publisher,
+        const config::Config & config);
 
     /**
-     * @brief Handles POST /publish/<kind>: confirms the owner's publication transaction.
+     * @brief Handles POST /publish/<kind>: confirms the author's publication transaction.
      *
      * Body {"name", "content_hash", "tx_hash"} with the content hash /prepare returned.
      * One receipt lookup: 201 when the transaction registered exactly this publication,
@@ -577,7 +624,8 @@ namespace dcn
      * are the chain's. No chain is contacted and no compiler is involved. 503, naming the
      * entity and the reason, while a chain entity has no creation code (its projection is
      * incomplete, or its publication could not be recovered). 404 for a connector the
-     * registry does not hold. No login is required.
+     * registry does not hold. 403 when the server runs without the in-process EVM event
+     * source (`--chain-local-source`). No login is required.
      */
     asio::awaitable<http::Response> POST_simulate(
         const http::Request & request,

@@ -78,14 +78,14 @@ TEST_F(UnitTest, API_Account_Get_MissingLimitReturnsBadRequest)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA1));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA1));
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex))
+        .setPath(http::URL("/account/" + author_hex))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
 
     const auto response = runAwaitable(io_context, GET_accountInfo(request, std::move(args), std::move(query_args), registry));
@@ -99,16 +99,16 @@ TEST_F(UnitTest, API_Account_Get_LimitOutOfRangeReturnsBadRequest)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA2));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA2));
 
     for(const std::size_t limit : {std::size_t{0}, std::size_t{257}})
     {
         http::Request request;
         request.setMethod(http::Method::GET)
-            .setPath(http::URL("/account/" + owner_hex + "?limit=" + std::to_string(limit)))
+            .setPath(http::URL("/account/" + author_hex + "?limit=" + std::to_string(limit)))
             .setVersion("HTTP/1.1");
 
-        std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+        std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
         server::QueryArgsList query_args;
         query_args.emplace("limit", makeUintRouteArg(limit));
 
@@ -124,14 +124,14 @@ TEST_F(UnitTest, API_Account_Get_InvalidLimitReturnsBadRequest)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA5));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA5));
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex + "?limit=invalid"))
+        .setPath(http::URL("/account/" + author_hex + "?limit=invalid"))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
     query_args.emplace("limit", makeStringRouteArg("invalid"));
 
@@ -146,14 +146,14 @@ TEST_F(UnitTest, API_Account_Get_InvalidAfterCursorReturnsBadRequest)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA3));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA3));
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex + "?limit=10&after_connectors="))
+        .setPath(http::URL("/account/" + author_hex + "?limit=10&after_connectors="))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
     query_args.emplace("limit", makeUintRouteArg(10));
     query_args.emplace("after_connectors", makeStringRouteArg(""));
@@ -169,14 +169,14 @@ TEST_F(UnitTest, API_Account_Get_WhitespaceOnlyAfterCursorReturnsBadRequest)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA8));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA8));
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex + "?limit=10&after_connectors=%20%20"))
+        .setPath(http::URL("/account/" + author_hex + "?limit=10&after_connectors=%20%20"))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
     query_args.emplace("limit", makeUintRouteArg(10));
     query_args.emplace("after_connectors", makeStringRouteArg("  "));
@@ -192,14 +192,14 @@ TEST_F(UnitTest, API_Account_Get_InvalidAfterTransformationsCursorReturnsBadRequ
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA6));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA6));
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex + "?limit=10&after_transformations="))
+        .setPath(http::URL("/account/" + author_hex + "?limit=10&after_transformations="))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
     query_args.emplace("limit", makeUintRouteArg(10));
     query_args.emplace("after_transformations", makeStringRouteArg(""));
@@ -215,14 +215,14 @@ TEST_F(UnitTest, API_Account_Get_WhitespaceOnlyAfterTransformationsCursorReturns
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA9));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA9));
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex + "?limit=10&after_transformations=%20%20"))
+        .setPath(http::URL("/account/" + author_hex + "?limit=10&after_transformations=%20%20"))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
     query_args.emplace("limit", makeUintRouteArg(10));
     query_args.emplace("after_transformations", makeStringRouteArg("  "));
@@ -238,14 +238,14 @@ TEST_F(UnitTest, API_Account_Get_InvalidAfterConditionsCursorReturnsBadRequest)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xA7));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xA7));
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex + "?limit=10&after_conditions="))
+        .setPath(http::URL("/account/" + author_hex + "?limit=10&after_conditions="))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
     query_args.emplace("limit", makeUintRouteArg(10));
     query_args.emplace("after_conditions", makeStringRouteArg(""));
@@ -261,14 +261,14 @@ TEST_F(UnitTest, API_Account_Get_WhitespaceOnlyAfterConditionsCursorReturnsBadRe
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const std::string owner_hex = evmc::hex(makeAddressFromByte(0xAA));
+    const std::string author_hex = evmc::hex(makeAddressFromByte(0xAA));
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex + "?limit=10&after_conditions=%20%20"))
+        .setPath(http::URL("/account/" + author_hex + "?limit=10&after_conditions=%20%20"))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
     query_args.emplace("limit", makeUintRouteArg(10));
     query_args.emplace("after_conditions", makeStringRouteArg("  "));
@@ -284,29 +284,29 @@ TEST_F(UnitTest, API_Account_Get_AfterConnectorsCursorIsTrimmed)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const chain::Address owner = makeAddressFromByte(0xAB);
-    const std::string owner_hex = evmc::hex(owner);
-    const std::string scalar_owner_hex = evmc::hex(makeAddressFromByte(0xE5));
+    const chain::Address author = makeAddressFromByte(0xAB);
+    const std::string author_hex = evmc::hex(author);
+    const std::string scalar_author_hex = evmc::hex(makeAddressFromByte(0xE5));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", scalar_owner_hex, 0xC1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", scalar_author_hex, 0xC1));
 
     {
-        ConnectorRecord alpha = makeConnectorRecord("ALPHA", owner_hex);
+        ConnectorRecord alpha = makeConnectorRecord("ALPHA", author_hex);
         addDimension(alpha, "TIME");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0xC2), std::move(alpha))));
     }
     {
-        ConnectorRecord beta = makeConnectorRecord("BETA", owner_hex);
+        ConnectorRecord beta = makeConnectorRecord("BETA", author_hex);
         addDimension(beta, "TIME");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0xC3), std::move(beta))));
     }
 
     http::Request request;
     request.setMethod(http::Method::GET)
-        .setPath(http::URL("/account/" + owner_hex + "?limit=1&after_connectors=%20ALPHA%20"))
+        .setPath(http::URL("/account/" + author_hex + "?limit=1&after_connectors=%20ALPHA%20"))
         .setVersion("HTTP/1.1");
 
-    std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+    std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
     server::QueryArgsList query_args;
     query_args.emplace("limit", makeUintRouteArg(1));
     query_args.emplace("after_connectors", makeStringRouteArg(" ALPHA "));
@@ -316,9 +316,9 @@ TEST_F(UnitTest, API_Account_Get_AfterConnectorsCursorIsTrimmed)
     ASSERT_EQ(response.getCode(), http::Code::OK);
 
     const auto body = nlohmann::json::parse(response.getBody());
-    ASSERT_TRUE(body["owned_connectors"].is_array());
-    ASSERT_EQ(body["owned_connectors"].size(), 1);
-    EXPECT_EQ(body["owned_connectors"][0], "BETA");
+    ASSERT_TRUE(body["authored_connectors"].is_array());
+    ASSERT_EQ(body["authored_connectors"].size(), 1);
+    EXPECT_EQ(body["authored_connectors"][0], "BETA");
     ASSERT_TRUE(body["cursor_connectors"].is_object());
     EXPECT_EQ(body["cursor_connectors"]["next_after"], nullptr);
 }
@@ -328,19 +328,19 @@ TEST_F(UnitTest, API_Account_Get_NameCursorPaginationIsStableAcrossInsert)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const chain::Address owner = makeAddressFromByte(0xA4);
-    const std::string owner_hex = evmc::hex(owner);
-    const std::string scalar_owner_hex = evmc::hex(makeAddressFromByte(0xE4));
+    const chain::Address author = makeAddressFromByte(0xA4);
+    const std::string author_hex = evmc::hex(author);
+    const std::string scalar_author_hex = evmc::hex(makeAddressFromByte(0xE4));
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", scalar_owner_hex, 0xB1));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", scalar_author_hex, 0xB1));
 
     {
-        ConnectorRecord alpha_v1 = makeConnectorRecord("ALPHA", owner_hex);
+        ConnectorRecord alpha_v1 = makeConnectorRecord("ALPHA", author_hex);
         addDimension(alpha_v1, "TIME");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0xB2), std::move(alpha_v1))));
     }
     {
-        ConnectorRecord beta = makeConnectorRecord("BETA", owner_hex);
+        ConnectorRecord beta = makeConnectorRecord("BETA", author_hex);
         addDimension(beta, "TIME");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0xB3), std::move(beta))));
     }
@@ -348,10 +348,10 @@ TEST_F(UnitTest, API_Account_Get_NameCursorPaginationIsStableAcrossInsert)
     {
         http::Request request;
         request.setMethod(http::Method::GET)
-            .setPath(http::URL("/account/" + owner_hex + "?limit=1"))
+            .setPath(http::URL("/account/" + author_hex + "?limit=1"))
             .setVersion("HTTP/1.1");
 
-        std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+        std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
         server::QueryArgsList query_args;
         query_args.emplace("limit", makeUintRouteArg(1));
 
@@ -360,16 +360,16 @@ TEST_F(UnitTest, API_Account_Get_NameCursorPaginationIsStableAcrossInsert)
         ASSERT_EQ(response.getCode(), http::Code::OK);
 
         const auto body = nlohmann::json::parse(response.getBody());
-        ASSERT_TRUE(body["owned_connectors"].is_array());
-        ASSERT_EQ(body["owned_connectors"].size(), 1);
-        EXPECT_EQ(body["owned_connectors"][0], "ALPHA");
+        ASSERT_TRUE(body["authored_connectors"].is_array());
+        ASSERT_EQ(body["authored_connectors"].size(), 1);
+        EXPECT_EQ(body["authored_connectors"][0], "ALPHA");
         ASSERT_TRUE(body["cursor_connectors"].is_object());
         EXPECT_EQ(body["cursor_connectors"]["has_more"], true);
         EXPECT_EQ(body["cursor_connectors"]["next_after"], "ALPHA");
     }
 
     {
-        ConnectorRecord inserted_before_cursor = makeConnectorRecord("AARDVARK", owner_hex);
+        ConnectorRecord inserted_before_cursor = makeConnectorRecord("AARDVARK", author_hex);
         addDimension(inserted_before_cursor, "TIME");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0xB4), std::move(inserted_before_cursor))));
     }
@@ -377,10 +377,10 @@ TEST_F(UnitTest, API_Account_Get_NameCursorPaginationIsStableAcrossInsert)
     {
         http::Request request;
         request.setMethod(http::Method::GET)
-            .setPath(http::URL("/account/" + owner_hex + "?limit=1&after_connectors=ALPHA"))
+            .setPath(http::URL("/account/" + author_hex + "?limit=1&after_connectors=ALPHA"))
             .setVersion("HTTP/1.1");
 
-        std::vector<server::RouteArg> args{makeStringRouteArg(owner_hex)};
+        std::vector<server::RouteArg> args{makeStringRouteArg(author_hex)};
         server::QueryArgsList query_args;
         query_args.emplace("limit", makeUintRouteArg(1));
         query_args.emplace("after_connectors", makeStringRouteArg("ALPHA"));
@@ -390,9 +390,9 @@ TEST_F(UnitTest, API_Account_Get_NameCursorPaginationIsStableAcrossInsert)
         ASSERT_EQ(response.getCode(), http::Code::OK);
 
         const auto body = nlohmann::json::parse(response.getBody());
-        ASSERT_TRUE(body["owned_connectors"].is_array());
-        ASSERT_EQ(body["owned_connectors"].size(), 1);
-        EXPECT_EQ(body["owned_connectors"][0], "BETA");
+        ASSERT_TRUE(body["authored_connectors"].is_array());
+        ASSERT_EQ(body["authored_connectors"].size(), 1);
+        EXPECT_EQ(body["authored_connectors"][0], "BETA");
         ASSERT_TRUE(body["cursor_connectors"].is_object());
         EXPECT_EQ(body["cursor_connectors"]["has_more"], false);
         EXPECT_EQ(body["cursor_connectors"]["next_after"], nullptr);

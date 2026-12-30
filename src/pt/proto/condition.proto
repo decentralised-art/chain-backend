@@ -16,5 +16,5 @@ message Condition {
 message ConditionRecord 
 {
     Condition condition = 1;
-    string owner = 2;
+    string author = 2;
 }

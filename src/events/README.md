@@ -1,7 +1,7 @@
 # Events Pipeline
 
 The events module is the ingestion and projection layer for PT registry activity.
-It turns PT registry logs (entity additions, removals and ownership changes) into
+It turns PT registry logs (entity publications, which are never changed or removed) into
 durable hot-store rows, then projectors materialize those rows into the feed and
 registry databases.
 
@@ -36,9 +36,9 @@ flowchart TD
 `main.cpp` wires projectors before `EventRuntime::start()`. `FeedProjector` runs
 first in each projector loop, then `RegistryProjector`. POST handlers deploy to
 the EVM and return `201 Created` immediately: the chain-derivable response fields
-come straight from the deploy — the connector `format_hash` is read back from the
-emitted `ConnectorAdded` log, and `args_count` from the transformation/condition
-record — so the response neither waits for nor depends on the registry projector
+come straight from the deploy — the connector `format_hash` is computed from its
+definition (`Registry::computeConnectorFormatHash`), and `args_count` comes from the
+transformation/condition record — so the response neither waits for nor depends on the registry projector
 or ingestion being enabled. The projectors materialize the entity asynchronously,
 so the `GET` read endpoints only reflect it once the event finalizes (and, with
 ingestion disabled, never do). Each event source plugs in through
@@ -50,18 +50,14 @@ because the hot store keeps one cursor per source.
 
 | PT event | Internal type | Decoder | Registry materialization |
 | --- | --- | --- | --- |
-| `ConnectorAdded(address,address,string,address,uint32,uint32[],string[],uint32[],uint32[],string[],string,int32[],bytes32,uint32[],uint32[],uint32[],uint32[],string[],uint32[],int32[],bytes32,bytes32,bytes32)` | `connector_added` | `pt::decodeConnectorAddedEvent` | `Registry::addConnectorVersion` with chain-emitted `format_hash` |
-| `TransformationAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)` | `transformation_added` | `pt::decodeTransformationAddedEvent` | `Registry::addTransformationVersion` |
-| `ConditionAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)` | `condition_added` | `pt::decodeConditionAddedEvent` | `Registry::addConditionVersion` |
-| `{Connector,Transformation,Condition}Removed(address,address,string,address,bytes32,bytes32)` | `*_removed` | `PTEventDecoder` | `Registry::removeEntityVersion` |
-| `EntityOwnerChanged(uint8,string,address,address,address)` | `entity_owner_changed` | `PTEventDecoder` | `Registry::changeEntityOwner` |
+| `EntityPublished(address,uint8,string,address,bytes32)` | `{connector,transformation,condition}_added` by kind | `PTEventDecoder` | Hydrated from its artifact (`RegistryProjector::_materializeOne`), then `Registry::add{Connector,Transformation,Condition}Version` |
 
 Every entity name is checked with `pt::isValidEntityName` while decoding: a name
 this server cannot represent keeps its raw row but is never projected. Chain
 strings are serialized with invalid UTF-8 replaced, so one hostile log cannot
 stop ingestion.
 
-Decoded fields are normalized into `DecodedEvent`: `name`, `caller`, `owner`,
+Decoded fields are normalized into `DecodedEvent`: `name`, `author`,
 `entity_address`, optional `args_count`, optional `format_hash`, and
 `decoded_json`. The raw topics and data are kept because the registry projector
 re-decodes finalized rows from canonical chain payloads.
@@ -160,7 +156,7 @@ implementation slots, code hashes and upgrade owner. See
 | Table | Key | Purpose |
 | --- | --- | --- |
 | `raw_events_hot` | `(source_id, block_hash, log_index)` | Full raw log evidence: source, chain namespace, tx, block, topics, data, state, timestamps, and removal marker. |
-| `normalized_events_hot` | `(source_id, block_hash, log_index)` | Decoded event index used by projectors: type, name, owner, entity address, args, format hash, content/metadata/runtime-code hashes, entity kind, previous owner, state, `change_seq`, and the per-projector `dead_letter` bitmask (see Failure Handling). |
+| `normalized_events_hot` | `(source_id, block_hash, log_index)` | Decoded event index used by projectors: type, name, author, entity address, args, format hash, content hash, entity kind, state, `change_seq`, and the per-projector `dead_letter` bitmask (see Failure Handling). |
 | `decode_failures_hot` | `(source_id, block_hash, log_index)` | Tracks raw logs that could not decode; after repeated attempts rows become non-retryable/dead-lettered. |
 | `source_resume` | `source_id` | The source's cursor: `cursor_kind` is `next_block` or `local_sequence`, `next_cursor` is the position to resume from. |
 | `finality_state` | `source_id` | Current head, safe, and finalized heights for that source. |
@@ -268,9 +264,9 @@ flowchart LR
     AddConn["Registry::addConnectorVersion"]
     AddTf["Registry::addTransformationVersion"]
     AddCond["Registry::addConditionVersion"]
-    ConnTables[("connectors<br/>connector_* child tables<br/>format_members<br/>scalar_labels_by_format<br/>owned_connectors")]
-    TfTables[("transformations<br/>owned_transformations")]
-    CondTables[("conditions<br/>owned_conditions")]
+    ConnTables[("connectors<br/>connector_* child tables<br/>format_members<br/>scalar_labels_by_format")]
+    TfTables[("transformations")]
+    CondTables[("conditions")]
     Cursor[("materialization_cursor")]
 
     Change --> Decode
@@ -284,57 +280,74 @@ flowchart LR
 
 | Entity | Primary table | Secondary tables | Notes |
 | --- | --- | --- | --- |
-| Connector | `connectors(name, owner, format_hash, condition_name)` | `connector_dimensions`, `connector_dimension_bindings`, `connector_transformation_defs`, `connector_transformation_def_args`, `connector_condition_args`, `connector_static_ri`, `format_members`, `scalar_labels_by_format`, `owned_connectors` | Stores only chain-derivable registry state. The format hash comes from the PT event. |
-| Transformation | `transformations(name, owner, args_count)` | `owned_transformations` | Existing matching rows are idempotent; divergent rows are retried, then dead-lettered. |
-| Condition | `conditions(name, owner, args_count)` | `owned_conditions` | Existing matching rows are idempotent; divergent rows are retried, then dead-lettered. |
+| Connector | `connectors(name, author, format_hash, condition_name)` | `connector_dimensions`, `connector_dimension_bindings`, `connector_transformation_defs`, `connector_transformation_def_args`, `connector_condition_args`, `connector_static_ri`, `format_members`, `scalar_labels_by_format` | Stores only chain-derivable registry state. Chain format metadata follows the verified pinned graph. |
+| Transformation | `transformations(name, author, args_count)` | none | Existing matching rows are idempotent; divergent rows are retried, then dead-lettered. |
+| Condition | `conditions(name, author, args_count)` | none | Existing matching rows are idempotent; divergent rows are retried, then dead-lettered. |
 | Cursor | `materialization_cursor(singleton, last_change_seq)` | none | Last hot-store `change_seq` durably consumed by `RegistryProjector`. |
 
-A chain connector can use transformations and conditions registered before the
-ingested block range, so their events are never seen. With `--chain-rpc`, the
-projector reads each such dependency from the PT registry state at the
-connector's block (`getTransformation`/`getCondition`, `getEntityOwner`,
-`getEntityContentHash`, `getEntityMetadataHash`, the entity's `getArgsCount` and
-code) and stores it as a chain version before the connector. A dependency that
-cannot be read fails the row under the normal retry/dead-letter policy. Before
-the dependency is stored, its publication is located for its creation code: its
-code first appears in the block it was published in, which a binary search over
-historical `eth_getCode` finds, and that block's logs name the transaction. A
-transient RPC failure (transport, timeout, throttling, quota) or a failed write
-fails the row, so the retry recovers the code again. Any other answer is final:
-on a node without historical state the publication is not found, and the
-dependency is kept without creation code. Composite and binding connectors are
-not back-filled.
+With `--chain-rpc` and a compiler, an `EntityPublished` row is hydrated from its
+artifact and proven against the chain at the event's block before it is stored:
 
-With `--chain-rpc`, the projector also stores, before the entity itself:
+- the chain is the source of truth for authorship: the entity is stored with the
+  author the event names, the account that sent the publication. A publication
+  someone resent from another account than the author its artifact names is
+  projected with that account as author.
+- every entity is proven by its creation code: the code rebuilt from the artifact
+  counts only when the CREATE2 address it yields under the event's kind and name,
+  deployed by the event's registry, is the entity's address. That binds the code
+  byte for byte to the deployed one, and no transaction is read, so a publication
+  sent through any relay is covered.
+- a transformation's or condition's creation code is compiled from the artifact,
+  with the content hash as its constructor argument. It is stored in
+  `chain_creation_code` by source and entity address, and the runtime it deployed
+  (`eth_getCode`) in `runtime_code` by content hash, which `GET` serves.
+- the artifact commits to the compiled imported sources through `compiler.pt_revision`.
+- a connector's implementation and dependency addresses are read from its immutable
+  clone code. The implementation must run the ConnectorBase this server compiles; an
+  address proven once is archived in `chain_creation_code` and not read again. Its
+  `build`, with a zero registry, rebuilds the artifact's definition against those pins
+  at the event's block without consulting mutable registry names. Its output must
+  reproduce both the clone's code and its CREATE2 address. All of this is proven
+  before any dependency is looked at, from what the publication carries alone.
+- every proven entity is archived in `chain_creation_code` by source and address, with
+  its content hash and, for a connector, its resolved scalar entries. Each pin of a
+  connector must be an archived entity whose content hash is the one the artifact
+  records for it, and a connector's scalar metadata is resolved from its pinned
+  connectors' archived entries. Dependencies therefore cost no RPC call, and the
+  currently selected dependency versions play no part.
+- dependencies are published, and so projected, before their dependents. Ingestion
+  must therefore start at or before the registry deployment block: with a manifest a
+  later `--chain-start-block` is refused at startup; without one, a connector whose
+  dependency was never projected fails, naming the dependency. No archive node is
+  needed.
 
-- the runtime code of every chain transformation and condition (`eth_getCode`
-  at the event's block, in `runtime_code` by its hash), which `GET` serves;
-- the creation code every chain entity was deployed from (in
-  `chain_creation_code` by source and entity address). It is found in the
-  calldata of the event's transaction: the transaction's own publish call, or
-  the inner call a relay (a multisig, a smart account, a multicall) embeds
-  verbatim. A call counts only when the CREATE2 address its publication fields
-  and creation code yield, deployed by the event's registry, is the entity's
-  address; that binds the code byte for byte to the deployed one, so a decoy
-  call that never executed cannot supply it. A relay that builds the call on
-  chain leaves none to find.
+A projection whose artifact or chain reads cannot be completed fails the row,
+which is re-checked through the retry, dead-letter and dead-letter sweep policy.
+Until the startup JSON storage import ends, a failing row is retried without using
+up its attempts: on empty databases the import supplies the artifacts chain rows
+wait for.
 
-The code a batch needs is read up front, at most 8 transactions at a time, so a
-batch costs a few round trips rather than one per entity. Each transaction is
-read and searched once for every entity it published. Rows still materialize
-one by one in event order. The first read that fails stops the up-front reads,
-since rows stop at the first that fails; rows the up-front reads did not reach
-read their own code when they come up. A projection whose code or transaction
-cannot be read is incomplete: the row fails and is re-checked through the
-retry, dead-letter and dead-letter sweep policy.
+A local version of a name is stored beside any chain version of it, whichever was
+projected first. It conflicts only with an earlier local version of the name.
+The sweep retries dead letters in `change_seq` order, so a dependency resolves
+before its dependents.
+
+At startup the registry's `connectorImplementation()` must run the ConnectorBase this
+server compiled, and the local PT registry and runner must declare the protocol
+version the server implements; otherwise the server refuses to start rather than
+fail every connector projection. A deployment is therefore tied to the solc version
+and PT sources it was compiled with, and ConnectorBase's source cannot change within
+a protocol version: every published clone keeps delegating to the implementation it
+was built with.
 
 `POST /simulate` runs any registered connector: one that exists only on chain is
-first deployed into the local EVM with its dependencies, each replayed from its
-stored creation code, without contacting the chain and without a compiler. The
-constructor runs as it did on chain, so state it initializes is the chain's; a
-connector's registry constructor argument is pointed at the local registry. A
-chain entity without creation code answers 503, naming the entity. State an
-entity changes after deployment is not reproduced.
+first deployed into the local EVM with its dependencies, without contacting the
+chain and without a compiler. A transformation or condition is replayed from its
+stored creation code, so its constructor runs as it did on chain; one without
+creation code answers 503, naming the entity. A connector's archived clone code is
+replayed with its pins mapped to local replicas. The local registry preserves any
+local registration while a chain replica is selected, and restores it when the
+local version is selected again. State an entity changes after deployment is not reproduced.
 
 ## Failure Handling
 

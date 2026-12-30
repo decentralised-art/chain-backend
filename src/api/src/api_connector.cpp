@@ -132,7 +132,7 @@ namespace dcn
             co_return response;
         }
 
-        (*json_res)["owner"] = (*connector_record_res)->owner();
+        (*json_res)["author"] = (*connector_record_res)->author();
         const auto location = co_await registry.getEntityLocation(
             registry::EntityKind::CONNECTOR, connector_name_result.value());
         // A local simulation entity has no chain address; the response keeps the 0x0 sentinel.
@@ -156,6 +156,18 @@ namespace dcn
                 .setHeader(http::Header::AccessControlAllowOrigin, "*")
                 .setHeader(http::Header::ContentType, "application/json")
                 .setHeader(http::Header::Connection, "close");
+
+        // A created entity reaches the registry only through the in-process EVM's event source,
+        // so without it the entity would never become readable.
+        if(!config.chain_ingestion.use_local_evm_source)
+        {
+            response.setCode(http::Code::Forbidden)
+                .setBodyWithContentLength(json {
+                    {"message", "Entity creation is disabled on this server"}
+                }.dump());
+
+            co_return response;
+        }
 
         if(!args.empty())
         {
@@ -203,17 +215,14 @@ namespace dcn
         }
 
         ConnectorRecord connector_record;
-        connector_record.set_owner(chain::addressToHex(address));
+        connector_record.set_author(chain::addressToHex(address));
         *connector_record.mutable_connector() = std::move(connector);
 
-        const auto deploy_res = co_await loader::deployConnector(evm, registry, connector_record, config.storage_path);
+        const auto deploy_res = co_await loader::deployConnector(
+            evm, registry, connector_record, config.storage_path, request.getClient());
         if(!deploy_res)
         {
-            response.setCode(http::Code::BadRequest)
-                .setBodyWithContentLength(json {
-                    {"message", std::format("Failed to deploy connector. Error: {}", deploy_res.error().kind)}
-                }.dump());
-
+            setDeployFailure(response, "connector", deploy_res.error());
             co_return response;
         }
 
@@ -233,7 +242,7 @@ namespace dcn
 
         json json_output;
         json_output["name"] = connector_record.connector().name();
-        json_output["owner"] = connector_record.owner();
+        json_output["author"] = connector_record.author();
         json_output["address"] = "0x0";
         json_output["format_hash"] = evmc::hex(*format_hash_opt);
 

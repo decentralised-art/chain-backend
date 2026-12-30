@@ -33,18 +33,18 @@ namespace
             std::to_string(value));
     }
 
-    TransformationRecord makeTransformationRecord(const std::string & name, const std::string & owner_hex)
+    TransformationRecord makeTransformationRecord(const std::string & name, const std::string & author_hex)
     {
         TransformationRecord record;
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         record.mutable_transformation()->set_name(name);
         return record;
     }
 
-    ConditionRecord makeConditionRecord(const std::string & name, const std::string & owner_hex)
+    ConditionRecord makeConditionRecord(const std::string & name, const std::string & author_hex)
     {
         ConditionRecord record;
-        record.set_owner(owner_hex);
+        record.set_author(author_hex);
         record.mutable_condition()->set_name(name);
         return record;
     }
@@ -63,36 +63,36 @@ namespace
     }
 }
 
-TEST_F(UnitTest, API_Accounts_Get_ReturnsDistinctOwnersWithCursorPagination)
+TEST_F(UnitTest, API_Accounts_Get_ReturnsDistinctAuthorsWithCursorPagination)
 {
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const chain::Address owner_a = makeAddressFromByte(0xA1);
-    const chain::Address owner_b = makeAddressFromByte(0xB1);
-    const chain::Address owner_c = makeAddressFromByte(0xC1);
-    const std::string owner_a_hex = evmc::hex(owner_a);
-    const std::string owner_b_hex = evmc::hex(owner_b);
-    const std::string owner_c_hex = evmc::hex(owner_c);
+    const chain::Address author_a = makeAddressFromByte(0xA1);
+    const chain::Address author_b = makeAddressFromByte(0xB1);
+    const chain::Address author_c = makeAddressFromByte(0xC1);
+    const std::string author_a_hex = evmc::hex(author_a);
+    const std::string author_b_hex = evmc::hex(author_b);
+    const std::string author_c_hex = evmc::hex(author_c);
 
-    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", owner_a_hex, 0x11));
+    ASSERT_TRUE(addScalarConnector(io_context, registry, "TIME", author_a_hex, 0x11));
 
     {
-        ConnectorRecord connector = makeConnectorRecord("ACCT_CONN", owner_a_hex);
+        ConnectorRecord connector = makeConnectorRecord("ACCT_CONN", author_a_hex);
         addDimension(connector, "TIME");
         ASSERT_TRUE(runAwaitable(io_context, registry.addConnector(makeAddressFromByte(0x21), std::move(connector))));
     }
     ASSERT_TRUE(runAwaitable(
         io_context,
-        registry.addTransformation(makeAddressFromByte(0x22), makeTransformationRecord("ACCT_TX_A", owner_a_hex))));
+        registry.addTransformation(makeAddressFromByte(0x22), makeTransformationRecord("ACCT_TX_A", author_a_hex))));
     ASSERT_TRUE(runAwaitable(
         io_context,
-        registry.addTransformation(makeAddressFromByte(0x23), makeTransformationRecord("ACCT_TX_B", owner_b_hex))));
+        registry.addTransformation(makeAddressFromByte(0x23), makeTransformationRecord("ACCT_TX_B", author_b_hex))));
     ASSERT_TRUE(runAwaitable(
         io_context,
-        registry.addCondition(makeAddressFromByte(0x24), makeConditionRecord("ACCT_COND_C", owner_c_hex))));
+        registry.addCondition(makeAddressFromByte(0x24), makeConditionRecord("ACCT_COND_C", author_c_hex))));
 
-    std::vector<std::string> expected_accounts{owner_a_hex, owner_b_hex, owner_c_hex};
+    std::vector<std::string> expected_accounts{author_a_hex, author_b_hex, author_c_hex};
     std::sort(expected_accounts.begin(), expected_accounts.end());
 
     {
@@ -150,19 +150,19 @@ TEST_F(UnitTest, API_Accounts_Get_AfterCursorAcceptsTrimmedPrefixedUppercaseHex)
     asio::io_context io_context;
     registry::Registry registry(io_context);
 
-    const chain::Address owner_a = makeAddressFromByte(0xD1);
-    const chain::Address owner_b = makeAddressFromByte(0xE1);
-    const std::string owner_a_hex = evmc::hex(owner_a);
-    const std::string owner_b_hex = evmc::hex(owner_b);
+    const chain::Address author_a = makeAddressFromByte(0xD1);
+    const chain::Address author_b = makeAddressFromByte(0xE1);
+    const std::string author_a_hex = evmc::hex(author_a);
+    const std::string author_b_hex = evmc::hex(author_b);
 
     ASSERT_TRUE(runAwaitable(
         io_context,
-        registry.addTransformation(makeAddressFromByte(0x31), makeTransformationRecord("ACCT_TX_A", owner_a_hex))));
+        registry.addTransformation(makeAddressFromByte(0x31), makeTransformationRecord("ACCT_TX_A", author_a_hex))));
     ASSERT_TRUE(runAwaitable(
         io_context,
-        registry.addCondition(makeAddressFromByte(0x32), makeConditionRecord("ACCT_COND_B", owner_b_hex))));
+        registry.addCondition(makeAddressFromByte(0x32), makeConditionRecord("ACCT_COND_B", author_b_hex))));
 
-    std::vector<std::string> expected_accounts{owner_a_hex, owner_b_hex};
+    std::vector<std::string> expected_accounts{author_a_hex, author_b_hex};
     std::sort(expected_accounts.begin(), expected_accounts.end());
 
     const std::string after_token = " 0X" + toUpper(expected_accounts[0]) + " ";

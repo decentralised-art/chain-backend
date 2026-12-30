@@ -6,7 +6,7 @@
 #include <optional>
 #include <filesystem>
 
-#include <absl/container/flat_hash_map.h>
+#include "absl_containers.hpp"
 #include <spdlog/spdlog.h>
 
 namespace dcn::cmd

@@ -54,7 +54,7 @@ namespace dcn::events
             virtual std::optional<DecodedEvent> decode(const RawChainLog & log) const = 0;
     };
 
-    // Decodes the registry events of submodule/pt. Rejects any event naming an entity
+    // Decodes the EntityPublished events of submodule/pt. Rejects any event naming an entity
     // this server cannot represent (pt::isValidEntityName), so such an entity is kept
     // as raw evidence but never projected.
     class PTEventDecoder final : public IEventDecoder
@@ -65,12 +65,6 @@ namespace dcn::events
             std::optional<DecodedEvent> decode(const RawChainLog & log) const override;
 
         private:
-            std::string _connector_topic;
-            std::string _transformation_topic;
-            std::string _condition_topic;
-            std::string _connector_removed_topic;
-            std::string _transformation_removed_topic;
-            std::string _condition_removed_topic;
-            std::string _owner_changed_topic;
+            std::string _published_topic;
     };
 }

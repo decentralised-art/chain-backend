@@ -155,12 +155,6 @@ export async function sendPublication() {
     if (busy || prepared?.status !== 'prepared' || byId('publishTxHash').value.trim()) {
         return;
     }
-    if (prepared.deadline * 1000 <= Date.now()) {
-        prepared.status = 'expired';
-        updatePublishActionAvailability();
-        setStatus('The prepared transaction has expired. Prepare again before sending.', { isError: true });
-        return;
-    }
     if (typeof window.ethereum === 'undefined') {
         setStatus('A browser wallet such as MetaMask is needed to send the transaction.', { isError: true });
         return;
@@ -171,10 +165,10 @@ export async function sendPublication() {
     setBusy(true);
     setStatus('Complete the request in your wallet.');
     try {
-        // The registry accepts the publication only from its owner, who also pays for it.
+        // The registry accepts the publication only from its author, who also pays for it.
         const [account] = await window.ethereum.request({ method: 'eth_requestAccounts' });
         if (!account || account.toLowerCase() !== transaction.from.toLowerCase()) {
-            setStatus(`Switch the wallet to ${transaction.from}, the owner of this entity.`, { isError: true });
+            setStatus(`Switch the wallet to ${transaction.from}, the author of this entity.`, { isError: true });
             return;
         }
 

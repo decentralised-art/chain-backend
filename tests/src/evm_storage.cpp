@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -95,6 +96,92 @@ namespace
             std::copy_n(result.output_data + 12, 20, address.bytes);
         }
         return address;
+    }
+}
+
+TEST_F(UnitTest, EVM_Storage_MissingAndEmptyAccountsHaveNoCode)
+{
+    evmc::VM vm{evmc_create_evmone()};
+    evm::EVMStorage storage(vm, EVMC_SHANGHAI);
+    const evmc::address address = sender();
+    std::array<std::uint8_t, 4> buffer{0xaa, 0xbb, 0xcc, 0xdd};
+    const auto original = buffer;
+
+    EXPECT_EQ(storage.get_code_size(address), 0u);
+    EXPECT_EQ(storage.copy_code(address, 0, buffer.data(), buffer.size()), 0u);
+    EXPECT_EQ(buffer, original);
+    EXPECT_EQ(storage.get_storage(address, evmc::bytes32{1}), evmc::bytes32{});
+    EXPECT_EQ(storage.get_balance(address), evmc::uint256be{});
+    EXPECT_EQ(storage.get_code_hash(address), evmc::bytes32{});
+    EXPECT_FALSE(storage.account_exists(address));
+
+    ASSERT_TRUE(storage.add_account(address));
+    EXPECT_EQ(storage.get_code_size(address), 0u);
+    EXPECT_EQ(storage.copy_code(address, 0, buffer.data(), buffer.size()), 0u);
+    EXPECT_EQ(buffer, original);
+}
+
+TEST_F(UnitTest, EVM_Storage_CodeCopyRespectsCodeAndBufferBounds)
+{
+    evmc::VM vm{evmc_create_evmone()};
+    evm::EVMStorage storage(vm, EVMC_SHANGHAI);
+    const evmc::Result created = create(storage, creationCode(SLOT_INIT, SLOT_RUNTIME));
+    ASSERT_EQ(created.status_code, EVMC_SUCCESS);
+    const evmc::address contract = created.create_address;
+    EXPECT_EQ(storage.get_code_size(contract), SLOT_RUNTIME.size());
+
+    std::array<std::uint8_t, 4> buffer{0xaa, 0xbb, 0xcc, 0xdd};
+    EXPECT_EQ(storage.copy_code(contract, 0, buffer.data(), buffer.size()), buffer.size());
+    EXPECT_TRUE(std::equal(buffer.begin(), buffer.end(), SLOT_RUNTIME.begin()));
+
+    buffer.fill(0xff);
+    EXPECT_EQ(storage.copy_code(contract, SLOT_RUNTIME.size() - 2, buffer.data(), buffer.size()), 2u);
+    EXPECT_EQ(buffer[0], SLOT_RUNTIME[SLOT_RUNTIME.size() - 2]);
+    EXPECT_EQ(buffer[1], SLOT_RUNTIME.back());
+    EXPECT_EQ(buffer[2], 0xff);
+    EXPECT_EQ(buffer[3], 0xff);
+
+    const auto original = buffer;
+    EXPECT_EQ(storage.copy_code(contract, SLOT_RUNTIME.size(), buffer.data(), buffer.size()), 0u);
+    EXPECT_EQ(storage.copy_code(contract, std::numeric_limits<std::size_t>::max(), buffer.data(), buffer.size()), 0u);
+    EXPECT_EQ(storage.copy_code(contract, 0, nullptr, 0), 0u);
+    EXPECT_EQ(buffer, original);
+}
+
+TEST_F(UnitTest, EVM_Storage_MissingAccountCodeOpcodesReturnZero)
+{
+    evmc::VM vm{evmc_create_evmone()};
+    evm::EVMStorage storage(vm, EVMC_SHANGHAI);
+    ASSERT_TRUE(storage.add_account(sender()));
+    evmc::address missing{};
+    missing.bytes[19] = 0xfe;
+    ASSERT_FALSE(storage.account_exists(missing));
+
+    evmc_message message{};
+    message.kind = EVMC_CALL;
+    message.sender = sender();
+    message.recipient = sender();
+    message.gas = 100'000;
+
+    for(const auto & code : {
+        // Return EXTCODESIZE(0xfe) as a 32-byte word.
+        std::vector<std::uint8_t>{
+            0x60, 0xfe, 0x3b,
+            0x60, 0x00, 0x52,
+            0x60, 0x20, 0x60, 0x00, 0xf3},
+        // EXTCODECOPY from 0xfe must zero-fill the destination, including its nonzero byte.
+        std::vector<std::uint8_t>{
+            0x60, 0xff, 0x60, 0x00, 0x52,
+            0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0xfe, 0x3c,
+            0x60, 0x20, 0x60, 0x00, 0xf3}})
+    {
+        const auto result = vm.execute(storage, EVMC_SHANGHAI, message, code.data(), code.size());
+        ASSERT_EQ(result.status_code, EVMC_SUCCESS);
+        ASSERT_EQ(result.output_size, 32u);
+        ASSERT_NE(result.output_data, nullptr);
+        EXPECT_TRUE(std::all_of(result.output_data, result.output_data + result.output_size,
+            [](const std::uint8_t byte) { return byte == 0; }));
+        EXPECT_FALSE(storage.account_exists(missing));
     }
 }
 

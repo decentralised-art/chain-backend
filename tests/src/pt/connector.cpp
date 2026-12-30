@@ -40,7 +40,7 @@ namespace
     {
         ConnectorRecord record;
         *record.mutable_connector() = makeConnectorSample();
-        record.set_owner("0xabc123");
+        record.set_author("0xabc123");
         return record;
     }
 
@@ -91,7 +91,7 @@ namespace
     void expectEqual(const ConnectorRecord & lhs, const ConnectorRecord & rhs)
     {
         expectEqual(lhs.connector(), rhs.connector());
-        EXPECT_EQ(lhs.owner(), rhs.owner());
+        EXPECT_EQ(lhs.author(), rhs.author());
     }
 }
 
@@ -460,7 +460,7 @@ TEST_F(UnitTest, ConnectorRecord_ParseFromJson_JsonAndProtobufMatch)
     };
     json json_input = {
         {"connector", json_connector},
-        {"owner", "0xabc123"}
+        {"author", "0xabc123"}
     };
 
     auto json_record = parseFromJson<ConnectorRecord>(json_input, use_json);
@@ -490,410 +490,238 @@ TEST_F(UnitTest, ConnectorRecord_ParseToJson_RoundTripAcrossParsers)
     expectEqual(record, *from_protobuf_via_json);
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_UsesConstructorPattern)
+namespace
 {
-    Connector connector = makeConnectorSample();
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    ASSERT_TRUE(solidity_result.has_value());
-    const std::string & solidity = *solidity_result;
+    // makeConnectorSample with a negative condition argument and two static running instances
+    // whose fields need two, three and one bytes.
+    Connector makeEncodingSample()
+    {
+        Connector connector = makeConnectorSample();
+        connector.set_condition_args(1, -2);
+        (*connector.mutable_static_ri())[0].set_start_point(5);
+        (*connector.mutable_static_ri())[300].set_start_point(70000);
+        (*connector.mutable_static_ri())[300].set_transformation_shift(2);
+        return connector;
+    }
 
-    EXPECT_NE(solidity.find("constructor(address registryAddr, bytes32 contentHash_, bytes32 metadataHash_) "), std::string::npos);
-    EXPECT_NE(solidity.find("__ConnectorBase_finalizeInit"), std::string::npos);
-    EXPECT_NE(solidity.find("function _compositeDimIds()"), std::string::npos);
-    EXPECT_NE(solidity.find("function _compositeNames()"), std::string::npos);
-    EXPECT_NE(solidity.find("function _bindingDimIds()"), std::string::npos);
-    EXPECT_NE(solidity.find("function _bindingSlotIds()"), std::string::npos);
-    EXPECT_NE(solidity.find("function _bindingNames()"), std::string::npos);
-    EXPECT_EQ(solidity.find("function initialize(address registryAddr) external initializer"), std::string::npos);
+    // Dependency i of the sample, in definition order, at the address whose bytes are all i + 1.
+    pt::DependencyAddresses sampleAddresses(const Connector & connector)
+    {
+        pt::DependencyAddresses addresses;
+        std::uint8_t next = 1;
+        for(const auto & key : connectorDependencies(connector))
+        {
+            chain::Address address{};
+            std::fill_n(address.bytes, 20, next++);
+            addresses.emplace(key, address);
+        }
+        return addresses;
+    }
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsNonNumericBindingSlots)
+TEST_F(UnitTest, Connector_Validate_AcceptsAWellFormedConnector)
+{
+    EXPECT_TRUE(validateConnector(makeConnectorSample()));
+    EXPECT_TRUE(validateConnector(makeEncodingSample()));
+}
+
+// The bytes RegistryBase.publishConnector takes, as ConnectorBase lays them out; the expected
+// value comes from the reference encoder that predicted every connector address of the gas
+// benchmark (.agent/bin/bench_v4_plan.py).
+TEST_F(UnitTest, Connector_DefinitionEncoding_FollowsTheProtocolLayout)
+{
+    const Connector connector = makeEncodingSample();
+    const auto encoded = encodeConnectorDefinition(connector, sampleAddresses(connector));
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_EQ(chain::bytesToHex(encoded->bytes),
+        "0x07000101010101010101010101010101010101010101000202020202020202020202020202020202020202000303030303030303030303030303"
+        "030303030303000404040404040404040404040404040404040404010505050505050505050505050505050505050505010606060606060606060606"
+        "060606060606060606020707070707070707070707070707070707070707060200000001fffffffe0200010401000000010100000201010502000000"
+        "020000000301000103000209000000000500012c01117002");
+    EXPECT_EQ(encoded->dependency_names, (std::vector<std::string>{
+        "comp_a", "comp_b", "comp_slot_a", "comp_slot_b", "transform_a", "transform_b", "condition_check"}));
+}
+
+TEST_F(UnitTest, Connector_DefinitionEncoding_BindsEveryExecutionInput)
+{
+    const Connector connector = makeEncodingSample();
+    const pt::DependencyAddresses addresses = sampleAddresses(connector);
+    const auto encoded = encodeConnectorDefinition(connector, addresses);
+    ASSERT_TRUE(encoded);
+
+    const auto differs = [&](const Connector & changed)
+    {
+        const auto other = encodeConnectorDefinition(changed, addresses);
+        ASSERT_TRUE(other);
+        EXPECT_NE(encoded->bytes, other->bytes);
+    };
+    auto changed = connector;
+    changed.set_condition_args(0, -1);
+    differs(changed);
+    changed = connector;
+    changed.mutable_dimensions(0)->mutable_transformations(0)->set_args(0, 2);
+    differs(changed);
+    changed = connector;
+    (*changed.mutable_static_ri())[1].set_start_point(3);
+    differs(changed);
+    changed = connector;
+    (*changed.mutable_dimensions(0)->mutable_bindings())["0"] = "comp_slot_b";
+    changed.mutable_dimensions(1)->mutable_bindings()->clear();
+    (*changed.mutable_dimensions(1)->mutable_bindings())["1"] = "comp_slot_a";
+    differs(changed);
+
+    auto moved = addresses;
+    moved.begin()->second.bytes[0] ^= 0xFF;
+    const auto relocated = encodeConnectorDefinition(connector, moved);
+    ASSERT_TRUE(relocated);
+    EXPECT_NE(encoded->bytes, relocated->bytes);
+
+    auto missing = addresses;
+    missing.erase(missing.begin());
+    EXPECT_FALSE(encodeConnectorDefinition(connector, missing));
+    changed = connector;
+    changed.mutable_dimensions(0)->mutable_transformations(0)->set_args(0, -1);
+    EXPECT_FALSE(validateConnector(changed));
+}
+
+// A definition whose clone args cannot fit EIP-170's code size limit is refused before it is sent,
+// as ConnectorBase.build would refuse it.
+TEST_F(UnitTest, Connector_DefinitionEncoding_RefusesACloneLargerThanTheCodeSizeLimit)
+{
+    Connector connector = makeEncodingSample();
+    const pt::DependencyAddresses addresses = sampleAddresses(connector);
+    const std::string transformation = connector.dimensions(0).transformations(0).name();
+    // Each operation takes 2 + 4 * 255 bytes: 24 of them exceed MAX_CLONE_ARGS on their own.
+    for(int i = 0; i < 24; ++i)
+    {
+        auto * operation = connector.mutable_dimensions(0)->add_transformations();
+        operation->set_name(transformation);
+        for(int arg = 0; arg < 255; ++arg) operation->add_args(arg);
+    }
+    ASSERT_TRUE(validateConnector(connector));
+    const auto encoded = encodeConnectorDefinition(connector, addresses);
+    ASSERT_FALSE(encoded);
+    EXPECT_EQ(encoded.error().kind, ParseError::Kind::INVALID_VALUE);
+    EXPECT_NE(encoded.error().message.find("too large"), std::string::npos) << encoded.error().message;
+}
+
+TEST_F(UnitTest, Connector_Validate_EnforcesTheDefinitionLimits)
+{
+    const auto refused = [](const Connector & connector) { EXPECT_FALSE(validateConnector(connector)); };
+
+    Connector connector;
+    connector.set_name("limits");
+    for(int i = 0; i < 255; ++i) connector.add_dimensions();
+    EXPECT_TRUE(validateConnector(connector));
+    connector.add_dimensions();
+    refused(connector);
+
+    connector = makeConnectorSample();
+    for(int i = 0; i < 255; ++i) connector.mutable_dimensions(0)->add_transformations()->set_name("transform_a");
+    refused(connector);
+
+    connector = makeConnectorSample();
+    for(int i = 0; i < 255; ++i) connector.mutable_dimensions(0)->mutable_transformations(0)->add_args(0);
+    refused(connector);
+
+    connector = makeConnectorSample();
+    (*connector.mutable_dimensions(0)->mutable_bindings())["65536"] = "comp_slot_a";
+    refused(connector);
+
+    connector = makeConnectorSample();
+    for(int i = 0; i < 254; ++i) connector.add_condition_args(0);
+    refused(connector);
+}
+
+TEST_F(UnitTest, Connector_Validate_RejectsNonNumericBindingSlots)
 {
     Connector connector = makeConnectorSample();
     connector.mutable_dimensions(0)->clear_bindings();
     (*connector.mutable_dimensions(0)->mutable_bindings())["dim:0"] = "comp_slot_a";
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    EXPECT_FALSE(solidity_result.has_value());
+    auto validated = validateConnector(connector);
+    EXPECT_FALSE(validated.has_value());
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsConnectorWithoutDimensions)
+TEST_F(UnitTest, Connector_Validate_RejectsConnectorWithoutDimensions)
 {
     Connector connector;
     connector.set_name("connector_without_dimensions");
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
+    auto validated = validateConnector(connector);
+    ASSERT_FALSE(validated.has_value());
+    EXPECT_EQ(validated.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsInvalidContractIdentifier)
+TEST_F(UnitTest, Connector_Validate_RejectsInvalidContractIdentifier)
 {
     Connector connector = makeConnectorSample();
     connector.set_name("bad.connector");
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
+    auto validated = validateConnector(connector);
+    ASSERT_FALSE(validated.has_value());
+    EXPECT_EQ(validated.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsReservedKeywordContractIdentifier)
+TEST_F(UnitTest, Connector_Validate_RejectsReservedKeywordContractIdentifier)
 {
     Connector connector = makeConnectorSample();
     connector.set_name("mapping");
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
+    auto validated = validateConnector(connector);
+    ASSERT_FALSE(validated.has_value());
+    EXPECT_EQ(validated.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsTransformationWithEmptyName)
+TEST_F(UnitTest, Connector_Validate_RejectsTransformationWithEmptyName)
 {
     Connector connector = makeConnectorSample();
     connector.mutable_dimensions(0)->mutable_transformations(0)->set_name("");
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
+    auto validated = validateConnector(connector);
+    ASSERT_FALSE(validated.has_value());
+    EXPECT_EQ(validated.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsCanonicalDuplicateBindingSlots)
+TEST_F(UnitTest, Connector_Validate_RejectsCanonicalDuplicateBindingSlots)
 {
     Connector connector = makeConnectorSample();
     connector.mutable_dimensions(0)->clear_bindings();
     (*connector.mutable_dimensions(0)->mutable_bindings())["1"] = "comp_slot_a";
     (*connector.mutable_dimensions(0)->mutable_bindings())["01"] = "comp_slot_b";
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    EXPECT_FALSE(solidity_result.has_value());
+    auto validated = validateConnector(connector);
+    EXPECT_FALSE(validated.has_value());
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsInvalidCompositeConnectorIdentifier)
+TEST_F(UnitTest, Connector_Validate_RejectsInvalidCompositeConnectorIdentifier)
 {
     Connector connector = makeConnectorSample();
     connector.mutable_dimensions(0)->set_composite("bad-composite");
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
+    auto validated = validateConnector(connector);
+    ASSERT_FALSE(validated.has_value());
+    EXPECT_EQ(validated.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsInvalidBindingTargetIdentifier)
+TEST_F(UnitTest, Connector_Validate_RejectsInvalidBindingTargetIdentifier)
 {
     Connector connector = makeConnectorSample();
     connector.mutable_dimensions(0)->clear_bindings();
     (*connector.mutable_dimensions(0)->mutable_bindings())["0"] = "bad\"target\\name\nline";
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
+    auto validated = validateConnector(connector);
+    ASSERT_FALSE(validated.has_value());
+    EXPECT_EQ(validated.error().kind, ParseError::Kind::INVALID_VALUE);
 }
 
-TEST_F(UnitTest, Connector_ConstructSolidityCode_RejectsReservedKeywordBindingTargetIdentifier)
+TEST_F(UnitTest, Connector_Validate_RejectsReservedKeywordBindingTargetIdentifier)
 {
     Connector connector = makeConnectorSample();
     connector.mutable_dimensions(0)->clear_bindings();
     (*connector.mutable_dimensions(0)->mutable_bindings())["0"] = "mapping";
 
-    auto solidity_result = constructConnectorSolidityCode(connector);
-    ASSERT_FALSE(solidity_result.has_value());
-    EXPECT_EQ(solidity_result.error().kind, ParseError::Kind::INVALID_VALUE);
-}
-
-namespace
-{
-    // ABI-encoding helpers for the ConnectorAdded event used to exercise
-    // decodeConnectorAddedEvent / buildConnectorRecordFromEvent without an EVM deploy.
-    // Layout MUST match the Solidity emit order and dcn::chain::decodeAbi* readers.
-    void appendUintWord(std::vector<std::uint8_t> & out, std::uint64_t value)
-    {
-        std::array<std::uint8_t, 32> word{};
-        for(std::size_t i = 0; i < sizeof(std::uint64_t); ++i)
-        {
-            word[31 - i] = static_cast<std::uint8_t>((value >> (i * 8)) & 0xFFu);
-        }
-        out.insert(out.end(), word.begin(), word.end());
-    }
-
-    void appendUint32Word(std::vector<std::uint8_t> & out, std::uint32_t value)
-    {
-        appendUintWord(out, static_cast<std::uint64_t>(value));
-    }
-
-    void appendInt32Word(std::vector<std::uint8_t> & out, std::int32_t value)
-    {
-        const std::uint32_t bits = static_cast<std::uint32_t>(value);
-        const std::uint8_t fill = (value < 0) ? 0xFFu : 0x00u;
-        std::array<std::uint8_t, 32> word{};
-        word.fill(fill);
-        word[28] = static_cast<std::uint8_t>((bits >> 24) & 0xFFu);
-        word[29] = static_cast<std::uint8_t>((bits >> 16) & 0xFFu);
-        word[30] = static_cast<std::uint8_t>((bits >> 8) & 0xFFu);
-        word[31] = static_cast<std::uint8_t>(bits & 0xFFu);
-        out.insert(out.end(), word.begin(), word.end());
-    }
-
-    void appendBytes32Word(std::vector<std::uint8_t> & out, const evmc::bytes32 & value)
-    {
-        out.insert(out.end(), std::begin(value.bytes), std::end(value.bytes));
-    }
-
-    void appendAddressWord(std::vector<std::uint8_t> & out, const chain::Address & address)
-    {
-        std::array<std::uint8_t, 32> word{};
-        std::memcpy(word.data() + 12, address.bytes, sizeof(address.bytes));
-        out.insert(out.end(), word.begin(), word.end());
-    }
-
-    std::vector<std::uint8_t> encodeUint32Array(const std::vector<std::uint32_t> & values)
-    {
-        std::vector<std::uint8_t> out;
-        appendUintWord(out, values.size());
-        for(const std::uint32_t value : values)
-        {
-            appendUint32Word(out, value);
-        }
-        return out;
-    }
-
-    std::vector<std::uint8_t> encodeInt32Array(const std::vector<std::int32_t> & values)
-    {
-        std::vector<std::uint8_t> out;
-        appendUintWord(out, values.size());
-        for(const std::int32_t value : values)
-        {
-            appendInt32Word(out, value);
-        }
-        return out;
-    }
-
-    std::vector<std::uint8_t> encodeString(const std::string & value)
-    {
-        std::vector<std::uint8_t> out;
-        appendUintWord(out, value.size());
-        out.insert(
-            out.end(),
-            reinterpret_cast<const std::uint8_t *>(value.data()),
-            reinterpret_cast<const std::uint8_t *>(value.data()) + value.size());
-        const std::size_t padding = (32 - (value.size() % 32)) % 32;
-        out.insert(out.end(), padding, 0);
-        return out;
-    }
-
-    std::vector<std::uint8_t> encodeStringArray(const std::vector<std::string> & values)
-    {
-        std::vector<std::uint8_t> out;
-        appendUintWord(out, values.size());
-
-        std::vector<std::vector<std::uint8_t>> encoded;
-        encoded.reserve(values.size());
-        for(const std::string & value : values)
-        {
-            encoded.push_back(encodeString(value));
-        }
-
-        // Offsets are relative to the start of the area right after the length word.
-        std::uint64_t offset = static_cast<std::uint64_t>(values.size()) * 32u;
-        for(const auto & blob : encoded)
-        {
-            appendUintWord(out, offset);
-            offset += blob.size();
-        }
-        for(const auto & blob : encoded)
-        {
-            out.insert(out.end(), blob.begin(), blob.end());
-        }
-        return out;
-    }
-
-    std::string toHexString(const std::uint8_t * data, std::size_t size)
-    {
-        static const char * digits = "0123456789abcdef";
-        std::string out;
-        out.reserve(size * 2);
-        for(std::size_t i = 0; i < size; ++i)
-        {
-            out.push_back(digits[(data[i] >> 4) & 0x0F]);
-            out.push_back(digits[data[i] & 0x0F]);
-        }
-        return out;
-    }
-
-    ConnectorRecord makeConnectorWithTransformations()
-    {
-        ConnectorRecord record;
-        // Canonical owner string so a round-tripped addressToHex compares equal.
-        chain::Address owner{};
-        owner.bytes[19] = 0xAB;
-        owner.bytes[18] = 0xCD;
-        record.set_owner(chain::addressToHex(owner));
-
-        Connector * connector = record.mutable_connector();
-        connector->set_name("connector_with_tf");
-
-        // dim0: transformation "scale" with args [2, 3].
-        Dimension * dim0 = connector->add_dimensions();
-        dim0->set_composite("");
-        TransformationDef * scale = dim0->add_transformations();
-        scale->set_name("scale");
-        scale->add_args(2);
-        scale->add_args(3);
-
-        // dim1: transformation "shift" with no args.
-        Dimension * dim1 = connector->add_dimensions();
-        dim1->set_composite("");
-        TransformationDef * shift = dim1->add_transformations();
-        shift->set_name("shift");
-
-        return record;
-    }
-}
-
-namespace dcn::tests
-{
-    struct EncodedConnectorAddedEvent
-    {
-        std::string data_hex;
-        std::vector<std::string> topics_hex;
-    };
-
-    EncodedConnectorAddedEvent encodeConnectorAddedForTest(const ConnectorRecord & record)
-    {
-        const Connector & connector = record.connector();
-
-        // Build the parallel transformation arrays in (dimId, indexWithinDim) order,
-        // mirroring the Solidity codegen in src/pt/src/connector.cpp.
-        std::vector<std::uint32_t> transformation_dim_ids;
-        std::vector<std::string> transformation_names;
-        std::vector<std::uint32_t> transformation_arg_counts;
-        std::vector<std::int32_t> transformation_args;
-        for(int i = 0; i < connector.dimensions_size(); ++i)
-        {
-            for(int j = 0; j < connector.dimensions(i).transformations_size(); ++j)
-            {
-                const TransformationDef & tf = connector.dimensions(i).transformations(j);
-                transformation_dim_ids.push_back(static_cast<std::uint32_t>(i));
-                transformation_names.push_back(tf.name());
-                transformation_arg_counts.push_back(static_cast<std::uint32_t>(tf.args_size()));
-                for(int k = 0; k < tf.args_size(); ++k)
-                {
-                    transformation_args.push_back(tf.args(k));
-                }
-            }
-        }
-
-        std::vector<std::int32_t> condition_args;
-        for(int i = 0; i < connector.condition_args_size(); ++i)
-        {
-            condition_args.push_back(connector.condition_args(i));
-        }
-
-        constexpr std::uint64_t head_words = 21;
-        const std::uint64_t head_bytes = head_words * 32u;
-
-        std::vector<std::uint8_t> head;
-        std::vector<std::uint8_t> tails;
-        head.reserve(static_cast<std::size_t>(head_bytes));
-
-        const auto addDynamic = [&](std::vector<std::uint8_t> blob)
-        {
-            appendUintWord(head, head_bytes + tails.size());
-            tails.insert(tails.end(), blob.begin(), blob.end());
-        };
-
-        chain::Address connector_address{};
-        evmc::bytes32 format_hash{};
-
-        // 0 name (string)
-        addDynamic(encodeString(connector.name()));
-        // 1 connectorAddr (address)
-        appendAddressWord(head, connector_address);
-        // 2 dimensionsCount (uint32)
-        appendUint32Word(head, static_cast<std::uint32_t>(connector.dimensions_size()));
-        // 3 compositeDimIds (uint32[])
-        addDynamic(encodeUint32Array({}));
-        // 4 compositeNames (string[])
-        addDynamic(encodeStringArray({}));
-        // 5 bindingDimIds (uint32[])
-        addDynamic(encodeUint32Array({}));
-        // 6 bindingSlotIds (uint32[])
-        addDynamic(encodeUint32Array({}));
-        // 7 bindingNames (string[])
-        addDynamic(encodeStringArray({}));
-        // 8 conditionName (string)
-        addDynamic(encodeString(connector.condition_name()));
-        // 9 conditionArgs (int32[])
-        addDynamic(encodeInt32Array(condition_args));
-        // 10 formatHash (bytes32)
-        appendBytes32Word(head, format_hash);
-        // 11 staticRiPositions (uint32[])
-        addDynamic(encodeUint32Array({}));
-        // 12 staticRiStartPoints (uint32[])
-        addDynamic(encodeUint32Array({}));
-        // 13 staticRiTransformShifts (uint32[])
-        addDynamic(encodeUint32Array({}));
-        // 14 transformationDimIds (uint32[])
-        addDynamic(encodeUint32Array(transformation_dim_ids));
-        // 15 transformationNames (string[])
-        addDynamic(encodeStringArray(transformation_names));
-        // 16 transformationArgCounts (uint32[])
-        addDynamic(encodeUint32Array(transformation_arg_counts));
-        // 17 transformationArgs (int32[])
-        addDynamic(encodeInt32Array(transformation_args));
-        // 18 contentHash (bytes32)
-        appendBytes32Word(head, evmc::bytes32{});
-        // 19 metadataHash (bytes32)
-        appendBytes32Word(head, evmc::bytes32{});
-        // 20 runtimeCodeHash (bytes32)
-        appendBytes32Word(head, evmc::bytes32{});
-
-        std::vector<std::uint8_t> data = std::move(head);
-        data.insert(data.end(), tails.begin(), tails.end());
-
-        EncodedConnectorAddedEvent out;
-        out.data_hex = toHexString(data.data(), data.size());
-
-        const evmc::bytes32 topic0 = chain::constructEventTopic(
-            "ConnectorAdded(address,address,string,address,uint32,uint32[],string[],uint32[],uint32[],string[],string,int32[],bytes32,uint32[],uint32[],uint32[],uint32[],string[],uint32[],int32[],bytes32,bytes32,bytes32)");
-        out.topics_hex.push_back(toHexString(topic0.bytes, sizeof(topic0.bytes)));
-
-        // topic[1] = caller (indexed), topic[2] = owner (indexed).
-        const auto owner_address = evmc::from_hex<chain::Address>(record.owner());
-        chain::Address owner = owner_address.value_or(chain::Address{});
-        std::array<std::uint8_t, 32> caller_word{};
-        out.topics_hex.push_back(toHexString(caller_word.data(), caller_word.size()));
-        std::array<std::uint8_t, 32> owner_word{};
-        std::memcpy(owner_word.data() + 12, owner.bytes, sizeof(owner.bytes));
-        out.topics_hex.push_back(toHexString(owner_word.data(), owner_word.size()));
-
-        return out;
-    }
-}
-
-TEST(PtConnectorEvent, DecodeRecoversTransformationDefs)
-{
-    const ConnectorRecord record = makeConnectorWithTransformations();
-    const auto event_bytes = dcn::tests::encodeConnectorAddedForTest(record);
-    const auto decoded = dcn::pt::decodeConnectorAddedEvent(event_bytes.data_hex, event_bytes.topics_hex);
-    ASSERT_TRUE(decoded.has_value());
-    ASSERT_EQ(decoded->transformations.at(0).size(), 1u);
-    EXPECT_EQ(decoded->transformations.at(0)[0].name(), "scale");
-    ASSERT_EQ(decoded->transformations.at(0)[0].args_size(), 2);
-    EXPECT_EQ(decoded->transformations.at(0)[0].args(0), 2);
-    EXPECT_EQ(decoded->transformations.at(1)[0].name(), "shift");
-    EXPECT_EQ(decoded->transformations.at(1)[0].args_size(), 0);
-}
-
-TEST(PtConnectorEvent, BuildRecordRoundTrips)
-{
-    const ConnectorRecord original = makeConnectorWithTransformations();
-    const auto enc = dcn::tests::encodeConnectorAddedForTest(original);
-    const auto decoded = dcn::pt::decodeConnectorAddedEvent(enc.data_hex, enc.topics_hex);
-    ASSERT_TRUE(decoded.has_value());
-
-    const ConnectorRecord rebuilt = dcn::pt::buildConnectorRecordFromEvent(*decoded);
-
-    EXPECT_EQ(rebuilt.connector().name(), original.connector().name());
-    EXPECT_EQ(rebuilt.connector().dimensions_size(), original.connector().dimensions_size());
-    EXPECT_EQ(rebuilt.owner(), original.owner());
+    auto validated = validateConnector(connector);
+    ASSERT_FALSE(validated.has_value());
+    EXPECT_EQ(validated.error().kind, ParseError::Kind::INVALID_VALUE);
 }

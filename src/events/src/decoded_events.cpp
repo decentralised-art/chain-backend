@@ -33,14 +33,6 @@ namespace dcn::events
             return std::string(TRANSFORMATION_ADDED_TYPE);
         case EventType::CONDITION_ADDED:
             return std::string(CONDITION_ADDED_TYPE);
-        case EventType::CONNECTOR_REMOVED:
-            return std::string(CONNECTOR_REMOVED_TYPE);
-        case EventType::TRANSFORMATION_REMOVED:
-            return std::string(TRANSFORMATION_REMOVED_TYPE);
-        case EventType::CONDITION_REMOVED:
-            return std::string(CONDITION_REMOVED_TYPE);
-        case EventType::ENTITY_OWNER_CHANGED:
-            return std::string(ENTITY_OWNER_CHANGED_TYPE);
         }
 
         std::unreachable();
@@ -85,10 +77,6 @@ namespace dcn::parse
         {
             return events::EventType::CONDITION_ADDED;
         }
-        if(value == events::CONNECTOR_REMOVED_TYPE) return events::EventType::CONNECTOR_REMOVED;
-        if(value == events::TRANSFORMATION_REMOVED_TYPE) return events::EventType::TRANSFORMATION_REMOVED;
-        if(value == events::CONDITION_REMOVED_TYPE) return events::EventType::CONDITION_REMOVED;
-        if(value == events::ENTITY_OWNER_CHANGED_TYPE) return events::EventType::ENTITY_OWNER_CHANGED;
 
         return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE});
     }

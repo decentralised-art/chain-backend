@@ -1,0 +1,27 @@
+name: Jira PR Validation
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  validate-jira-issue:
+    name: Validate Jira Issue Key
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate pull request title
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          PATTERN='^\[CB-[1-9][0-9]*\] [^[:space:]].*$'
+
+          if [[ "$PR_TITLE" =~ $PATTERN ]]; then
+            echo "Valid Jira issue key found."
+          else
+            echo "::error::PR title must follow the format [CB-123] Description"
+            exit 1
+          fi

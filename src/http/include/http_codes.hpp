@@ -29,6 +29,8 @@ namespace dcn::http
      * 
      *     - - `PayloadTooLarge`: The request body is larger than the server accepts.
      * 
+     *     - - `TooManyRequests`: The client sent too many requests in a given amount of time.
+     * 
      *     - - `RequestHeaderFieldsTooLarge`: The request line and headers are larger than the server accepts.
      * 
      * - Level 500: Server error responses.
@@ -38,6 +40,8 @@ namespace dcn::http
      *     - - `ServiceUnavailable`: The server is currently unable to handle the request.
      * 
      *     - - `GatewayTimeout`: The server did not receive a timely response from an upstream server.
+     * 
+     *     - - `InsufficientStorage`: The server cannot store what is needed to complete the request.
      */
     enum class Code
     {
@@ -57,12 +61,14 @@ namespace dcn::http
         NotFound = 404,
         Conflict = 409,
         PayloadTooLarge = 413,
+        TooManyRequests = 429,
         RequestHeaderFieldsTooLarge = 431,
 
         // LEVEL 500
         InternalServerError = 500,
         BadGateway = 502,
-        ServiceUnavailable = 503
+        ServiceUnavailable = 503,
+        InsufficientStorage = 507
     };
 }
 
@@ -84,6 +90,7 @@ struct std::formatter<dcn::http::Code> : std::formatter<std::string> {
         case dcn::http::Code::NotFound:            return formatter<string>::format("404 Not Found", ctx);
         case dcn::http::Code::Conflict:            return formatter<string>::format("409 Conflict", ctx);
         case dcn::http::Code::PayloadTooLarge:     return formatter<string>::format("413 Payload Too Large", ctx);
+        case dcn::http::Code::TooManyRequests:     return formatter<string>::format("429 Too Many Requests", ctx);
         case dcn::http::Code::RequestHeaderFieldsTooLarge:
                                                    return formatter<string>::format("431 Request Header Fields Too Large", ctx);
         
@@ -91,6 +98,7 @@ struct std::formatter<dcn::http::Code> : std::formatter<std::string> {
         case dcn::http::Code::InternalServerError: return formatter<string>::format("500 Internal Server Error", ctx);
         case dcn::http::Code::BadGateway:          return formatter<string>::format("502 Bad Gateway", ctx);
         case dcn::http::Code::ServiceUnavailable:  return formatter<string>::format("503 Service Unavailable", ctx);
+        case dcn::http::Code::InsufficientStorage: return formatter<string>::format("507 Insufficient Storage", ctx);
 
         // Unknown
         case dcn::http::Code::Unknown:      return formatter<string>::format("Unknown", ctx);

@@ -2,13 +2,14 @@
 #include <string>
 #include <algorithm>
 
-#include <absl/hash/hash.h>
+#include "absl_containers.hpp"
 #include <spdlog/spdlog.h>
 
 #include "transformation.pb.h"
 
 #include "parser.hpp"
 #include "chain.hpp"
+#include "entity_source.hpp"
 
 namespace dcn
 {
@@ -26,39 +27,10 @@ namespace dcn
     }
 
     /**
-     * @brief Counts the number of distinct args[N] slots referenced by a transformation's source.
-     *        This is the chain-derivable args_count (it matches the value registered on chain).
-     * @param sol_src The user-supplied Solidity source fragment.
+     * @brief The transformation contract around its user-written function body, with where that
+     *        body sits in the code. The argument count is the record's own args_count.
      */
-    parse::Result<std::uint32_t> countTransformationArgs(const std::string & sol_src);
-
-    parse::Result<std::string> constructTransformationSolidityCode(const Transformation & transformation);
-}
-
-namespace dcn::pt
-{
-    struct TransformationAddedEvent
-    {
-        chain::Address caller{};
-        std::string name;
-        chain::Address transformation_address{};
-        chain::Address owner{};
-        std::uint32_t args_count{};
-        evmc::bytes32 content_hash{};
-        evmc::bytes32 metadata_hash{};
-        evmc::bytes32 runtime_code_hash{};
-    };
-
-    std::optional<TransformationAddedEvent> decodeTransformationAddedEvent(
-        const std::uint8_t* data,
-        std::size_t data_size,
-        const evmc::bytes32 topics[],
-        std::size_t num_topics);
-
-    std::optional<TransformationAddedEvent> decodeTransformationAddedEvent(
-        const std::string & data_hex,
-        const std::vector<std::string> & topics_hex);
-
+    parse::Result<pt::EntitySolidity> constructTransformationSolidityCode(const Transformation & transformation);
 }
 
 namespace dcn::parse

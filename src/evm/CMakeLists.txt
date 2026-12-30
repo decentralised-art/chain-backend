@@ -5,6 +5,7 @@ add_module(NAME "EVM"
         "${PROJECT_PREFIX}::Crypto"
         "${PROJECT_PREFIX}::Chain"
         "${PROJECT_PREFIX}::Parser"
+        "${PROJECT_PREFIX}::PT"
         "${PROJECT_PREFIX}::Utils"
 
         absl::hash

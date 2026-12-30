@@ -117,3 +117,17 @@ TEST_F(UnitTest, Router_MatchesFormatsRouteOnSingleSegmentPathWithQuery)
     EXPECT_EQ(query_args.at("limit").getData(), "3");
     EXPECT_EQ(query_args.at("after").getData(), "abcd");
 }
+
+TEST_F(UnitTest, HTTP_Response_EndsTheStatusLineAndEveryHeaderWithCRLF)
+{
+    http::Response response;
+    response.setCode(http::Code::OK);
+    response.setVersion("HTTP/1.1");
+    response.setHeader(http::Header::ContentType, "text/plain");
+    response.setHeader(http::Header::Connection, "close");
+    response.setBody("hi");
+
+    EXPECT_EQ(
+        std::format("{}", response),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nhi");
+}

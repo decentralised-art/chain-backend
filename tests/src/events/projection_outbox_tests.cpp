@@ -265,7 +265,7 @@ TEST_F(UnitTest, Events_Projector_StreamSeq_RemainsMonotonicAcrossPruneAndRestar
     EXPECT_EQ(fdb.scalarInt64("SELECT stream_seq FROM global_outbox LIMIT 1;"), 2);
 }
 
-TEST_F(UnitTest, Events_Projector_ReplayedLocalEmission_DeduplicatesByTypeNameOwner)
+TEST_F(UnitTest, Events_Projector_ReplayedLocalEmission_DeduplicatesByTypeNameAuthor)
 {
     const auto paths = makeTempEventsPaths("project_replayed_local_dedup");
     asio::io_context store_io_context;
@@ -282,7 +282,7 @@ TEST_F(UnitTest, Events_Projector_ReplayedLocalEmission_DeduplicatesByTypeNameOw
         events::EventState::FINALIZED,
         1'700'031'000);
     first.name = "shared_entity";
-    first.owner = hexAddress(0x66);
+    first.author = hexAddress(0x66);
 
     const events::ChainBlockInfo first_block = makeBlockInfo(
         300,
@@ -310,7 +310,7 @@ TEST_F(UnitTest, Events_Projector_ReplayedLocalEmission_DeduplicatesByTypeNameOw
         events::EventState::FINALIZED,
         1'700'031'100);
     replay.name = first.name;
-    replay.owner = first.owner;
+    replay.author = first.author;
 
     const events::ChainBlockInfo replay_block = makeBlockInfo(
         301,

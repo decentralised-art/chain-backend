@@ -93,13 +93,11 @@ namespace dcn::evm
 
     evmc::bytes32 EVMStorage::get_storage(const evmc::address& addr, const evmc::bytes32& key) const noexcept
     {
-        if(account_exists(addr) == false) 
-        {
-            spdlog::error(std::format("get_storage : Account {} does not exist", addr));
-            return {};
-        }
-        if(_accounts.at(to_key(addr)).storage.find(key) == _accounts.at(to_key(addr)).storage.end()) return {};
-        return _accounts.at(to_key(addr)).storage.at(key);
+        // Contract code can query any address, so a missing account or slot is not an error.
+        const auto account = _accounts.find(to_key(addr));
+        if(account == _accounts.end()) return {};
+        const auto slot = account->second.storage.find(key);
+        return slot == account->second.storage.end() ? evmc::bytes32{} : slot->second;
     }
 
     evmc_storage_status EVMStorage::set_storage(const evmc::address& address, const evmc::bytes32& key, const evmc::bytes32& value) noexcept
@@ -197,28 +195,23 @@ namespace dcn::evm
 
     evmc::uint256be EVMStorage::get_balance(const evmc::address& addr) const noexcept
     {
-        if(account_exists(addr) == false) 
-        {
-            spdlog::error(std::format("get_balance : Account {} does not exist", addr));
-            return {};
-        }
-        return evmc::uint256be{_accounts.at(to_key(addr)).balance};
+        const auto account = _accounts.find(to_key(addr));
+        if(account == _accounts.end()) return {};
+        return evmc::uint256be{account->second.balance};
     }
 
     std::size_t EVMStorage::get_code_size(const evmc::address& addr) const noexcept
     {
-        return _accounts.at(to_key(addr)).code.size();
+        const auto account = _accounts.find(to_key(addr));
+        return account == _accounts.end() ? 0 : account->second.code.size();
     }
 
     evmc::bytes32 EVMStorage::get_code_hash(const evmc::address& addr) const noexcept
     {
-        if(account_exists(addr) == false) 
-        {
-            spdlog::error(std::format("get_code_hash : Account {} does not exist", addr));
-            return {};
-        }
+        const auto account = _accounts.find(to_key(addr));
+        if(account == _accounts.end()) return {};
 
-        const auto& code = _accounts.at(to_key(addr)).code;
+        const auto& code = account->second.code;
         evmc::bytes32 hash;
         dcn::crypto::Keccak256::getHash((const std::uint8_t*)code.data(), code.size(), hash.bytes);
         return hash;
@@ -229,11 +222,12 @@ namespace dcn::evm
                              std::uint8_t* buffer_data,
                              std::size_t buffer_size) const noexcept
     {
-        spdlog::debug(std::format("copy_code : Account {}, offset {}, buffer_size {}", addr, code_offset, buffer_size));
-        const auto& code = _accounts.at(to_key(addr)).code;
+        const auto account = _accounts.find(to_key(addr));
+        if (account == _accounts.end() || buffer_size == 0) return 0;
+
+        const auto& code = account->second.code;
         if (code_offset >= code.size())
         {
-            spdlog::error(std::format("copy_code : Invalid code offset: {}", code_offset));
             return 0;
         }
         std::size_t copy_size = std::min(buffer_size, code.size() - code_offset);
@@ -353,7 +347,7 @@ namespace dcn::evm
                 code_address = msg.code_address;
             }
 
-            // ponytail: ecrecover is the only precompile served, since PT verifies owner
+            // ponytail: ecrecover is the only precompile served, since PT verifies author
             // signatures with it; serve others once a contract calls one.
             if(_isEcrecover(code_address))
             {
@@ -411,6 +405,15 @@ namespace dcn::evm
             else // CREATE2
             {
                 new_address = derive_create2_address(actual_sender, patched_msg.create2_salt, init_code);
+            }
+
+            // As on chain (EIP-684), an address that already holds code cannot be created again.
+            // ponytail: only code is checked; a codeless account with a nonce or storage is
+            // created over, which no local deployment produces.
+            if (get_code_size(new_address) != 0)
+            {
+                spdlog::debug(std::format("call: create from {} collides with the code at {}", actual_sender, new_address));
+                return evmc::Result{EVMC_FAILURE};
             }
 
             add_account(new_address);
@@ -597,106 +600,6 @@ namespace dcn::evm
 
             _emitted_logs.push_back(std::move(row));
         }
-
-        // const auto connector_added_event = decodeConnectorAddedEvent(data, data_size, topics, num_topics);
-        // if(connector_added_event)
-        // {
-        //     std::string composite_names_str;
-        //     for(std::size_t i = 0; i < connector_added_event->composite_names.size(); ++i)
-        //     {
-        //         const auto & composite_name = connector_added_event->composite_names[i];
-        //         composite_names_str += std::format("    [{}] {}\n", i, composite_name.length() > 0 ? composite_name : "<none>");
-        //     }
-
-        //     std::string condition_args_str;
-        //     for(std::size_t i = 0; i < connector_added_event->condition_args.size(); ++i)
-        //     {
-        //         condition_args_str += std::format("    [{}]: {}\n", i, connector_added_event->condition_args[i]);
-        //     }
-
-        //     spdlog::info(std::format(
-        //         "Decoded PT event ConnectorAdded from {}:\n"
-        //         "  Caller: {}\n"
-        //         "  Owner: {}\n"
-        //         "  Name: {}\n"
-        //         "  Connector: {}\n"
-        //         "  Feature: {}\n"
-        //         "  Condition: {}\n"
-        //         "  CompositeNames:\n{}"
-        //         "  ConditionArgs:\n{}",
-        //         addr,
-        //         connector_added_event->caller,
-        //         connector_added_event->owner,
-        //         connector_added_event->name,
-        //         connector_added_event->connector_address,
-        //         connector_added_event->feature_name,
-        //         connector_added_event->condition_name.empty() ? "    <none>\n" : connector_added_event->condition_name,
-        //         composite_names_str.empty() ? "    <none>\n" : composite_names_str,
-        //         condition_args_str.empty() ? "    <none>\n" : condition_args_str
-        //     )
-        //     );
-        //     return;
-        // }
-
-        // const auto feature_added_event = decodeFeatureAddedEvent(data, data_size, topics, num_topics);
-        // if(feature_added_event)
-        // {
-        //     spdlog::info(std::format(
-        //         "Decoded PT event FeatureAdded from {}:\n"
-        //         "  Caller: {}\n"
-        //         "  Owner: {}\n"
-        //         "  Name: {}\n"
-        //         "  Feature: {}\n"
-        //         "  DimensionsCount: {}",
-        //         addr,
-        //         feature_added_event->caller,
-        //         feature_added_event->owner,
-        //         feature_added_event->name,
-        //         feature_added_event->feature_address,
-        //         feature_added_event->dimensions_count
-        //     ));
-        //     return;
-        // }
-
-        // const auto transformation_added_event = decodeTransformationAddedEvent(data, data_size, topics, num_topics);
-        // if(transformation_added_event)
-        // {
-        //     spdlog::info(std::format(
-        //         "Decoded PT event TransformationAdded from {}:\n"
-        //         "  Caller: {}\n"
-        //         "  Owner: {}\n"
-        //         "  Name: {}\n"
-        //         "  Transformation: {}\n"
-        //         "  ArgsCount: {}",
-        //         addr,
-        //         transformation_added_event->caller,
-        //         transformation_added_event->owner,
-        //         transformation_added_event->name,
-        //         transformation_added_event->transformation_address,
-        //         transformation_added_event->args_count
-        //     ));
-        //     return;
-        // }
-
-        // const auto condition_added_event = decodeConditionAddedEvent(data, data_size, topics, num_topics);
-        // if(condition_added_event)
-        // {
-        //     spdlog::info(std::format(
-        //         "Decoded PT event ConditionAdded from {}:\n"
-        //         "  Caller: {}\n"
-        //         "  Owner: {}\n"
-        //         "  Name: {}\n"
-        //         "  Condition: {}\n"
-        //         "  ArgsCount: {}",
-        //         addr,
-        //         condition_added_event->caller,
-        //         condition_added_event->owner,
-        //         condition_added_event->name,
-        //         condition_added_event->condition_address,
-        //         condition_added_event->args_count
-        //     ));
-        //     return;
-        // }
 
         std::string label = "<n/a>";
         std::string value = "<n/a>";

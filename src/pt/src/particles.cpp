@@ -1,4 +1,6 @@
 #include "particles.hpp"
+
+#include <format>
 #include "chain.hpp"
 
 namespace dcn::parse
@@ -42,54 +44,48 @@ namespace dcn::parse
 
         return result;
     }
+}
 
-    template<>
-    Result<std::vector<Particles>> decodeBytes(const std::vector<std::uint8_t>& bytes)
+namespace dcn::pt
+{
+    parse::Result<std::vector<Particles>> decodeParticles(const std::vector<std::uint8_t> & output)
     {
-        // Runner output can come from a remote node, so every offset and length is
-        // checked against the buffer before it is followed.
-        const auto malformed = []()
+        const auto malformed = [](const std::string_view what)
         {
-            return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "malformed Particles[] encoding"});
+            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, std::format("malformed {}", what)});
         };
-        const std::uint8_t * data = bytes.data();
-        const std::size_t size = bytes.size();
 
+        // (uint32[][] particles, string[] paths): two head words, each the offset of its array.
+        const std::uint8_t * data = output.data();
+        const std::size_t size = output.size();
+        const auto paths_offset = chain::readWordAsSizeT(data, size, 32);
+        const auto path_list = paths_offset ? chain::decodeAbiStringArray(data, size, *paths_offset) : std::nullopt;
+        if(!path_list) return malformed("scalar paths");
+
+        // uint32[][]: a head word per scalar, each the offset of its array from the first head.
         const auto array_offset = chain::readWordAsSizeT(data, size, 0);
-        if(!array_offset) return malformed();
-        const auto count = chain::readWordAsSizeT(data, size, *array_offset);
-        if(!count) return malformed();
-
-        // Element offsets are relative to the first head word; each element needs one.
+        const auto count = array_offset ? chain::readWordAsSizeT(data, size, *array_offset) : std::nullopt;
+        if(!count) return malformed("particle values");
         const std::size_t heads = *array_offset + 32;
-        if(*count > (size - heads) / 32) return malformed();
+        if(*count != path_list->size() || *count > (size - heads) / 32) return malformed("particle values");
 
         std::vector<Particles> result;
         result.reserve(*count);
         for(std::size_t i = 0; i < *count; ++i)
         {
             const auto element_offset = chain::readWordAsSizeT(data, size, heads + i * 32);
-            if(!element_offset || *element_offset > size - heads) return malformed();
-            const std::uint8_t * element = data + heads + *element_offset;
-            const std::size_t element_size = size - heads - *element_offset;
-
-            const auto path_offset = chain::readWordAsSizeT(element, element_size, 0);
-            const auto values_offset = chain::readWordAsSizeT(element, element_size, 32);
-            if(!path_offset || !values_offset) return malformed();
-
-            const auto path = chain::decodeAbiString(element, element_size, *path_offset);
-            const auto values = chain::decodeAbiUint32Array(element, element_size, *values_offset);
-            if(!path || !values) return malformed();
+            if(!element_offset || *element_offset > size - heads) return malformed("particle values");
+            const auto scalar_values = chain::decodeAbiUint32Array(data, size, heads + *element_offset);
+            if(!scalar_values) return malformed("particle values");
 
             Particles particles;
-            particles.set_path(*path);
-            for(const std::uint32_t value : *values)
+            particles.set_path((*path_list)[i]);
+            for(const std::uint32_t value : *scalar_values)
             {
                 particles.add_data(value);
             }
             result.push_back(std::move(particles));
         }
-
         return result;
     }
 }

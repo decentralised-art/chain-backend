@@ -2,17 +2,41 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <ranges>
+#include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include <absl/hash/hash.h>
+#include "absl_containers.hpp"
 
 #include "connector.pb.h"
 
 #include "parser.hpp"
 #include "chain.hpp"
+#include "artifact.hpp"
+
+namespace dcn::pt
+{
+    /// A connector dependency: its kind and the name it is registered under.
+    using DependencyKey = std::pair<EntityKind, std::string>;
+    using DependencyAddresses = std::map<DependencyKey, chain::Address>;
+
+    /// The largest depth a connector has, ConnectorLayout.MAX_DEPTH: connectors nest at most
+    /// MAX_CONNECTOR_DEPTH + 1 levels, and a walk from a root meets connectors at most this many
+    /// levels below it. Transformations and conditions sit one level below their connector.
+    constexpr unsigned MAX_CONNECTOR_DEPTH = 255;
+
+    /// A connector definition as RegistryBase.publishConnector takes it; ConnectorBase documents the
+    /// byte layout. Dependency i of `bytes` is registered under `dependency_names[i]`.
+    struct ConnectorDefinition
+    {
+        std::vector<std::uint8_t> bytes;
+        std::vector<std::string> dependency_names;
+    };
+}
 
 namespace dcn
 {
@@ -73,46 +97,21 @@ namespace dcn
         return h;
     }
 
-    parse::Result<std::string> constructConnectorSolidityCode(const Connector & connector);
-}
+    /// Validates `connector` against the protocol's limits. A connector has no source of its own:
+    /// it is a clone of the shared ConnectorBase.
+    parse::Result<void> validateConnector(const Connector & connector);
 
-namespace dcn::pt
-{
-    struct ConnectorAddedEvent
-    {
-        chain::Address caller{};
-        chain::Address owner{};
-        std::string name;
-        chain::Address connector_address{};
-        std::uint32_t dimensions_count{};
-        std::map<std::uint32_t, std::string> composites;
-        std::map<std::pair<std::uint32_t, std::uint32_t>, std::string> bindings;
-        std::string condition_name;
-        std::vector<std::int32_t> condition_args;
-        evmc::bytes32 format_hash{};
-        // Static running instances keyed by local position id -> {start_point, transformation_shift}.
-        std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> static_ri;
-        // Per-dimension transformation defs, reconstructed from the log (key = dim id, value ordered as emitted).
-        std::map<std::uint32_t, std::vector<TransformationDef>> transformations;
-        evmc::bytes32 content_hash{};
-        evmc::bytes32 metadata_hash{};
-        evmc::bytes32 runtime_code_hash{};
-    };
+    /// Every entity `connector` depends on, in definition order: by kind, then by name.
+    std::set<pt::DependencyKey> connectorDependencies(const Connector & connector);
 
-    std::optional<ConnectorAddedEvent> decodeConnectorAddedEvent(
-        const std::uint8_t* data,
-        std::size_t data_size,
-        const evmc::bytes32 topics[],
-        std::size_t num_topics);
+    /// Resolves one connector's scalar metadata from the already resolved versions of its children.
+    parse::Result<chain::ResolvedScalarEntries> resolveConnectorScalars(
+        const Connector & connector,
+        const absl::flat_hash_map<std::string, std::shared_ptr<const chain::ResolvedScalarEntries>> & dependencies);
 
-    std::optional<ConnectorAddedEvent> decodeConnectorAddedEvent(
-        const std::string & data_hex,
-        const std::vector<std::string> & topics_hex);
-
-    // Reconstruct a full ConnectorRecord from a decoded ConnectorAdded event.
-    // Maps name, owner (hex), dims (transformations + composite + bindings),
-    // condition name/args, and static_ri back into the Connector proto.
-    ConnectorRecord buildConnectorRecordFromEvent(const ConnectorAddedEvent & event);
+    /// The canonical definition of `connector`, naming each dependency by its address in `addresses`.
+    parse::Result<pt::ConnectorDefinition> encodeConnectorDefinition(
+        const Connector & connector, const pt::DependencyAddresses & addresses);
 }
 
 namespace dcn::parse

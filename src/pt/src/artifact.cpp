@@ -26,7 +26,7 @@ namespace dcn::pt
         {
             try
             {
-                if(!value.is_object() || value.size() != 10
+                if(!value.is_object() || value.size() != 8
                    || value.at("schema_version").get<int>() != ARTIFACT_SCHEMA_VERSION)
                 {
                     return std::unexpected("unsupported artifact schema");
@@ -42,7 +42,7 @@ namespace dcn::pt
                 bundle.generated_solidity = value.at("generated_solidity").get<std::string>();
 
                 const auto & compiler = value.at("compiler");
-                if(!bundle.definition.is_object() || !compiler.is_object() || compiler.size() != 7
+                if(!bundle.definition.is_object() || !compiler.is_object() || compiler.size() != 8
                    || !compiler.at("imports").is_array())
                 {
                     return std::unexpected("artifact structure is invalid");
@@ -53,16 +53,13 @@ namespace dcn::pt
                 bundle.optimizer = compiler.at("optimizer").get<bool>();
                 bundle.optimizer_runs = compiler.at("optimizer_runs").get<std::uint32_t>();
                 bundle.via_ir = compiler.at("via_ir").get<bool>();
+                bundle.cbor_metadata = compiler.at("cbor_metadata").get<bool>();
                 bundle.imports = compiler.at("imports").get<std::vector<std::string>>();
 
-                const auto & bytecode = value.at("bytecode");
-                if(!bytecode.is_object() || bytecode.size() != 2 || !value.at("dependencies").is_array())
+                if(!value.at("dependencies").is_array())
                 {
                     return std::unexpected("artifact structure is invalid");
                 }
-                bundle.creation_code_hash = bytecode.at("creation_hash").get<std::string>();
-                bundle.runtime_code_hash = bytecode.at("runtime_hash").get<std::string>();
-                bundle.metadata_hash = value.at("metadata_hash").get<std::string>();
 
                 for(const auto & dependency : value.at("dependencies"))
                 {
@@ -78,21 +75,20 @@ namespace dcn::pt
                         .content_hash = dependency.at("content_hash").get<std::string>()});
                 }
 
-                if(!isValidEntityName(bundle.name) || bundle.generated_solidity.empty() || !validHash(bundle.pt_revision)
-                   || bundle.solc_version.empty() || bundle.evm_version.empty()
-                   || !validHash(bundle.creation_code_hash) || !validHash(bundle.runtime_code_hash)
-                   || !validHash(bundle.metadata_hash)
-                   || bundle.metadata_hash != chain::bytes32ToHex(computeMetadataHash(bundle.kind, bundle.name)))
+                if(!isValidEntityName(bundle.name) || !validHash(bundle.pt_revision)
+                   || bundle.solc_version.empty() || bundle.evm_version.empty())
                 {
                     return std::unexpected("artifact is missing required values");
                 }
-                if(bundle.kind == EntityKind::CONNECTOR && !bundle.sol_src.empty())
+                // A connector is a clone of the shared ConnectorBase, with no source of its own.
+                if(bundle.kind == EntityKind::CONNECTOR
+                   && (!bundle.sol_src.empty() || !bundle.generated_solidity.empty() || !bundle.imports.empty()))
                 {
-                    return std::unexpected("connector artifact has source fragment");
+                    return std::unexpected("connector artifact has source");
                 }
-                if(bundle.kind != EntityKind::CONNECTOR && bundle.sol_src.empty())
+                if(bundle.kind != EntityKind::CONNECTOR && (bundle.sol_src.empty() || bundle.generated_solidity.empty()))
                 {
-                    return std::unexpected("artifact source fragment is missing");
+                    return std::unexpected("artifact source is missing");
                 }
                 if(std::ranges::any_of(bundle.dependencies, [](const ArtifactDependency & dependency)
                 {
@@ -146,10 +142,8 @@ namespace dcn::pt
         }
 
         nlohmann::json value{
-            {"bytecode", {
-                {"creation_hash", bundle.creation_code_hash},
-                {"runtime_hash", bundle.runtime_code_hash}}},
             {"compiler", {
+                {"cbor_metadata", canonical.cbor_metadata},
                 {"evm_version", bundle.evm_version},
                 {"imports", canonical.imports},
                 {"optimizer", canonical.optimizer},
@@ -161,7 +155,6 @@ namespace dcn::pt
             {"dependencies", std::move(dependencies)},
             {"entity_type", std::string(entityKindName(canonical.kind))},
             {"generated_solidity", canonical.generated_solidity},
-            {"metadata_hash", canonical.metadata_hash},
             {"name", canonical.name},
             {"schema_version", ARTIFACT_SCHEMA_VERSION},
             {"sol_src", canonical.sol_src}};
@@ -178,6 +171,60 @@ namespace dcn::pt
         {
             return std::unexpected(std::string("artifact is not valid UTF-8 JSON: ") + error.what());
         }
+    }
+
+    std::expected<ArtifactBundle, std::string> decodeArtifactBundle(const std::string & bytes)
+    {
+        if(bytes.empty() || bytes.size() > MAX_ARTIFACT_BYTES) return std::unexpected("invalid artifact size");
+        const auto value = nlohmann::json::parse(bytes, nullptr, false);
+        if(value.is_discarded()) return std::unexpected("invalid artifact JSON");
+        auto bundle = parseBundleJson(value);
+        if(!bundle) return std::unexpected(bundle.error());
+        const auto canonical = encodeArtifactBundle(*bundle);
+        if(!canonical || *canonical != bytes) return std::unexpected("artifact is not canonical");
+        return bundle;
+    }
+
+    std::vector<std::string> artifactImports(const std::string_view source)
+    {
+        constexpr std::string_view keyword = "import";
+        constexpr std::string_view whitespace = " \t\n\v\f\r";
+        constexpr std::string_view quotes = "\"'";
+        constexpr auto npos = std::string_view::npos;
+
+        std::vector<std::string> imports;
+        for(std::size_t pos = source.find(keyword); pos != npos; pos = source.find(keyword, pos))
+        {
+            pos += keyword.size();
+            const std::size_t open = source.find_first_not_of(whitespace, pos);
+            if(open == pos || open == npos || quotes.find(source[open]) == npos) continue;
+
+            const std::size_t close = source.find_first_of(quotes, open + 1);
+            if(close == npos || close == open + 1) continue;
+
+            const std::size_t semicolon = source.find_first_not_of(whitespace, close + 1);
+            if(semicolon == npos || source[semicolon] != ';') continue;
+
+            imports.emplace_back(source.substr(open + 1, close - open - 1));
+            pos = semicolon + 1;
+        }
+        std::ranges::sort(imports);
+        imports.erase(std::ranges::unique(imports).begin(), imports.end());
+        return imports;
+    }
+
+    std::string artifactSourcesRevision(const std::map<std::string, std::string> & sources, const std::string & own_unit)
+    {
+        std::string preimage;
+        for(const auto & [unit, content_hash] : sources)
+        {
+            if(unit == own_unit) continue;
+            preimage += unit;
+            preimage.push_back('\0');
+            preimage += content_hash;
+            preimage.push_back('\0');
+        }
+        return chain::bytes32ToHex(chain::keccakString(preimage));
     }
 
     std::string artifactContentHash(const std::string & bytes)

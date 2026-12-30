@@ -3,6 +3,7 @@
 #include <chrono>
 #include <format>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <string_view>
 #include <sstream>
@@ -10,6 +11,11 @@
 #include <spdlog/spdlog.h>
 
 #include "chain.hpp"
+#include "condition.hpp"
+#include "connector.hpp"
+#include "pt_reads.hpp"
+#include "registry_events.hpp"
+#include "transformation.hpp"
 #include "publication.hpp"
 #include "publisher.hpp"
 
@@ -205,28 +211,55 @@ namespace dcn::publish
                     co_return *receipt;
                 }
 
+                // Returns once the transaction is mined and the endpoint's head has reached its
+                // block, and from then on the client's reads at "latest" are made at that block.
+                // A provider that spreads requests over several nodes can answer the receipt from
+                // one node and the next read from another that has not seen the block yet, so the
+                // next step would read state from before this transaction.
                 asio::awaitable<std::expected<rpc::TransactionReceipt, std::string>> _awaitReceipt(
                     const std::string & tx_hash) const
                 {
                     const std::int64_t deadline = steadyNowMs() + static_cast<std::int64_t>(_config.receipt_deadline_ms);
                     asio::steady_timer timer(co_await asio::this_coro::executor);
+                    std::optional<rpc::TransactionReceipt> mined;
 
                     while(true)
                     {
-                        const auto receipt = co_await _client.transactionReceipt(tx_hash);
-                        if(receipt && receipt->has_value())
+                        if(!mined)
                         {
-                            co_return **receipt;
+                            const auto receipt = co_await _client.transactionReceipt(tx_hash);
+                            if(receipt && receipt->has_value())
+                            {
+                                mined = **receipt;
+                            }
+                            else if(!receipt && !receipt.error().retryable())
+                            {
+                                co_return std::unexpected(std::format(
+                                    "receipt lookup for {} failed: {}", tx_hash, receipt.error().message));
+                            }
                         }
-                        if(!receipt && !receipt.error().retryable())
+                        if(mined)
                         {
-                            co_return std::unexpected(std::format(
-                                "receipt lookup for {} failed: {}", tx_hash, receipt.error().message));
+                            const auto head = co_await _client.blockNumber();
+                            if(head && *head >= mined->block_number)
+                            {
+                                _client.raiseLatestFloor(mined->block_number);
+                                co_return *mined;
+                            }
+                            if(!head && !head.error().retryable())
+                            {
+                                co_return std::unexpected(std::format(
+                                    "head lookup after {} failed: {}", tx_hash, head.error().message));
+                            }
                         }
                         if(steadyNowMs() >= deadline)
                         {
-                            co_return std::unexpected(std::format(
-                                "no receipt for {} before the deadline; the transaction outcome is unknown", tx_hash));
+                            co_return std::unexpected(mined
+                                ? std::format(
+                                    "{} was mined in block {}, but the RPC endpoint did not reach that block before the deadline",
+                                    tx_hash, mined->block_number)
+                                : std::format(
+                                    "no receipt for {} before the deadline; the transaction outcome is unknown", tx_hash));
                         }
 
                         timer.expires_after(std::chrono::milliseconds(_config.receipt_poll_interval_ms));
@@ -386,6 +419,10 @@ namespace dcn::publish
         DeploymentManifest manifest,
         DeployConfig config)
     {
+        if(manifest.protocol_version != rpc::PT_PROTOCOL_VERSION)
+        {
+            co_return std::unexpected("a protocol version change requires a fresh deployment; proxy storage cannot be reused");
+        }
         const std::string_view label = contractLabel(contract);
         const ContractFields fields = fieldsOf(manifest, contract);
         if(fields.proxy.empty())

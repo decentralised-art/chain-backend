@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <exception>
 #include <format>
+#include <mutex>
 #include <string_view>
 
 #include "server.hpp"
@@ -9,6 +11,14 @@ namespace dcn::server
 {
     namespace
     {
+        // An IPv4 client reached over IPv6 is the same client as over IPv4.
+        asio::ip::address _unmapped(const asio::ip::address & address)
+        {
+            if(address.is_v6() && address.to_v6().is_v4_mapped())
+                return asio::ip::make_address_v4(asio::ip::v4_mapped, address.to_v6());
+            return address;
+        }
+
         http::Response sizeRejection(const http::Code code)
         {
             http::Response response;
@@ -33,6 +43,39 @@ namespace dcn::server
         }
         if(content_length > max_body_size) return http::Code::PayloadTooLarge;
         return std::nullopt;
+    }
+
+    std::string clientKey(
+        asio::ip::address peer,
+        const std::vector<std::string> & real_ip,
+        const std::vector<asio::ip::address> & trusted_proxies)
+    {
+        peer = _unmapped(peer);
+        if(std::ranges::any_of(trusted_proxies, [&peer](const auto & proxy) { return _unmapped(proxy) == peer; }))
+        {
+            std::error_code error;
+            const auto forwarded = real_ip.size() == 1 ? asio::ip::make_address(real_ip.front(), error) : peer;
+            if(real_ip.size() == 1 && !error)
+            {
+                peer = _unmapped(forwarded);
+            }
+            else
+            {
+                // Every client behind the proxy then shares the proxy's single client limit.
+                static std::once_flag proxy_without_client_reported;
+                std::call_once(proxy_without_client_reported, [&peer] {
+                    spdlog::warn("Trusted proxy {} sent no single valid X-Real-IP; its clients share one limit",
+                        peer.to_string());
+                });
+            }
+        }
+        if(peer.is_v6())
+        {
+            auto bytes = peer.to_v6().to_bytes();
+            std::fill(bytes.begin() + 8, bytes.end(), 0);
+            return asio::ip::address_v6(bytes).to_string() + "/64";
+        }
+        return peer.to_string();
     }
 
     Server::Server(asio::io_context & io_context, asio::ip::tcp::endpoint endpoint)
@@ -87,15 +130,25 @@ namespace dcn::server
         _max_body_size = max_body_size;
     }
 
+    void Server::setTrustedProxies(std::vector<asio::ip::address> trusted_proxies)
+    {
+        _trusted_proxies = std::move(trusted_proxies);
+    }
+
     asio::awaitable<void> Server::handleConnection(asio::ip::tcp::socket sock)
     {
-        spdlog::info("New connection started");
+        spdlog::debug("New connection started");
         std::chrono::steady_clock::time_point deadline{};
+
+        // Read once, while the peer is surely still connected: per-client limits key on it.
+        std::error_code peer_error;
+        const auto peer = sock.remote_endpoint(peer_error);
+        if(peer_error) co_return;
 
         try
         {
             // read data
-            co_await (readData(sock, deadline) || async::watchdog(deadline));
+            co_await (readData(sock, deadline, peer.address()) || async::watchdog(deadline));
         }
         catch(const std::exception & e)
         {
@@ -106,11 +159,14 @@ namespace dcn::server
             spdlog::error("Connection terminated with unknown exception");
         }
 
-        spdlog::info("Connection ended");
+        spdlog::debug("Connection ended");
         co_return;
     }
 
-    asio::awaitable<void> Server::readData(asio::ip::tcp::socket & sock, std::chrono::steady_clock::time_point & deadline)
+    asio::awaitable<void> Server::readData(
+        asio::ip::tcp::socket & sock,
+        std::chrono::steady_clock::time_point & deadline,
+        const asio::ip::address peer)
     {
         std::size_t bytes_transferred = 0;
         std::array<char, 8192> read_buffer;
@@ -152,6 +208,7 @@ namespace dcn::server
 
             // Parse headers first
             request = parse::parseRequestFromString(full_request_data);
+            request.setClient(clientKey(peer, request.getHeader(http::Header::XRealIP), _trusted_proxies));
             const http::Request & const_request = request;
 
             // Determine expected body size

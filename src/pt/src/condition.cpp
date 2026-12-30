@@ -4,43 +4,25 @@
 #include "crypto.hpp"
 
 #include "condition.hpp"
+#include "entity_source.hpp"
 #include "solidity_identifier.hpp"
 
 namespace dcn
 {
-    parse::Result<std::uint32_t> countConditionArgs(const std::string & sol_src)
-    {
-        const auto argc = pt::countUsedArgs(sol_src);
-        if(!argc)
-        {
-            spdlog::error("Condition args index overflows uint32_t argc computation");
-            return std::unexpected(parse::ParseError{
-                parse::ParseError::Kind::INVALID_VALUE,
-                "Condition args index must be less than uint32_t max"});
-        }
-        return *argc;
-    }
-
-    parse::Result<std::string> constructConditionSolidityCode(const Condition & condition)
+    parse::Result<pt::EntitySolidity> constructConditionSolidityCode(const Condition & condition)
     {
         /* ------------- EXAMPLE -------------
-        // SPDX-License-Identifier: GPL-3.0
-
+        //SPDX-License-Identifier: MIT
         pragma solidity >=0.8.2 <0.9.0;
-
-        import "../ConditionBase.sol";
-
-        contract ConditionA is ConditionBase
-        {
-            constructor(bytes32 contentHash_, bytes32 metadataHash_)
-                ConditionBase("ConditionA", 1, contentHash_, metadataHash_)
-            {}
-
-            function check(int32 [] calldata args) view external returns (bool)
-            {
-                require(args.length == this.getArgsCount(), "wrong number of arguments");
-                return x + args[0];
-            }
+        import "condition/ConditionBase.sol";
+        contract ConditionA is ConditionBase{
+        constructor(bytes32 contentHash_) ConditionBase(contentHash_){}
+        function identity() external view returns (uint8, uint64, string memory, bytes32){bytes32 h = _contentHash; assembly ("memory-safe"){let p := mload(0x40) mstore(p, 2) mstore(add(p, 0x20), PT_ENTITY_VERSION) mstore(add(p, 0x40), 0x80) mstore(add(p, 0x60), h) mstore(add(p, 0x80), 10) mstore(add(p, 0xa0), 0x436f6e646974696f6e4100000000000000000000000000000000000000000000) return(p, 0xc0)}}
+        function getArgsCount() public pure override returns (uint32){return 1;}
+        function check(int32 [] calldata args) view external returns (bool){
+        if(args.length != getArgsCount()) revert ArgumentCountMismatch();
+        return args[0] > 0;
+        }
         }
         */
 
@@ -51,104 +33,31 @@ namespace dcn
                 parse::ParseError::Kind::INVALID_VALUE,
                 std::format("Condition `{}` has invalid Solidity identifier name", condition.name())});
         }
-
-        const auto argc_res = countConditionArgs(condition.sol_src());
-        if(!argc_res)
+        if(const auto refused = pt::checkEntityInput(condition.args_count(), condition.sol_src()))
         {
-            return std::unexpected(argc_res.error());
+            return std::unexpected(parse::ParseError{parse::ParseError::Kind::INVALID_VALUE, *refused});
         }
-        const std::uint32_t argc = *argc_res;
 
-        return  "//SPDX-License-Identifier: MIT\n"
+        // The user-written body is the only text not written here; checkEntityContract later
+        // proves on the compiled syntax tree that it stayed inside the function body.
+        pt::EntitySolidity generated;
+        generated.args_count = condition.args_count();
+        generated.code = "//SPDX-License-Identifier: MIT\n"
                 "pragma solidity >=0.8.2 <0.9.0;\n"
                 "import \"condition/ConditionBase.sol\";\n"
-                "contract " + condition.name() + " is ConditionBase{\n" // open contract
-                "constructor(bytes32 contentHash_, bytes32 metadataHash_) ConditionBase(\""
-                + condition.name() + "\"," + std::to_string(argc) + ", contentHash_, metadataHash_){}\n"
-                "function check(int32 [] calldata args) view external returns (bool){\n" // open function
-                "require(args.length == this.getArgsCount(), \"wrong number of arguments\");\n"
-                + condition.sol_src() + "\n}" // close function
-                "\n}"; // close contract
-    }
-}
-
-namespace dcn::pt
-{
-    std::optional<ConditionAddedEvent> decodeConditionAddedEvent(
-        const std::uint8_t* data,
-        std::size_t data_size,
-        const evmc::bytes32 topics[],
-        std::size_t num_topics)
-    {
-        if(data == nullptr || topics == nullptr || num_topics < 1 || data_size < 32 * 8)
-        {
-            return std::nullopt;
-        }
-
-        const evmc::bytes32 expected_topic = chain::constructEventTopic(
-            "ConditionAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)");
-
-        if(topics[0] != expected_topic)
-        {
-            return std::nullopt;
-        }
-
-        const auto caller = chain::readAddressWord(data, data_size, 0);
-        const auto name_offset = chain::readWordAsSizeT(data, data_size, 32);
-        const auto condition_address = chain::readAddressWord(data, data_size, 64);
-        const auto owner = chain::readAddressWord(data, data_size, 96);
-        const auto args_count = chain::readUint32Word(data, data_size, 128);
-        if(!caller || !name_offset || !condition_address || !owner || !args_count)
-        {
-            return std::nullopt;
-        }
-
-        evmc::bytes32 content_hash{};
-        evmc::bytes32 metadata_hash{};
-        evmc::bytes32 runtime_code_hash{};
-        std::memcpy(content_hash.bytes, data + 160, 32);
-        std::memcpy(metadata_hash.bytes, data + 192, 32);
-        std::memcpy(runtime_code_hash.bytes, data + 224, 32);
-
-        const auto name = chain::decodeAbiString(data, data_size, *name_offset);
-        if(!name)
-        {
-            return std::nullopt;
-        }
-
-        return ConditionAddedEvent{
-            .caller = *caller,
-            .name = *name,
-            .condition_address = *condition_address,
-            .owner = *owner,
-            .args_count = *args_count,
-            .content_hash = content_hash,
-            .metadata_hash = metadata_hash,
-            .runtime_code_hash = runtime_code_hash
-        };
-    }
-
-    std::optional<ConditionAddedEvent> decodeConditionAddedEvent(
-        const std::string & data_hex,
-        const std::vector<std::string> & topics_hex)
-    {
-        const auto data_bytes = evmc::from_hex(data_hex);
-        if(!data_bytes)
-        {
-            return std::nullopt;
-        }
-
-        const auto topic_words = chain::decodeTopicWords(topics_hex);
-        if(!topic_words)
-        {
-            return std::nullopt;
-        }
-
-        return decodeConditionAddedEvent(
-            data_bytes->data(),
-            data_bytes->size(),
-            topic_words->data(),
-            topic_words->size());
+                "contract " + condition.name() + " is ConditionBase{\n"
+                "constructor(bytes32 contentHash_) ConditionBase(contentHash_){}\n"
+                + pt::entityIdentityFunction(pt::EntityKind::CONDITION, condition.name()) +
+                "function getArgsCount() public pure override returns (uint32){return "
+                + std::to_string(condition.args_count()) + ";}\n"
+                "function check(int32 [] calldata args) view external returns (bool){\n";
+        generated.block_begin = generated.code.size() - 2;
+        generated.code += "if(args.length != getArgsCount()) revert ArgumentCountMismatch();\n";
+        generated.body_begin = generated.code.size();
+        generated.code += condition.sol_src() + "\n}";
+        generated.block_end = generated.code.size();
+        generated.code += "\n}";
+        return generated;
     }
 }
 
@@ -229,7 +138,7 @@ namespace dcn::parse
         if(!condition_result) return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "invalid condition"});
 
         json_obj["condition"] = std::move(*condition_result);
-        json_obj["owner"] = condition_record.owner();
+        json_obj["author"] = condition_record.author();
         return json_obj;
     }
 
@@ -263,10 +172,10 @@ namespace dcn::parse
 
         *condition_record.mutable_condition() = std::move(*condition);
 
-        if (json_obj.contains("owner") == false)
-            return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "invalid owner"});
+        if (json_obj.contains("author") == false)
+            return std::unexpected(ParseError{ParseError::Kind::INVALID_VALUE, "invalid author"});
         
-        condition_record.set_owner(json_obj["owner"].get<std::string>());
+        condition_record.set_author(json_obj["author"].get<std::string>());
 
         return condition_record;
     }

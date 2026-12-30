@@ -6,7 +6,9 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+#include <utility>
 
 #include "chain.hpp"
 #include "connector.pb.h"
@@ -14,22 +16,14 @@
 
 namespace dcn::pt
 {
-    /// The publication an owner authorizes. The registry deploys the entity with CREATE2
-    /// and refuses to register unless the deployed runtime, its PT identity and these
-    /// hashes all agree.
+    /// What a sender publishes; the registry makes the sender the author. The registry deploys
+    /// the entity with CREATE2 and refuses to register it unless its PT identity agrees with
+    /// these fields. A name is published once.
     struct Publication
     {
         EntityKind kind = EntityKind::TRANSFORMATION;
         std::string name;
-        chain::Address owner{};
         evmc::bytes32 content_hash{};
-        evmc::bytes32 metadata_hash{};
-        evmc::bytes32 creation_code_hash{};
-        evmc::bytes32 runtime_code_hash{};
-        // computeRegistrationHash of the ConnectorAdded arrays for a connector, zero otherwise.
-        evmc::bytes32 registration_hash{};
-        std::uint64_t nonce = 0;
-        std::uint64_t deadline = 0;
     };
 
     /// Minimal ABI writer covering the publication calldata shapes. Only the types the
@@ -53,103 +47,92 @@ namespace dcn::pt
         Component uint32ArrayComponent(const std::vector<std::uint32_t> & values);
         Component int32ArrayComponent(const std::vector<std::int32_t> & values);
         Component stringArrayComponent(const std::vector<std::string> & values);
+        Component arrayComponent(const std::vector<Component> & values);
 
         /// head-then-tail encoding; dynamic components contribute an offset word measured
         /// from the start of the encoding.
         std::vector<std::uint8_t> encodeTuple(const std::vector<Component> & components);
     }
 
-    /// The parallel arrays ConnectorAdded carries so a ConnectorRecord is reconstructable
-    /// from chain logs alone. Built from the record the server is publishing.
-    struct ConnectorRegistration
-    {
-        std::uint32_t dimensions_count = 0;
-        std::vector<std::uint32_t> composite_dim_ids{};
-        std::vector<std::string> composite_names{};
-        std::vector<std::uint32_t> binding_dim_ids{};
-        std::vector<std::uint32_t> binding_slot_ids{};
-        std::vector<std::string> binding_names{};
-        std::string condition_name{};
-        std::vector<std::int32_t> condition_args{};
-        std::vector<std::uint32_t> static_ri_positions{};
-        std::vector<std::uint32_t> static_ri_start_points{};
-        std::vector<std::uint32_t> static_ri_transform_shifts{};
-        std::vector<std::uint32_t> transformation_dim_ids{};
-        std::vector<std::string> transformation_names{};
-        std::vector<std::uint32_t> transformation_arg_counts{};
-        std::vector<std::int32_t> transformation_args{};
-
-        bool operator==(const ConnectorRegistration &) const = default;
-    };
-
-    /// Fails when a binding slot is not a decimal uint32: every slot of the definition
-    /// must reach the event, or the registered record would silently differ from it.
-    std::optional<ConnectorRegistration> buildConnectorRegistration(const Connector & connector);
-
-    /// keccak256(abi.encode(registration)), the value RegistryBase requires in
-    /// Publication.registrationHash so the emitted arrays are the ones the owner authorized.
-    evmc::bytes32 computeRegistrationHash(const ConnectorRegistration & registration);
-
     /// Content hash bound into a publication: keccak256 of the exact artifact bytes.
     evmc::bytes32 computeContentHash(const std::string & artifact_bytes);
 
-    /// Metadata hash bound into a publication: keccak256 of canonical metadata JSON.
-    evmc::bytes32 computeMetadataHash(EntityKind kind, const std::string & name);
+    /// The registry's key of a name, keccak256(abi.encode(kind, keccak256(name))), which is also
+    /// the CREATE2 salt of the entity published under it.
+    evmc::bytes32 entityKey(EntityKind kind, const std::string & name);
 
-    /// CREATE2 address RegistryBase deploys `publication` to:
-    /// salt = keccak256(abi.encode(registry, kind, keccak256(name), owner, contentHash, nonce)).
+    /// CREATE2 address a registry deploys the entity published under `kind` and `name` to.
     chain::Address predictEntityAddress(
         const chain::Address & registry_address,
-        const Publication & publication,
+        EntityKind kind,
+        const std::string & name,
         std::span<const std::uint8_t> creation_code);
 
-    std::vector<std::uint8_t> encodePublishTransformationCall(
+    std::vector<std::uint8_t> encodePublishCall(
         std::span<const std::uint8_t> creation_code,
-        const Publication & publication,
-        std::span<const std::uint8_t> owner_signature);
-
-    std::vector<std::uint8_t> encodePublishConditionCall(
-        std::span<const std::uint8_t> creation_code,
-        const Publication & publication,
-        std::span<const std::uint8_t> owner_signature);
-
-    std::vector<std::uint8_t> encodePublishConnectorCall(
-        std::span<const std::uint8_t> creation_code,
-        const Publication & publication,
-        const ConnectorRegistration & registration,
-        std::span<const std::uint8_t> owner_signature);
-
-    /// The Publication a `publishTransformation`, `publishCondition` or `publishConnector`
-    /// call carries, with the kind taken from the selector. Nullopt when the calldata is
-    /// not one of those calls or its publication tuple is malformed. The creation code,
-    /// connector registration and owner signature are not decoded. A deadline beyond 64
-    /// bits, such as type(uint256).max, never expires and decodes as the largest uint64.
-    std::optional<Publication> decodePublishCall(std::span<const std::uint8_t> calldata);
-
-    /// The creation code of every publish call found anywhere in `calldata`, keyed by the
-    /// address `registry` deploys it to with CREATE2: the transaction's own calldata when it
-    /// called the registry directly, or the inner calls a relay (a multisig, a smart account,
-    /// a multicall) embeds verbatim. The CREATE2 address binds the publication's salt fields
-    /// and the creation code itself, so the code found for an entity's address is the code
-    /// it was deployed from, whether or not that copy of the call is the one that executed.
-    /// Empty when no publish call is present, e.g. a relay that builds the call on chain.
-    std::map<chain::Address, std::vector<std::uint8_t>> findPublishedCreationCodes(
-        std::span<const std::uint8_t> calldata,
-        const chain::Address & registry);
-
-    /// Calldata for `publicationNonce(address)`.
-    std::vector<std::uint8_t> encodePublicationNonceCall(const chain::Address & owner);
-
-    /// The EIP-712 digest an owner signs to let a third party relay the publication,
-    /// matching RegistryBase.publicationDigest. The domain binds chain id and registry
-    /// address, so a signature cannot be replayed onto another chain or registry.
-    evmc::bytes32 publicationDigest(
-        std::uint64_t chain_id,
-        const chain::Address & registry_address,
         const Publication & publication);
 
+    /// RegistryBase.publishConnector(publication, definition, dependencyNames).
+    std::vector<std::uint8_t> encodePublishConnectorCall(
+        const Publication & publication,
+        std::span<const std::uint8_t> definition,
+        const std::vector<std::string> & dependency_names);
+
+    /// ConnectorBase.build(registry, author, name, contentHash, definition, dependencyNames):
+    /// the clone args the registry would deploy, which decodeConnectorBuildResult reads back.
+    /// A zero registry rebuilds published immutable pins without consulting name resolution.
+    std::vector<std::uint8_t> encodeConnectorBuildCall(
+        const chain::Address & registry,
+        const chain::Address & author,
+        const Publication & publication,
+        std::span<const std::uint8_t> definition,
+        const std::vector<std::string> & dependency_names);
+
+    /// The clone args in what `build` returns; nullopt when `output` is not an ABI-encoded `bytes`.
+    std::optional<std::vector<std::uint8_t>> decodeConnectorBuildResult(std::span<const std::uint8_t> output);
+
+    /// Creation code of an EIP-1167 clone of `implementation` with immutable `args` appended, as
+    /// OpenZeppelin Clones deploys it. Its CREATE2 address is predictEntityAddress of this code.
+    std::vector<std::uint8_t> connectorCloneCode(const chain::Address & implementation, std::span<const std::uint8_t> args);
+
+    /// Bytes of a connector clone's runtime before its args, and bytes of the args header
+    /// (ConnectorBase documents the layout).
+    constexpr std::size_t CLONE_PREFIX = 45;
+    constexpr std::size_t CLONE_HEADER = 65;
+    /// Bytes of a clone's creation code before its runtime.
+    constexpr std::size_t CLONE_CREATION_PREFIX = 10;
+    /// Where the implementation address starts in a clone's runtime.
+    constexpr std::size_t CLONE_IMPLEMENTATION_AT = 10;
+    /// Fields of the args header, at these offsets into the args.
+    constexpr std::size_t CLONE_AUTHOR_AT = 32;
+    constexpr std::size_t CLONE_DIM_COUNT_AT = 62;
+    constexpr std::size_t CLONE_NAME_LENGTH_AT = 63;
+    /// EIP-170's limit on runtime code, and so the most args a clone can carry
+    /// (ConnectorBase.MAX_ARGS).
+    constexpr std::size_t MAX_RUNTIME_CODE = 24576;
+    constexpr std::size_t MAX_CLONE_ARGS = MAX_RUNTIME_CODE - CLONE_PREFIX;
+
+    /// Address fields of a canonical connector clone's runtime code.
+    struct ConnectorClone
+    {
+        chain::Address implementation{};
+        std::size_t dependencies_offset = 0;
+        std::vector<std::pair<EntityKind, chain::Address>> dependencies;
+    };
+    std::optional<ConnectorClone> decodeConnectorClone(std::span<const std::uint8_t> runtime);
+
+    /// The version every entity's identity() and the registry's protocolVersion() report
+    /// (PTEntity.PT_ENTITY_VERSION).
+    constexpr std::uint64_t PT_ENTITY_VERSION = 1;
+
+    /// The content hash in what an entity's `identity()` returns, abi.encode(kind, version, name,
+    /// contentHash). Nullopt unless the output decodes as one, of `kind` and `name` at
+    /// PT_ENTITY_VERSION.
+    std::optional<evmc::bytes32> decodeIdentityContentHash(
+        std::span<const std::uint8_t> output, EntityKind kind, std::string_view name);
+
     /// Recovers the signer of a 65-byte `r || s || v` secp256k1 signature over `digest`.
-    /// High-s signatures are rejected, as the registry's ECDSA.recover rejects them.
+    /// High-s signatures are rejected.
     std::optional<chain::Address> recoverSigner(
         const evmc::bytes32 & digest,
         std::span<const std::uint8_t> signature);

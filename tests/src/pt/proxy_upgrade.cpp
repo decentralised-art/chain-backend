@@ -1,4 +1,5 @@
 #include "unit-tests.hpp"
+#include "runner_calls.hpp"
 
 #include <cstring>
 #include <array>
@@ -95,23 +96,6 @@ namespace
         input.insert(input.end(), empty_bytes_len.begin(), empty_bytes_len.end());
 
         return input;
-    }
-
-    std::vector<std::uint8_t> makeRunnerGenInput(
-        const chain::Address & registry,
-        const std::string & connector_name,
-        std::uint32_t particles_count,
-        const std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> & dynamic_ri)
-    {
-        std::vector<std::uint8_t> input_data =
-            chain::constructSelector("gen(address,string,uint32,(uint32,uint32,uint32)[])");
-        const std::vector<std::uint8_t> arguments = pt::abi::encodeTuple({
-            pt::abi::addressComponent(registry),
-            pt::abi::stringComponent(connector_name),
-            pt::abi::uintComponent(particles_count),
-            pt::abi::Component{.dynamic = true, .data = evm::encodeAsArg(dynamic_ri)}});
-        input_data.insert(input_data.end(), arguments.begin(), arguments.end());
-        return input_data;
     }
 
     std::filesystem::path makeProxyStoragePath(const std::string & test_name)
@@ -404,12 +388,13 @@ TEST_F(UnitTest, PT_ProxyUpgrade_RunnerUpgradePreservesGeneratedContext)
     TransformationRecord transformation_record;
     transformation_record.mutable_transformation()->set_name("PersistTransformation");
     transformation_record.mutable_transformation()->set_sol_src("return x + uint32(args[0]);");
-    transformation_record.set_owner(owner_hex);
+    transformation_record.mutable_transformation()->set_args_count(1);
+    transformation_record.set_author(owner_hex);
 
     ConditionRecord condition_record;
     condition_record.mutable_condition()->set_name("PersistCondition");
     condition_record.mutable_condition()->set_sol_src("return true;");
-    condition_record.set_owner(owner_hex);
+    condition_record.set_author(owner_hex);
 
     ConnectorRecord connector_record;
     connector_record.mutable_connector()->set_name("PersistConnector");
@@ -418,7 +403,7 @@ TEST_F(UnitTest, PT_ProxyUpgrade_RunnerUpgradePreservesGeneratedContext)
     connector_transformation->set_name("PersistTransformation");
     connector_transformation->add_args(1);
     connector_record.mutable_connector()->set_condition_name("PersistCondition");
-    connector_record.set_owner(owner_hex);
+    connector_record.set_author(owner_hex);
 
     const auto transformation_deploy_result = runAwaitable(
         env.io_context,
@@ -443,19 +428,13 @@ TEST_F(UnitTest, PT_ProxyUpgrade_RunnerUpgradePreservesGeneratedContext)
 
     runAwaitable(env.io_context, env.evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
 
-    const auto gen_input = makeRunnerGenInput(env.evm_instance.getRegistryAddress(), "PersistConnector", 8, {{0u, 0u, 0u}});
-    const auto generation_before_upgrade = runAwaitable(
-        env.io_context,
-        env.evm_instance.execute(
-            owner,
-            runner_proxy,
-            gen_input,
-            evm::DEFAULT_GAS_LIMIT,
-            0));
-
-    ASSERT_TRUE(generation_before_upgrade.has_value());
-    const auto particles_before_upgrade_res = parse::decodeBytes<std::vector<Particles>>(generation_before_upgrade.value());
-    ASSERT_TRUE(particles_before_upgrade_res.has_value());
+    const auto generate = [&]()
+    {
+        return generateParticles(env.io_context, env.evm_instance, owner, runner_proxy,
+            env.evm_instance.getRegistryAddress(), "PersistConnector", 8, {{0u, 0u, 0u}});
+    };
+    const auto particles_before_upgrade_res = generate();
+    ASSERT_TRUE(particles_before_upgrade_res.has_value()) << particles_before_upgrade_res.error();
 
     const auto & particles_before_upgrade = particles_before_upgrade_res.value();
     ASSERT_EQ(particles_before_upgrade.size(), 1u);
@@ -479,11 +458,11 @@ TEST_F(UnitTest, PT_ProxyUpgrade_RunnerUpgradePreservesGeneratedContext)
             env.evm_instance.execute(
                 owner,
                 runner_proxy,
-                makeRunnerGenInput(*other_registry, "PersistConnector", 8, {{0u, 0u, 0u}}),
+                runnerGenCall(*other_registry, "PersistConnector", 8, {{0u, 0u, 0u}}),
                 evm::DEFAULT_GAS_LIMIT,
                 0));
         ASSERT_FALSE(generation_in_other_registry.has_value());
-        EXPECT_EQ(chain::decodeRevertReason(generation_in_other_registry.error().result_bytes), "cannot find connector");
+        EXPECT_EQ(generation_in_other_registry.error().result_bytes, chain::constructSelector("RunnerConnectorMissing()"));
     }
 
     const auto runner_v2_result = deployRunnerV2(env);
@@ -513,18 +492,8 @@ TEST_F(UnitTest, PT_ProxyUpgrade_RunnerUpgradePreservesGeneratedContext)
     EXPECT_EQ(decodeUint256Low64(version_after_upgrade.value()), 2u);
 
     runAwaitable(env.io_context, env.evm_instance.setGas(owner, evm::DEFAULT_GAS_LIMIT));
-    const auto generation_after_upgrade = runAwaitable(
-        env.io_context,
-        env.evm_instance.execute(
-            owner,
-            runner_proxy,
-            gen_input,
-            evm::DEFAULT_GAS_LIMIT,
-            0));
-
-    ASSERT_TRUE(generation_after_upgrade.has_value());
-    const auto particles_after_upgrade_res = parse::decodeBytes<std::vector<Particles>>(generation_after_upgrade.value());
-    ASSERT_TRUE(particles_after_upgrade_res.has_value());
+    const auto particles_after_upgrade_res = generate();
+    ASSERT_TRUE(particles_after_upgrade_res.has_value()) << particles_after_upgrade_res.error();
 
     const auto & particles_after_upgrade = particles_after_upgrade_res.value();
     

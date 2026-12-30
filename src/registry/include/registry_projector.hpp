@@ -4,10 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <set>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "native.h"
 #include <asio.hpp>
@@ -16,6 +14,8 @@
 #include "sqlite_hot_store.hpp"
 #include "registry.hpp"
 #include "eth_client.hpp"
+#include "http_transport.hpp"
+namespace dcn::evm { class EVM; }
 
 namespace dcn::registry
 {
@@ -46,25 +46,17 @@ namespace dcn::registry
      *     them and clears the bit once materialization succeeds. If the dead-letter
      *     mark itself cannot be written, the cursor stays parked.
      *
-     * Dependency back-fill: with a chain client, a chain connector whose transformations
-     * or condition have no chain version in the registry (registered before the ingested
-     * block range) gets them read from the PT registry state at the connector's block and
-     * stored first, so the registry holds the connector's full dependency set.
-     *
-     * Runtime code: with a chain client, the deployed bytecode of every chain
-     * transformation and condition is read from the chain at the block of its event and
-     * stored in the registry under its code hash before the entity itself, unless the
-     * registry already holds that code; a read failure retries the row.
-     *
-     * Creation code: with a chain client, the creation code every chain entity was deployed
-     * from is read from the publish call in its event's transaction (the transaction's own
-     * calldata, or the inner call a relay embeds) and stored by source and entity address,
-     * so simulation can run its constructor. A transaction that cannot be read retries the
-     * row; one whose calldata carries no publish call stores none. A back-filled dependency's
-     * publication is located on chain; when it cannot be, it is kept without creation code.
-     *
-     * The code a batch needs is fetched up front with bounded concurrency, so a batch costs
-     * a few round trips rather than one per entity, while rows still materialize in order.
+     * Publications: each row is an EntityPublished log, hydrated from its artifact (_materializeOne),
+     * read from the registry or fetched from the artifact replica. With a chain client and a
+     * compiler, a chain entity is proven against the chain at the block of its event: a
+     * creation code rebuilt from the artifact yields the entity's CREATE2 address under its
+     * name. Connector clones are built by the verified implementation for the event's author.
+     * The publication is proven before its dependencies are read. Every proven entity is
+     * archived by source and address with its creation code (for replay), content hash and, for a
+     * connector, scalar entries; a connector's pins must be archived entities with the content
+     * hashes its artifact names, so dependencies cost no RPC. Dependencies are published, and so
+     * projected, before their dependents, which is why ingestion starts at or before the registry
+     * deployment block.
      */
     class RegistryProjector final : public events::IEventProjector
     {
@@ -74,13 +66,19 @@ namespace dcn::registry
                 Registry & registry,
                 const asio::strand<asio::io_context::executor_type> & write_strand,
                 events::ProjectorRetryConfig retry = {},
-                std::shared_ptr<const rpc::EthClient> chain = nullptr);
+                std::shared_ptr<const rpc::EthClient> chain = nullptr,
+                std::shared_ptr<rpc::IHttpClient> artifacts = nullptr,
+                evm::EVM * compiler = nullptr);
 
             std::string_view id() const override;
 
             std::int64_t cursor() const override { return _cursor; }
 
             asio::awaitable<std::size_t> projectBatch(std::size_t limit, std::int64_t now_ms) override;
+
+            // While set, a failing row is retried on later passes without using up its attempts.
+            // The startup storage import sets it: it supplies artifacts that rows can be waiting for.
+            void deferDeadLetters(bool defer) { _defer_dead_letters.store(defer, std::memory_order_release); }
 
         private:
             // Returns true  → row materialized (or already present); advance past it.
@@ -93,75 +91,6 @@ namespace dcn::registry
             // and clears their bit on success. Returns the number of rows resolved.
             asio::awaitable<std::size_t> _sweepDeadLetters(std::size_t limit, std::int64_t now_ms);
 
-            // Stores the chain version of every transformation and condition `connector`
-            // uses that the registry lacks. False when one of them cannot be read.
-            asio::awaitable<bool> _backfillDependencies(
-                const EntitySource & source,
-                const std::string & block_hash,
-                std::int64_t block_number,
-                const Connector & connector);
-
-            // Locates the publication of a back-filled entity, which has no event of ours, and
-            // stores its creation code; called before the entity itself is stored, so a retry
-            // of the connector's row recovers it again. False on a failure worth retrying: a
-            // transient RPC error or a failed write. True once the code is stored, or when it
-            // cannot be recovered at all (no publication found, e.g. on a node without
-            // historical state, or no publish call in its transaction).
-            asio::awaitable<bool> _storeBackfilledCreationCode(
-                const EntitySource & source,
-                EntityKind kind,
-                const std::string & name,
-                const chain::Address & entity,
-                std::int64_t latest_block);
-
-        public:
-            // The chain code one entity's projection needs: its runtime code (transformations
-            // and conditions) and the creation code its publication transaction carried.
-            struct ChainCodeFetch
-            {
-                std::string source_id{};
-                chain::Address registry{};
-                chain::Address entity{};
-                std::string block_hash{};
-                std::string tx_hash{};
-                std::string runtime_code_hash{};   // empty when the runtime code is not needed
-                bool creation_code = false;
-            };
-
-            // What reads could not complete, by code hash and by entity address.
-            struct ChainCodeMisses
-            {
-                std::set<std::string> runtime_code;       // unreadable runtime code
-                std::set<std::string> creation_code;      // transaction could not be read
-                std::set<std::string> no_creation_code;   // calldata carries no publish call
-
-                void merge(ChainCodeMisses other);
-            };
-
-        private:
-            // Stores the chain code `fetch` names that the registry lacks. False when a read
-            // failed; true when the transaction carries no publish call. What this batch's
-            // prefetch could not read is not read again.
-            asio::awaitable<bool> _storeChainCode(ChainCodeFetch fetch);
-
-            // Reads and stores the code `fetches` name. They share one publication transaction
-            // and registry, so the transaction is read and searched once.
-            asio::awaitable<ChainCodeMisses> _readChainCode(const std::vector<ChainCodeFetch> & fetches);
-
-            // Stores the chain code `rows` need and the registry lacks, grouped by transaction
-            // with at most CHAIN_CODE_FETCH_CONCURRENCY transactions in flight, and records what
-            // could not be read in _misses. The first failed read stops new reads: rows are
-            // materialized one by one, in order, and stop at the first that fails, so the
-            // remaining reads would wait on a failing provider for nothing. Rows the prefetch
-            // did not reach read their own code when they come up.
-            asio::awaitable<void> _prefetchChainCode(const std::vector<events::ChangeRecord> & rows);
-
-            // Reads each group in turn until `stop` is set, and sets it when a read fails.
-            // Returns what could not be read.
-            asio::awaitable<ChainCodeMisses> _fetchChainCode(
-                std::vector<std::vector<ChainCodeFetch>> groups,
-                std::atomic<bool> & stop);
-
             events::SQLiteHotStore & _store;
             Registry & _registry;
             asio::strand<asio::io_context::executor_type> _write_strand;
@@ -169,15 +98,15 @@ namespace dcn::registry
             // ponytail: one client serves every chain source; key it by source_id when a
             // second RPC source is added.
             std::shared_ptr<const rpc::EthClient> _chain;
+            std::shared_ptr<rpc::IHttpClient> _artifacts;
+            evm::EVM * _compiler;
             std::int64_t _cursor{0};
 
             // Consecutive-failure tracking for the row currently at the cursor head.
             std::int64_t _failing_seq{0};
             std::size_t _failure_count{0};
+            std::atomic<bool> _defer_dead_letters{false};
 
             std::int64_t _last_sweep_ms{0};
-
-            // What the current batch's prefetch could not read.
-            ChainCodeMisses _misses;
     };
 }

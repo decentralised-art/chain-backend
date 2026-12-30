@@ -19,8 +19,7 @@
 #include "logo.hpp"
 
 #include <spdlog/spdlog.h>
-#include <absl/container/flat_hash_map.h>
-#include <absl/container/flat_hash_set.h>
+#include "absl_containers.hpp"
 
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)

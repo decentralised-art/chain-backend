@@ -1,15 +1,17 @@
 #include <exception>
 #include <limits>
+#include <sstream>
 #include <string_view>
 
 #include "evm.hpp"
 
 #include <cctype>
-#include <random>
 #include <regex>
 
 #include <nlohmann/json.hpp>
 #include "utils.hpp"
+#include "temporary_directory.hpp"
+#include "publication.hpp"
 
 namespace dcn::evm
 {
@@ -29,6 +31,10 @@ namespace dcn::evm
             if(settings.via_ir)
             {
                 args.emplace_back("--via-ir");
+            }
+            if(!settings.cbor_metadata)
+            {
+                args.emplace_back("--no-cbor-metadata");
             }
             if(settings.optimizer)
             {
@@ -55,11 +61,12 @@ namespace dcn::evm
         // solc's exit code and output, or why solc could not be run at all.
         std::expected<std::pair<int, std::string>, std::string> _runSolc(
             const std::filesystem::path & solc_path,
-            std::vector<std::string> args)
+            std::vector<std::string> args,
+            const std::optional<std::size_t> memory_limit = std::nullopt)
         {
             try
             {
-                auto run = native::runProcess(solc_path.string(), std::move(args), SOLC_TIMEOUT);
+                auto run = native::runProcess(solc_path.string(), std::move(args), SOLC_TIMEOUT, memory_limit);
                 if(run.first == EXEC_FAILED_EXIT_CODE)
                 {
                     return std::unexpected(std::format("cannot start '{}': {}", solc_path.string(), run.second));
@@ -70,13 +77,6 @@ namespace dcn::evm
             {
                 return std::unexpected(std::format("cannot run '{}': {}", solc_path.string(), error.what()));
             }
-        }
-
-        std::filesystem::path _makePTOutPath()
-        {
-            std::random_device rng;
-            const std::uint64_t id = (static_cast<std::uint64_t>(rng()) << 32) | rng();
-            return std::filesystem::temp_directory_path() / std::format("dcn-pt-out-{:016x}", id);
         }
 
         std::string _readSolcVersion(const std::filesystem::path & solc_path)
@@ -116,6 +116,29 @@ namespace dcn::evm
                 return std::nullopt;
             }
             return std::vector<std::uint8_t>(bytes->begin(), bytes->end());
+        }
+
+        std::expected<CompiledContract, std::string> _readCompiledContract(
+            const std::filesystem::path & directory, const std::string & name)
+        {
+            auto creation = _readHexFile(directory / (name + ".bin"));
+            auto runtime = _readHexFile(directory / (name + ".bin-runtime"));
+            const auto text = _readFile(directory / (name + "_meta.json"));
+            if(!creation || !runtime || runtime->empty() || !text)
+                return std::unexpected(std::format("solc produced no output for '{}'", name));
+            const auto metadata = nlohmann::json::parse(*text, nullptr, false);
+            const auto sources = metadata.is_object() ? metadata.find("sources") : metadata.end();
+            if(metadata.is_discarded() || sources == metadata.end() || !sources->is_object())
+                return std::unexpected(std::format("solc metadata for '{}' lists no sources", name));
+            CompiledContract compiled{.creation_code = std::move(*creation), .runtime_code = std::move(*runtime)};
+            for(const auto & [unit, description] : sources->items())
+            {
+                const auto hash = description.is_object() ? description.find("keccak256") : description.end();
+                if(hash == description.end() || !hash->is_string())
+                    return std::unexpected(std::format("solc metadata has no hash for source '{}'", unit));
+                compiled.sources.emplace(unit, hash->get<std::string>());
+            }
+            return compiled;
         }
     }
 
@@ -301,7 +324,7 @@ namespace dcn::evm
         _rev(rev),
         _solc_path(std::move(solc_path)),
         _pt_path(std::move(pt_path)),
-        _pt_out_path(_makePTOutPath()),
+        _pt_out(std::filesystem::temp_directory_path(), "dcn-pt-out-"),
         _storage(_vm, _rev)
     {
         if (!_vm)
@@ -348,22 +371,57 @@ namespace dcn::evm
     
     EVM::~EVM()
     {
-        // A compilation still running writes into _pt_out_path: let it finish (SOLC_TIMEOUT
-        // bounds it) and drop the queued ones before removing the directory.
+        // A compilation still running writes into _pt_out: let it finish (SOLC_TIMEOUT bounds
+        // it) and drop the queued ones before the member removes the directory.
         _compile_pool.stop();
         _compile_pool.join();
-
-        std::error_code ec;
-        std::filesystem::remove_all(_pt_out_path, ec);
-        if(ec)
-        {
-            spdlog::warn("Cannot remove PT output directory '{}': {}", _pt_out_path.string(), ec.message());
-        }
     }
 
     chain::Address EVM::getRegistryAddress() const
     {
         return _registry_address;
+    }
+
+    chain::Address EVM::getGenesisAddress() const
+    {
+        return _genesis_address;
+    }
+
+    asio::awaitable<evmc::bytes32> EVM::getCodeHash(chain::Address address) noexcept
+    {
+        co_await async::ensureOnStrand(_strand);
+        co_return _storage.get_code_hash(address);
+    }
+
+    asio::awaitable<std::vector<std::uint8_t>> EVM::getCode(chain::Address address) noexcept
+    {
+        co_await async::ensureOnStrand(_strand);
+        std::vector<std::uint8_t> code(_storage.get_code_size(address));
+        _storage.copy_code(address, 0, code.data(), code.size());
+        co_return code;
+    }
+
+    asio::awaitable<std::optional<chain::Address>> EVM::deployReplica(std::vector<std::uint8_t> creation_code)
+    {
+        co_await async::ensureOnStrand(_strand);
+        if(creation_code.empty()) co_return std::nullopt;
+        const auto hash = chain::keccakBytes(creation_code.data(), creation_code.size());
+        if(const auto it = _replicas.find(hash); it != _replicas.end()) co_return it->second;
+        std::istringstream code(chain::bytesToHex(creation_code));
+        const auto deployed = co_await deploy(code, _genesis_address, {}, DEFAULT_GAS_LIMIT, 0);
+        if(!deployed) co_return std::nullopt;
+        co_await async::ensureOnStrand(_strand);
+        _replicas.emplace(hash, *deployed);
+        co_return *deployed;
+    }
+
+    asio::awaitable<bool> EVM::registerReplica(std::uint8_t kind, std::string name, chain::Address entity, chain::Address author)
+    {
+        auto call = chain::constructSelector("registerReplica(uint8,string,address,address)");
+        const auto args = pt::abi::encodeTuple({pt::abi::uintComponent(kind), pt::abi::stringComponent(name),
+            pt::abi::addressComponent(entity), pt::abi::addressComponent(author)});
+        call.insert(call.end(), args.begin(), args.end());
+        co_return (co_await execute(_genesis_address, _registry_address, std::move(call), DEFAULT_GAS_LIMIT, 0)).has_value();
     }
 
     chain::Address EVM::getRunnerAddress() const
@@ -383,7 +441,7 @@ namespace dcn::evm
 
     const std::filesystem::path & EVM::getPTOutPath() const
     {
-        return _pt_out_path;
+        return _pt_out.path();
     }
 
     asio::awaitable<bool> EVM::addAccount(chain::Address address, std::uint64_t initial_gas) noexcept
@@ -474,7 +532,8 @@ namespace dcn::evm
         std::string unit_name,
         std::string source,
         std::string contract_name,
-        std::filesystem::path work_dir) const
+        std::filesystem::path work_dir,
+        const bool syntax_tree) const
     {
         const std::filesystem::path solc = _solc_path;
         const std::filesystem::path pt_contracts = _pt_path / "contracts";
@@ -489,8 +548,7 @@ namespace dcn::evm
             return std::unexpected(CompileError{.kind = CompileError::Kind::REJECTED, .message = std::move(message)});
         };
 
-        // Everything runs on the single compile thread, so two compilations never share a
-        // source file or an output file.
+        // The compiler thread owns scratch files only until its result has been read.
         co_return co_await asio::co_spawn(
             _compile_pool,
             [=]() -> asio::awaitable<std::expected<CompiledContract, CompileError>>
@@ -502,7 +560,17 @@ namespace dcn::evm
                     co_return failed(std::format("cannot create '{}': {}", work_dir.string(), ec.message()));
                 }
 
-                const std::filesystem::path source_path = work_dir / unit_name;
+                std::optional<utils::TemporaryDirectory> scratch;
+                try
+                {
+                    scratch.emplace(work_dir);
+                }
+                catch(const std::exception & error)
+                {
+                    co_return failed(error.what());
+                }
+                const auto & output_dir = scratch->path();
+                const std::filesystem::path source_path = output_dir / unit_name;
                 {
                     std::ofstream output(source_path, std::ios::binary | std::ios::trunc);
                     output << source;
@@ -512,10 +580,17 @@ namespace dcn::evm
                     }
                 }
 
-                std::vector<std::string> args = _solcArguments(work_dir, pt_contracts, {pt_modules, work_dir});
+                std::vector<std::string> args = _solcArguments(output_dir, pt_contracts, {pt_modules, output_dir});
+                if(syntax_tree)
+                {
+                    // Keyed by source unit name in combined.json. The per-file syntax tree
+                    // output is named after the file name alone, so an imported unit with the
+                    // same file name would overwrite it.
+                    args.emplace_back("--combined-json");
+                    args.emplace_back("ast");
+                }
                 args.push_back(source_path.string());
-                const auto run = _runSolc(solc, std::move(args));
-                std::filesystem::remove(source_path, ec);
+                const auto run = _runSolc(solc, std::move(args), SOLC_MEMORY_LIMIT);
                 if(!run)
                 {
                     co_return failed(run.error());
@@ -528,43 +603,50 @@ namespace dcn::evm
                 // solc has run to completion: whatever is wrong with its output follows from
                 // the source.
 
-                auto creation_code = _readHexFile(work_dir / (contract_name + ".bin"));
-                auto runtime_code = _readHexFile(work_dir / (contract_name + ".bin-runtime"));
-                const auto metadata_text = _readFile(work_dir / (contract_name + "_meta.json"));
-                if(!creation_code || !runtime_code || runtime_code->empty() || !metadata_text)
+                std::vector<std::string> outputs{contract_name + ".bin", contract_name + ".bin-runtime", contract_name + "_meta.json"};
+                if(syntax_tree) outputs.emplace_back("combined.json");
+                for(const auto & file : outputs)
                 {
-                    co_return rejected(std::format("solc produced no output for '{}'", contract_name));
+                    if(std::filesystem::file_size(output_dir / file, ec) > SOLC_OUTPUT_LIMIT && !ec)
+                        co_return rejected("Compiler output exceeds the local artifact size limit");
                 }
-
-                const nlohmann::json metadata = nlohmann::json::parse(*metadata_text, nullptr, false);
-                const auto sources_it = metadata.is_object() ? metadata.find("sources") : metadata.end();
-                if(metadata.is_discarded() || sources_it == metadata.end() || !sources_it->is_object())
+                auto compiled = _readCompiledContract(output_dir, contract_name);
+                if(!compiled) co_return rejected(compiled.error());
+                if(syntax_tree)
                 {
-                    co_return rejected(std::format("solc metadata for '{}' lists no sources", contract_name));
-                }
-
-                CompiledContract compiled{
-                    .creation_code = std::move(*creation_code),
-                    .runtime_code = std::move(*runtime_code)};
-                for(const auto & [unit, description] : sources_it->items())
-                {
-                    const auto hash = description.is_object() ? description.find("keccak256") : description.end();
-                    if(hash == description.end() || !hash->is_string())
+                    const auto member = [](nlohmann::json * node, const std::string & key) -> nlohmann::json *
                     {
-                        co_return rejected(std::format("solc metadata has no hash for source '{}'", unit));
+                        if(!node || !node->is_object()) return nullptr;
+                        const auto it = node->find(key);
+                        return it == node->end() ? nullptr : &*it;
+                    };
+                    const auto combined_text = _readFile(output_dir / "combined.json");
+                    nlohmann::json combined = combined_text
+                        ? nlohmann::json::parse(*combined_text, nullptr, false)
+                        : nlohmann::json();
+                    nlohmann::json * unit_ast = member(member(member(&combined, "sources"), unit_name), "AST");
+                    if(!unit_ast)
+                    {
+                        co_return rejected(std::format("solc produced no syntax tree for '{}'", unit_name));
                     }
-                    compiled.sources.emplace(unit, hash->get<std::string>());
+                    compiled->ast = std::move(*unit_ast);
                 }
-
-                if(!compiled.sources.contains(unit_name))
+                if(!compiled->sources.contains(unit_name))
                 {
                     co_return rejected(std::format(
                         "solc did not record '{}' under its stable source unit name", unit_name));
                 }
 
-                co_return compiled;
+                co_return std::move(*compiled);
             },
             asio::use_awaitable);
+    }
+
+    std::expected<CompiledContract, CompileError> EVM::connectorContract() const
+    {
+        auto compiled = _readCompiledContract(getPTOutPath() / "registry", "ConnectorBase");
+        if(!compiled) return std::unexpected(CompileError{.kind = CompileError::Kind::FAILED, .message = compiled.error()});
+        return std::move(*compiled);
     }
 
     asio::awaitable<std::expected<chain::Address, chain::DeployError>> EVM::deploy(
@@ -672,6 +754,50 @@ namespace dcn::evm
         co_return co_await deploy(file, std::move(sender), std::move(constructor_args),  gas_limit, value);
     }
 
+    std::expected<std::vector<std::uint8_t>, chain::ExecuteError> EVM::_call(const Call & call) noexcept
+    {
+        if(std::ranges::all_of(call.recipient.bytes, [](uint8_t b) { return b == 0; }))
+        {
+            spdlog::error("Cannot create a contract with execute function. Use dedicated deploy method.");
+            return std::unexpected(chain::ExecuteError{
+                .kind = chain::ExecuteError::Kind::INVALID_INPUT,
+                .message = "Cannot create a contract with execute function. Use dedicated deploy method."
+            });
+        }
+
+        evmc_message msg{};
+        msg.gas = static_cast<std::int64_t>(call.gas_limit);
+        msg.kind = EVMC_CALL;
+        msg.sender = call.sender;
+        msg.recipient = call.recipient;
+        msg.input_data = call.input.empty() ? nullptr : call.input.data();
+        msg.input_size = call.input.size();
+
+        evmc_uint256be value256{};
+        for(std::size_t i = 0; i < sizeof(call.value); ++i)
+            value256.bytes[31 - i] = static_cast<std::uint8_t>(call.value >> (8 * i));
+        msg.value = value256;
+
+        evmc::Result result = _storage.call(msg);
+
+        if(result.status_code != EVMC_SUCCESS)
+        {
+            const chain::ExecuteError error
+            {
+                .kind = chain::ExecuteError::Kind::TRANSACTION_REVERTED,
+                .message = evmc_status_code_to_string(result.status_code),
+                .result_bytes = copyResultBytes(result)
+            };
+            spdlog::error(std::format("Failed to execute contract: {}, error: {} {}", result.status_code, error.kind,
+                error.result_bytes.empty() ? std::string("<empty>") : evmc::hex(evmc::bytes_view{error.result_bytes.data(), error.result_bytes.size()})));
+            return std::unexpected(error);
+        }
+
+        spdlog::debug("EVM execution status: {}, gas left: {}, output size: {}",
+            evmc_status_code_to_string(result.status_code), result.gas_left, result.output_size);
+        return copyResultBytes(result);
+    }
+
     asio::awaitable<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>> EVM::execute(
                     chain::Address sender,
                     chain::Address recipient,
@@ -679,66 +805,19 @@ namespace dcn::evm
                     std::uint64_t gas_limit,
                     std::uint64_t value) noexcept
     {
-        if(std::ranges::all_of(recipient.bytes, [](uint8_t b) { return b == 0; }))
-        {
-            spdlog::error("Cannot create a contract with execute function. Use dedicated deploy method.");
-            co_return std::unexpected(chain::ExecuteError{
-                .kind = chain::ExecuteError::Kind::INVALID_INPUT,
-                .message = "Cannot create a contract with execute function. Use dedicated deploy method."
-            });
-        }
-
-        evmc_message msg{};
-        msg.gas = gas_limit;
-        msg.kind = EVMC_CALL;
-        msg.sender = sender;
-        msg.recipient = recipient;
-
-        if(!input_bytes.empty())
-        {
-            msg.input_data = input_bytes.data();
-            msg.input_size = input_bytes.size();
-        }
-        else
-        {
-            msg.input_data = nullptr;
-            msg.input_size = 0;
-        }
-
-        evmc_uint256be value256{};
-        std::memcpy(&value256.bytes[24], &value, sizeof(value));  // Big endian: last 8 bytes hold the value
-        msg.value = value256;
-
+        const Call call{.sender = sender, .recipient = recipient, .input = std::move(input_bytes), .gas_limit = gas_limit, .value = value};
         co_await async::ensureOnStrand(_strand);
-        evmc::Result result = _storage.call(msg);
-        
-        if (result.status_code != EVMC_SUCCESS)
-        {
-            const chain::ExecuteError error
-            {
-                .kind = chain::ExecuteError::Kind::TRANSACTION_REVERTED,
-                .result_bytes = copyResultBytes(result)
-            };
+        co_return _call(call);
+    }
 
-            std::string output_hex = "<empty>";
-            if(result.output_data != nullptr && result.output_size > 0)
-            {
-                output_hex = evmc::hex(evmc::bytes_view{result.output_data, result.output_size});
-            }
-
-            spdlog::error(std::format("Failed to execute contract: {}, error: {} {}", result.status_code, error.kind, output_hex));
-            co_return std::unexpected(error);
-        }
-
-        // Display result
-        spdlog::info("EVM execution status: {}", evmc_status_code_to_string(result.status_code));
-        spdlog::info("Gas left: {}", result.gas_left);
-
-        if (result.output_data){
-            spdlog::debug("Output size: {}", result.output_size);
-        }
-
-        co_return copyResultBytes(result);
+    asio::awaitable<std::vector<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>>> EVM::executeAll(
+        std::vector<Call> calls) noexcept
+    {
+        co_await async::ensureOnStrand(_strand);
+        std::vector<std::expected<std::vector<std::uint8_t>, chain::ExecuteError>> results;
+        results.reserve(calls.size());
+        for(const Call & call : calls) results.push_back(_call(call));
+        co_return results;
     }
 
     asio::awaitable<std::vector<EVM::EmittedLogRecord>> EVM::getLogsSince(
@@ -759,7 +838,7 @@ namespace dcn::evm
     { 
         const auto  contracts_dir = _pt_path    / "contracts";
         const auto node_modules = _pt_path      / "node_modules";
-        const auto  out_dir = _pt_out_path;
+        const auto  out_dir = _pt_out.path();
         const auto proxy_out_dir = out_dir      / "proxy";
 
         std::filesystem::create_directories(out_dir);
@@ -776,18 +855,16 @@ namespace dcn::evm
         }
 
         { // deploy registry implementation + proxy
-            if(co_await compile(
-                    contracts_dir / "registry" / "RegistryBase.sol",
-                    out_dir / "registry",
-                    contracts_dir,
-                    node_modules) == false)
+            // The local registry, compiled with every PT contract it builds on; connectorContract()
+            // reads the connector implementation from this output.
+            if(!co_await compile(_pt_path / "server" / "LocalRegistry.sol", out_dir / "registry", contracts_dir, node_modules))
             {
                 spdlog::error("Failed to compile registry");
                 co_return false;
             }
 
             const auto registry_impl_address_res = co_await deploy(
-                    out_dir / "registry" / "RegistryBase.bin", 
+                    out_dir / "registry" / "LocalRegistry.bin",
                     _genesis_address,
                     {}, 
                     DEFAULT_GAS_LIMIT, 

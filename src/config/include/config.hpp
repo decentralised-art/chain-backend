@@ -23,14 +23,15 @@ namespace dcn::config
         unsigned int block_batch_size;
     };
 
-    /// POST /execute of a chain connector: an eth_call of Runner.gen.
+    /// Runner.genWithPaths runs: POST /execute as an eth_call against the chain, POST /simulate
+    /// in the local EVM. `max_gas` caps both.
     struct ExecuteConfig
     {
         std::uint64_t max_gas = 100'000'000;
         std::string block_tag = "safe";
     };
 
-    /// On-chain publication. Owners send and pay for their own publication transactions:
+    /// On-chain publication. Authors send and pay for their own publication transactions:
     /// the server prepares and confirms them and holds no key for them. The deployer key
     /// is needed only to deploy or upgrade the PT contracts of the manifest deployment.
     struct PublishConfig
@@ -55,7 +56,8 @@ namespace dcn::config
         // secret; a command-line value would be visible in the process table.
         std::filesystem::path deployer_key_file;
         std::string deployer_key_env;
-        std::uint64_t deployer_max_gas = 12'000'000;
+        // The PT registry implementation deploys for about 20.5M gas under Glamsterdam's state gas.
+        std::uint64_t deployer_max_gas = 30'000'000;
         std::uint64_t deployer_max_fee_per_gas_wei = 200'000'000'000;
 
         bool hasDeploymentAction() const
@@ -70,6 +72,7 @@ namespace dcn::config
         std::filesystem::path logs_path;
         std::filesystem::path resources_path;
         std::filesystem::path storage_path;
+        std::string artifact_source_url;
 
         bool verbose;
 

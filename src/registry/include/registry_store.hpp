@@ -33,8 +33,6 @@ namespace dcn::registry
         std::uint64_t chain_id = 1;
         std::string registry_address = "0x0";
         std::string content_hash{};
-        std::string metadata_hash{};
-        std::string runtime_code_hash{};
         std::string block_hash{};
         std::int64_t log_index = 0;
         bool definition_conflict = false;
@@ -44,7 +42,16 @@ namespace dcn::registry
     {
         EntitySource source;
         chain::Address address{};
-        bool active = true;
+    };
+
+    // A chain entity as the projector verified it: the creation code the chain deployed it from,
+    // the content hash it was published under (empty for a connector implementation), and a
+    // connector's scalar entries.
+    struct ChainEntity
+    {
+        std::vector<std::uint8_t> creation_code;
+        std::string content_hash;
+        std::shared_ptr<const chain::ResolvedScalarEntries> scalars;
     };
 
     struct ConnectorBatchItem
@@ -92,9 +99,13 @@ namespace dcn::registry
 
             virtual bool hasConnector(const std::string & name) const = 0;
 
-            virtual std::optional<ConnectorRecordHandle> getConnectorRecordHandle(const std::string & name) const = 0;
+            // `local_only` reads this server's local version even when a remote version is
+            // selected over it.
+            virtual std::optional<ConnectorRecordHandle> getConnectorRecordHandle(
+                const std::string & name, bool local_only = false) const = 0;
 
-            virtual std::optional<evmc::bytes32> getConnectorFormatHash(const std::string & name) const = 0;
+            virtual std::optional<evmc::bytes32> getConnectorFormatHash(
+                const std::string & name, bool local_only = false) const = 0;
 
             virtual bool addConnector(
                 const chain::Address & address,
@@ -131,7 +142,7 @@ namespace dcn::registry
             virtual bool hasTransformation(const std::string & name) const = 0;
 
             virtual std::optional<TransformationRecordHandle> getTransformationRecordHandle(
-                const std::string & name) const = 0;
+                const std::string & name, bool local_only = false) const = 0;
 
             virtual bool addTransformation(
                 const chain::Address & address,
@@ -147,7 +158,7 @@ namespace dcn::registry
 
             virtual bool hasCondition(const std::string & name) const = 0;
             virtual std::optional<ConditionRecordHandle> getConditionRecordHandle(
-                const std::string & name) const = 0;
+                const std::string & name, bool local_only = false) const = 0;
 
             virtual bool addCondition(
                 const chain::Address & address,
@@ -158,32 +169,30 @@ namespace dcn::registry
                 const ConditionRecord & record) = 0;
 
             virtual std::optional<EntityLocation> getEntityLocation(EntityKind kind, const std::string & name) const = 0;
-            // Sets the content, metadata and runtime code hashes of the active local version of
+            // Sets the content hash of the local version of
             // `name` to `source`'s. True when nothing needed changing or there is no local
             // version.
             virtual bool updateLocalVersionHashes(EntityKind kind, const std::string & name, const EntitySource & source) = 0;
             virtual bool hasRemoteEntity(EntityKind kind, const std::string & name) const = 0;
             // True when this server's local simulation holds a version of the entity.
             virtual bool hasLocalEntity(EntityKind kind, const std::string & name) const = 0;
-            virtual bool removeEntityVersion(EntityKind kind, const std::string & source_id, const std::string & name) = 0;
-            virtual bool changeEntityOwner(
-                EntityKind kind,
-                const std::string & source_id,
-                const std::string & name,
-                const chain::Address & old_owner,
-                const chain::Address & new_owner) = 0;
 
-            // Deployed runtime bytecode, keyed by its keccak256 (0x-prefixed lowercase hex).
-            // Code that does not hash to `code_hash` is refused.
-            virtual bool putRuntimeCode(const std::string & code_hash, const std::vector<std::uint8_t> & code) = 0;
-            virtual std::optional<std::vector<std::uint8_t>> getRuntimeCode(const std::string & code_hash) const = 0;
-            virtual bool hasRuntimeCode(const std::string & code_hash) const = 0;
+            // The runtime code a transformation or condition was deployed with, keyed by its content
+            // hash (0x-prefixed lowercase hex): the proven creation code, and with it the runtime,
+            // follows from the content. Empty code is refused.
+            virtual bool putArtifact(const std::string & content_hash, const std::string & bytes) = 0;
+            virtual std::optional<std::string> getArtifact(const std::string & content_hash) const = 0;
+            virtual bool putRuntimeCode(const std::string & content_hash, const std::vector<std::uint8_t> & code) = 0;
+            virtual std::optional<std::vector<std::uint8_t>> getRuntimeCode(const std::string & content_hash) const = 0;
 
             // The creation code the chain deployed `entity` of `source_id` from.
-            virtual bool putChainCreationCode(
+            virtual bool putChainEntity(
                 const std::string & source_id,
                 const chain::Address & entity,
-                const std::vector<std::uint8_t> & code) = 0;
+                const ChainEntity & archived) = 0;
+            virtual std::optional<ChainEntity> getChainEntity(
+                const std::string & source_id,
+                const chain::Address & entity) const = 0;
             virtual std::optional<std::vector<std::uint8_t>> getChainCreationCode(
                 const std::string & source_id,
                 const chain::Address & entity) const = 0;
@@ -193,18 +202,18 @@ namespace dcn::registry
                 const std::vector<ConditionBatchItem> & items,
                 bool all_or_nothing = true) = 0;
 
-            virtual NameCursorPage getOwnedConnectorsCursor(
-                const chain::Address & owner,
+            virtual NameCursorPage getAuthoredConnectorsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const = 0;
 
-            virtual NameCursorPage getOwnedTransformationsCursor(
-                const chain::Address & owner,
+            virtual NameCursorPage getAuthoredTransformationsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const = 0;
 
-            virtual NameCursorPage getOwnedConditionsCursor(
-                const chain::Address & owner,
+            virtual NameCursorPage getAuthoredConditionsCursor(
+                const chain::Address & author,
                 const std::optional<NameCursor> & after,
                 std::size_t limit) const = 0;
 

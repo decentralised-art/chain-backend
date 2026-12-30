@@ -373,11 +373,6 @@ namespace dcn::events
                         case EventType::CONDITION_ADDED:
                             payload["condition_address"] = std::string(EPHEMERAL_ENTITY_ADDRESS);
                             break;
-                        case EventType::CONNECTOR_REMOVED:
-                        case EventType::TRANSFORMATION_REMOVED:
-                        case EventType::CONDITION_REMOVED:
-                        case EventType::ENTITY_OWNER_CHANGED:
-                            break;
                         }
                         event.decoded_json = parse::dumpJsonLossy(payload);
                     }

@@ -11,8 +11,7 @@ using namespace std::placeholders;
 
 #include "native.h"
 #include <asio.hpp>
-#include <absl/hash/hash.h>
-#include <absl/container/flat_hash_map.h>
+#include "absl_containers.hpp"
 
 #include "http.hpp"
 

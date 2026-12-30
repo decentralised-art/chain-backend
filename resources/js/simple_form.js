@@ -2257,7 +2257,7 @@ function normalizeCursorToken(value) {
     return trimmed.length > 0 ? trimmed : null;
 }
 
-function findLastOwnedResourceEntry(entries) {
+function findLastAuthoredResourceEntry(entries) {
     if (!Array.isArray(entries)) {
         return null;
     }
@@ -2278,7 +2278,7 @@ function resolveNextAccountCursor(currentCursor, nextAfter, entries) {
         return explicitCursor;
     }
 
-    const terminalCursor = findLastOwnedResourceEntry(entries);
+    const terminalCursor = findLastAuthoredResourceEntry(entries);
     if (terminalCursor) {
         return terminalCursor;
     }
@@ -2317,7 +2317,7 @@ function resetFormatPaginationState() {
     formatCursorHistory.length = 0;
 }
 
-function renderOwnedResourceEntries(entries) {
+function renderAuthoredResourceEntries(entries) {
     if (!Array.isArray(entries) || entries.length === 0) {
         return '(none)';
     }
@@ -2586,9 +2586,9 @@ async function fetchAccountResourcesPage(resetPagination) {
             throw new Error(typeof data?.message === 'string' ? data.message : `HTTP ${res.status}`);
         }
 
-        transformationsDiv.innerHTML = renderOwnedResourceEntries(data.owned_transformations);
-        conditionsDiv.innerHTML = renderOwnedResourceEntries(data.owned_conditions);
-        connectorsDiv.innerHTML = renderOwnedResourceEntries(data.owned_connectors);
+        transformationsDiv.innerHTML = renderAuthoredResourceEntries(data.authored_transformations);
+        conditionsDiv.innerHTML = renderAuthoredResourceEntries(data.authored_conditions);
+        connectorsDiv.innerHTML = renderAuthoredResourceEntries(data.authored_connectors);
 
         const connectorsCursor = normalizeCursorObject(data.cursor_connectors);
         const transformationsCursor = normalizeCursorObject(data.cursor_transformations);
@@ -2598,17 +2598,17 @@ async function fetchAccountResourcesPage(resetPagination) {
             connectors: resolveNextAccountCursor(
                 accountCursorState.connectors,
                 connectorsCursor.nextAfter,
-                data.owned_connectors
+                data.authored_connectors
             ),
             transformations: resolveNextAccountCursor(
                 accountCursorState.transformations,
                 transformationsCursor.nextAfter,
-                data.owned_transformations
+                data.authored_transformations
             ),
             conditions: resolveNextAccountCursor(
                 accountCursorState.conditions,
                 conditionsCursor.nextAfter,
-                data.owned_conditions
+                data.authored_conditions
             )
         };
         accountHasMore = connectorsCursor.hasMore || transformationsCursor.hasMore || conditionsCursor.hasMore;
@@ -2763,7 +2763,7 @@ function renderEventsFeedItem(delta) {
     const payloadRows = [
         payload.name  != null ? `<div class="events-feed-payload-row"><span class="events-feed-payload-label">name</span><span class="events-feed-payload-value">${escapeHtml(String(payload.name))}</span></div>` : '',
         payload.type  != null ? `<div class="events-feed-payload-row"><span class="events-feed-payload-label">type</span><span class="events-feed-payload-value">${escapeHtml(String(payload.type))}</span></div>` : '',
-        payload.owner != null ? `<div class="events-feed-payload-row"><span class="events-feed-payload-label">owner</span><span class="events-feed-payload-value">${escapeHtml(String(payload.owner))}</span></div>` : '',
+        payload.author != null ? `<div class="events-feed-payload-row"><span class="events-feed-payload-label">author</span><span class="events-feed-payload-value">${escapeHtml(String(payload.author))}</span></div>` : '',
     ].filter(Boolean).join('');
 
     return `<div class="events-feed-item">

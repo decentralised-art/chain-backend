@@ -308,18 +308,25 @@ namespace dcn::tests::events_harness
         return std::string("0x") + evmc::hex(evmc::bytes_view{bytes.data(), bytes.size()});
     }
 
-    // ABI payload for {Transformation,Condition}Added
-    // (address caller, string name, address entityAddr, address owner, uint32 argsCount,
-    //  bytes32 contentHash, bytes32 metadataHash, bytes32 runtimeCodeHash)
-    inline std::string encodeSimpleAddedEventDataV2(
-        const chain::Address & caller,
+    inline std::string publishedTopic()
+    {
+        return topicForEvent(std::string(pt::ENTITY_PUBLISHED_SIGNATURE));
+    }
+
+    // The 32-byte word of an indexed address topic.
+    inline std::string addressTopic(const chain::Address & address)
+    {
+        const std::vector<std::uint8_t> word = encodeAddressWord(address);
+        return toHexPrefixed(std::span<const std::uint8_t>(word.data(), word.size()));
+    }
+
+    // ABI payload of EntityPublished, whose indexed topic is the author:
+    // (uint8 kind, string name, address entity, bytes32 contentHash)
+    inline std::string encodePublishedEventData(
+        const pt::EntityKind kind,
         const std::string & name,
         const chain::Address & entity_address,
-        const chain::Address & owner,
-        const std::uint32_t count,
-        const std::uint8_t content_hash_fill = 0,
-        const std::uint8_t metadata_hash_fill = 0,
-        const std::uint8_t runtime_code_hash_fill = 0)
+        const std::uint8_t content_hash_fill = 0)
     {
         std::vector<std::uint8_t> out;
         const auto append = [&out](const std::vector<std::uint8_t> & word)
@@ -327,14 +334,10 @@ namespace dcn::tests::events_harness
             out.insert(out.end(), word.begin(), word.end());
         };
 
-        append(encodeAddressWord(caller));
-        append(encodeUint256Word(8 * 32));
+        append(encodeUint256Word(static_cast<std::uint64_t>(kind)));
+        append(encodeUint256Word(4 * 32));
         append(encodeAddressWord(entity_address));
-        append(encodeAddressWord(owner));
-        append(encodeUint256Word(count));
         append(std::vector<std::uint8_t>(32, content_hash_fill));
-        append(std::vector<std::uint8_t>(32, metadata_hash_fill));
-        append(std::vector<std::uint8_t>(32, runtime_code_hash_fill));
         append(encodeStringTail(name));
 
         return toHexPrefixed(std::span<const std::uint8_t>(out.data(), out.size()));
@@ -343,58 +346,6 @@ namespace dcn::tests::events_harness
     inline std::vector<std::uint8_t> encodeBytes32Word(const std::uint8_t fill)
     {
         return std::vector<std::uint8_t>(32, fill);
-    }
-
-    // ABI payload for {Transformation,Condition,Connector}Removed
-    // (address caller, address owner, string name, address entityAddr, bytes32 contentHash, bytes32 metadataHash)
-    inline std::string encodeRemovedEventData(
-        const chain::Address & caller,
-        const chain::Address & owner,
-        const std::string & name,
-        const chain::Address & entity_address,
-        const std::uint8_t content_hash_fill,
-        const std::uint8_t metadata_hash_fill)
-    {
-        std::vector<std::uint8_t> out;
-        const auto append = [&out](const std::vector<std::uint8_t> & word)
-        {
-            out.insert(out.end(), word.begin(), word.end());
-        };
-
-        append(encodeAddressWord(caller));
-        append(encodeAddressWord(owner));
-        append(encodeUint256Word(6 * 32));
-        append(encodeAddressWord(entity_address));
-        append(encodeBytes32Word(content_hash_fill));
-        append(encodeBytes32Word(metadata_hash_fill));
-        append(encodeStringTail(name));
-
-        return toHexPrefixed(std::span<const std::uint8_t>(out.data(), out.size()));
-    }
-
-    // ABI payload for EntityOwnerChanged
-    // (uint8 kind, string name, address entityAddr, address oldOwner, address newOwner)
-    inline std::string encodeOwnerChangedEventData(
-        const std::uint8_t kind,
-        const std::string & name,
-        const chain::Address & entity_address,
-        const chain::Address & old_owner,
-        const chain::Address & new_owner)
-    {
-        std::vector<std::uint8_t> out;
-        const auto append = [&out](const std::vector<std::uint8_t> & word)
-        {
-            out.insert(out.end(), word.begin(), word.end());
-        };
-
-        append(encodeUint256Word(kind));
-        append(encodeUint256Word(5 * 32));
-        append(encodeAddressWord(entity_address));
-        append(encodeAddressWord(old_owner));
-        append(encodeAddressWord(new_owner));
-        append(encodeStringTail(name));
-
-        return toHexPrefixed(std::span<const std::uint8_t>(out.data(), out.size()));
     }
 
     inline events::RawChainLog makeRawLog(
@@ -444,7 +395,7 @@ namespace dcn::tests::events_harness
             log_index,
             hexBytes(block_hash_byte, 32),
             hexBytes(tx_hash_byte, 32),
-            topicForEvent("TransformationAdded(address,string,address,address,uint32,bytes32,bytes32,bytes32)"),
+            publishedTopic(),
             "0x00",
             state == events::EventState::REMOVED,
             block_time,
@@ -452,15 +403,13 @@ namespace dcn::tests::events_harness
         event.event_type = event_type;
         event.state = state;
         event.name = std::format("entity_{}_{}", block_number, log_index);
-        event.caller = hexAddress(0x41);
-        event.owner = hexAddress(0x42);
+        event.author = hexAddress(0x42);
         event.entity_address = hexAddress(0x43);
         event.args_count = 2;
         event.format_hash = hexBytes(0x11, 32);
         event.decoded_json = json{
             {"name", event.name},
-            {"caller", event.caller},
-            {"owner", event.owner},
+            {"author", event.author},
             {"entity_address", event.entity_address}
         }.dump();
         return event;
